@@ -601,11 +601,15 @@ fn apply_custom_ca_cert(mut builder: ClientBuilder) -> ClientBuilder {
 /// bound time spent streaming a large request *body*, so a stalled upstream
 /// that stops reading an upload is governed only by `connect_timeout` and
 /// connection-level (TCP) behavior, not by this timeout.
+///
+/// It sends no `Referer`: a request URL can be a signed URL, and after a
+/// redirect the header would give it to the next host.
 pub fn large_object_client_builder(allow_http: bool) -> ClientBuilder {
     base_client_builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .https_only(!allow_http)
+        .referer(false)
 }
 
 /// Return a client builder for synchronous server-side copies, such as Azure

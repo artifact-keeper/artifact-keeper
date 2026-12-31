@@ -780,27 +780,30 @@ impl AzureBackend {
             if !allow_http && !endpoint.starts_with("https://") {
                 tracing::warn!(
                     endpoint = %endpoint,
-                    "Azure storage endpoint is not HTTPS. Set ALLOW_HTTP_INTEGRATIONS=1 for local dev."
+                    "Azure storage endpoint is not HTTPS, so every request to it will be refused. \
+                     Use an https:// endpoint, or set ALLOW_HTTP_INTEGRATIONS=1 to send storage \
+                     credentials over plain HTTP (local development only)."
                 );
             }
         }
 
         // The managed identity IMDS endpoint uses plain HTTP on a link-local address,
-        // so the HTTP client must allow non-TLS when RBAC mode might use managed identity.
-        let needs_http = allow_http || config.access_key.is_none();
+        // so the token client must allow non-TLS when RBAC mode might use managed
+        // identity. The storage clients carry the resulting token and must not.
+        let token_client_allows_http = allow_http || config.access_key.is_none();
 
         // #5649: STORAGE_CONNECT_TIMEOUT_SECS bounds one connection attempt,
         // so a stopped endpoint is reported unavailable promptly.
         let connect_timeout = crate::storage::StorageTimeouts::from_env().connect;
-        let client = crate::services::http_client::large_object_client_builder(needs_http)
+        let client = crate::services::http_client::large_object_client_builder(allow_http)
             .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| AppError::Storage(format!("Failed to create HTTP client: {}", e)))?;
-        let copy_client = crate::services::http_client::server_side_copy_client_builder(needs_http)
+        let copy_client = crate::services::http_client::server_side_copy_client_builder(allow_http)
             .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| AppError::Storage(format!("Failed to create HTTP client: {}", e)))?;
-        let token_client = token_client_builder(needs_http)
+        let token_client = token_client_builder(token_client_allows_http)
             .build()
             .map_err(|e| AppError::Storage(format!("Failed to create HTTP client: {}", e)))?;
 
@@ -4146,6 +4149,80 @@ mod tests {
                 .iter()
                 .all(|r| r.headers.contains_key("x-ms-copy-source-authorization")),
             "control: the storage endpoint receives the credential"
+        );
+    }
+
+    /// Without `ALLOW_HTTP_INTEGRATIONS` the storage token is not sent to an
+    /// `http://` endpoint. The token request itself may use plain HTTP: the
+    /// managed identity endpoint offers nothing else.
+    #[tokio::test]
+    async fn test_token_mode_refuses_a_plain_http_storage_endpoint() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&server);
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut config = create_rbac_config();
+        config.endpoint = Some(server.uri());
+        let mut backend = AzureBackend::new(config).await.expect("backend builds");
+
+        let AzureAuthMode::TokenCredential { provider } = &backend.auth else {
+            panic!("no access key selects token mode");
+        };
+        let token_client = provider.client.clone();
+        // A token that needs no login, so the storage request is what fails.
+        backend.auth = create_cached_rbac_backend_with_endpoint(server.uri()).auth;
+
+        let url = backend.blob_url("a/b.bin").expect("blob url");
+        let download = backend.authorized_get(&url).await;
+        let copy = backend
+            .authorized_put_blob_from_url(&url, "a/b.bin", &url, Duration::from_secs(10))
+            .await;
+        let received = server.received_requests().await.unwrap_or_default();
+        assert!(received.is_empty(), "sent over plain http: {received:?}");
+        assert!(download.is_err());
+        assert!(copy.is_err());
+
+        let metadata = token_client.get(server.uri()).send().await;
+        assert!(
+            metadata.is_ok(),
+            "the token client allows http: {metadata:?}"
+        );
+    }
+
+    /// A redirected download does not give the signed URL to the next host in
+    /// a `Referer` header.
+    #[tokio::test]
+    async fn test_redirected_download_sends_no_referer() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (azure, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&azure);
+        let other = tdh::mount_redirects(&azure, 307, "/moved", "/renamed", "/blob").await;
+        wiremock::Mock::given(wiremock::matchers::path("/blob"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&other)
+            .await;
+        let client = crate::services::http_client::large_object_client_builder(true)
+            .build()
+            .expect("build data-plane client");
+
+        let response = client
+            .get(format!("{}/moved?sv=2021-06-08&sig=s3cret", azure.uri()))
+            .send()
+            .await
+            .expect("the redirect is followed");
+
+        assert_eq!(response.status().as_u16(), 200);
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert_eq!(at_other.len(), 1, "control: the other host was asked");
+        assert!(
+            !at_other[0].headers.contains_key("referer"),
+            "{:?}",
+            at_other[0].headers
         );
     }
 
