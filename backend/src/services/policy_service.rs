@@ -1141,16 +1141,9 @@ impl PolicyService {
         // #3142: `block_on_fail` reads the latest row PER `scan_type`, not one
         // global newest row, so a clean scan by engine B cannot mask engine A's
         // crash. "Not applicable" rows are excluded by `any_scanner_failed`.
-        let latest_per_scan_type: Vec<crate::services::scan_state::ScanStateRow> =
-            sqlx::query_as(crate::services::scan_state::LATEST_PER_SCAN_TYPE_SQL)
-                .bind(artifact_id)
-                .bind(checksum)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
         let gates = post_scan_gates(
-            crate::services::scan_state::any_scanner_failed(&latest_per_scan_type),
+            crate::services::scan_state::any_latest_scan_failed(&mut *conn, artifact_id, checksum)
+                .await?,
             gate_row.has_completed_scan,
             gate_row.has_unacknowledged_findings,
         );
