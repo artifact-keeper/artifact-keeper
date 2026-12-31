@@ -3,7 +3,8 @@
 //! This module provides a client for interacting with JFrog Artifactory's REST API
 //! to fetch repositories, artifacts, users, groups, and permissions for migration.
 
-use reqwest::{Client, RequestBuilder};
+use crate::services::http_client::ReloadableClient as Client;
+use reqwest::RequestBuilder;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
