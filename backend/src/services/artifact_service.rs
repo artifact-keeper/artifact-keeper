@@ -8042,10 +8042,12 @@ mod tests {
             ArtifactService::prepare_path_download(&pool, repo, "data.bin").await,
             Err(AppError::Authorization(_))
         ));
-        assert!(ArtifactService::prepare_path_download(&pool, repo, "absent")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            ArtifactService::prepare_path_download(&pool, repo, "absent")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// Poll `download_statistics` for `artifact_id` until it reaches `expected`
