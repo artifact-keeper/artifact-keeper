@@ -86,12 +86,39 @@ pub struct CreateRuleRequest {
 pub struct UpdateRuleRequest {
     pub name: Option<String>,
     pub is_enabled: Option<bool>,
-    pub max_cve_severity: Option<String>,
-    pub allowed_licenses: Option<Vec<String>>,
+    /// Omit a criterion to keep the stored value, send `null` to remove it
+    /// (#7690).
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub max_cve_severity: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub allowed_licenses: Option<Option<Vec<String>>>,
     pub require_signature: Option<bool>,
-    pub min_staging_hours: Option<i32>,
-    pub max_artifact_age_days: Option<i32>,
-    pub min_health_score: Option<i32>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub min_staging_hours: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub max_artifact_age_days: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub min_health_score: Option<Option<i32>>,
     pub auto_promote: Option<bool>,
     /// See [`CreateRuleRequest::accepted_grade_status`]; omitted leaves it as is.
     #[serde(default)]
@@ -596,6 +623,64 @@ mod tests {
         assert!(req.name.is_none());
         assert!(req.is_enabled.is_none());
         assert!(req.auto_promote.is_none());
+    }
+
+    /// #7690: an update keeps the criteria it leaves out, removes those it
+    /// sends as `null` and sets the others.
+    #[tokio::test]
+    async fn test_update_rule_null_removes_a_criterion_db_7690() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (src, _sk, _sd) = tdh::create_repo(&pool, "staging", "generic").await;
+        let (tgt, _tk, _td) = tdh::create_repo(&pool, "local", "generic").await;
+        let rule = seed_rule(&pool, src, tgt).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let criteria = serde_json::json!({
+            "max_cve_severity": "high",
+            "allowed_licenses": ["MIT"],
+            "min_staging_hours": 48,
+            "max_artifact_age_days": 30,
+            "min_health_score": 70,
+        });
+        let criteria = criteria.as_object().unwrap();
+        let nulls: serde_json::Map<String, serde_json::Value> = criteria
+            .keys()
+            .map(|field| (field.clone(), serde_json::Value::Null))
+            .collect();
+
+        let mut answers = Vec::new();
+        for body in [
+            serde_json::Value::Object(criteria.clone()),
+            serde_json::json!({ "is_enabled": true }),
+            nulls.clone().into(),
+        ] {
+            let updated = super::update_rule(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Path(rule),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await
+            .expect("update rule")
+            .0;
+            let mut updated = serde_json::to_value(updated).unwrap();
+            let updated = updated.as_object_mut().unwrap();
+            updated.retain(|field, _| criteria.contains_key(field));
+            answers.push(updated.clone());
+        }
+        let _ = sqlx::query("DELETE FROM promotion_rules WHERE id = $1")
+            .bind(rule)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, src, admin).await;
+        tdh::cleanup(&pool, tgt, admin).await;
+
+        assert_eq!(&answers[0], criteria, "a value: set");
+        assert_eq!(&answers[1], criteria, "left out: kept");
+        assert_eq!(answers[2], nulls, "null: removed");
     }
 
     #[test]
