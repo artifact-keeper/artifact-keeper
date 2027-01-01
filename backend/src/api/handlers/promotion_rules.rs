@@ -12,16 +12,17 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::handlers::promotion::require_token_scope_for_pair;
+use crate::api::handlers::promotion::{require_token_scope_for_pair, validate_promotion_repos};
 use crate::api::handlers::repositories::{require_repo_id_config_visible, require_repo_id_visible};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::models::promotion::PromotionRule;
 use crate::models::security::AcceptedGradeStatus;
 use crate::services::promotion_rule_service::{
     CreatePromotionRuleInput, PromotionRuleService, RuleEvaluationResult, UpdatePromotionRuleInput,
 };
+use crate::services::repository_service::RepositoryService;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -216,6 +217,51 @@ fn ensure_rule_management_authorized(is_admin: bool) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Repository pair
+// ---------------------------------------------------------------------------
+
+/// Refuse a pair of repositories no promotion can go between (#7715): what a
+/// promotion itself refuses, and a repository paired with itself, which
+/// `validate_promotion_repos` lets pass.
+async fn require_promotable_pair(
+    db: &sqlx::PgPool,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<()> {
+    let repo_service = RepositoryService::new(db.clone());
+    let source = repo_service.get_by_id(source_repo_id).await?;
+    let target = repo_service.get_by_id(target_repo_id).await?;
+    if source.id == target.id {
+        return Err(AppError::Validation(
+            "Source and target must be different repositories".to_string(),
+        ));
+    }
+    validate_promotion_repos(&source, &target)
+}
+
+/// The violation every artifact has under a rule stored for a pair that
+/// [`require_promotable_pair`] refuses. Why the pair is refused tells the type
+/// or format of the target, so only a caller who may read the target sees it.
+async fn pair_violation(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    rule: &PromotionRule,
+) -> Result<Option<String>> {
+    let reason = match require_promotable_pair(db, rule.source_repo_id, rule.target_repo_id).await {
+        Ok(()) => return Ok(None),
+        Err(AppError::Validation(reason)) => reason,
+        Err(e) => return Err(e),
+    };
+    match require_repo_id_config_visible(db, auth, rule.target_repo_id, "").await {
+        Ok(()) => Ok(Some(reason)),
+        Err(AppError::NotFound(_)) => Ok(Some(
+            "Nothing can be promoted between the repositories of this rule".to_string(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Converters
 // ---------------------------------------------------------------------------
 
@@ -301,7 +347,8 @@ pub(crate) async fn list_rules(
     request_body = CreateRuleRequest,
     responses(
         (status = 200, description = "Promotion rule created", body = PromotionRuleResponse),
-        (status = 400, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error, or nothing can be promoted between the two repositories", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
         (status = 500, description = "Internal server error"),
     ),
     security(("bearer_auth" = []))
@@ -316,6 +363,7 @@ pub(crate) async fn create_rule(
     // two repositories, so a restricted token must name both
     // (GHSA-v5vh-rj82-h9p9).
     require_token_scope_for_pair(&auth, body.source_repo_id, body.target_repo_id)?;
+    require_promotable_pair(&state.db, body.source_repo_id, body.target_repo_id).await?;
     let service = PromotionRuleService::new(state.db.clone());
     let input = CreatePromotionRuleInput {
         name: body.name,
@@ -474,6 +522,9 @@ async fn evaluate_rule(
     )
     .await?;
 
+    // A rule from before the pair was checked on create (#7715).
+    let pair_violation = pair_violation(&state.db, &auth, &rule).await?;
+
     // Get all non-deleted artifacts in the source repo
     let artifact_ids: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
         r#"SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false ORDER BY created_at DESC"#,
@@ -494,9 +545,13 @@ async fn evaluate_rule(
     .await;
 
     for artifact_id in &artifact_ids {
-        let eval = service
+        let mut eval = service
             .evaluate_artifact(*artifact_id, &rule, may_acknowledge)
             .await?;
+        if let Some(violation) = &pair_violation {
+            eval.passed = false;
+            eval.violations.insert(0, violation.clone());
+        }
         if eval.passed {
             passed_count += 1;
         } else {
@@ -1120,5 +1175,169 @@ mod tests {
         );
         assert!(!auto, "a refused update must not change the rule");
         assert!(allowed.is_ok(), "allowlisted update: {:?}", allowed.err());
+    }
+
+    fn create_body(source: Uuid, target: Uuid) -> CreateRuleRequest {
+        serde_json::from_value(serde_json::json!({
+            "name": "r7715",
+            "source_repo_id": source,
+            "target_repo_id": target,
+        }))
+        .expect("create body")
+    }
+
+    /// #7715: a rule is created only for a pair a promotion accepts. Any other
+    /// pair answers 400, an unknown repository 404, and nothing is stored.
+    #[tokio::test]
+    async fn test_create_rule_refuses_a_pair_without_promotion_db_7715() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (local, _, _d1) = tdh::create_repo(&pool, "local", "npm").await;
+        let (release, _, _d2) = tdh::create_repo(&pool, "local", "npm").await;
+        let (staging, _, _d3) = tdh::create_repo(&pool, "staging", "npm").await;
+        let (remote, _, _d4) = tdh::create_repo(&pool, "remote", "npm").await;
+        let (group, _, _d5) = tdh::create_repo(&pool, "virtual", "npm").await;
+        let (generic, _, _d6) = tdh::create_repo(&pool, "local", "generic").await;
+        let repos = vec![local, release, staging, remote, group, generic];
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let create = |source: Uuid, target: Uuid| {
+            super::create_rule(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Json(create_body(source, target)),
+            )
+        };
+
+        let mut refused = Vec::new();
+        for (what, source, target) in [
+            ("another format", local, generic),
+            ("the same repository", local, local),
+            ("a remote source", remote, release),
+            ("a virtual source", group, release),
+            ("a staging target", local, staging),
+            ("a remote target", local, remote),
+        ] {
+            refused.push((what, create(source, target).await));
+        }
+        let unknown = create(local, Uuid::new_v4()).await;
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM promotion_rules WHERE source_repo_id = ANY($1)",
+        )
+        .bind(&repos)
+        .fetch_one(&pool)
+        .await
+        .expect("count rules");
+        let from_local = create(local, release).await;
+        let from_staging = create(staging, release).await;
+        let _ = sqlx::query("DELETE FROM promotion_rules WHERE source_repo_id = ANY($1)")
+            .bind(&repos)
+            .execute(&pool)
+            .await;
+        for repo in repos {
+            tdh::cleanup(&pool, repo, admin).await;
+        }
+
+        for (what, answer) in refused {
+            assert!(
+                matches!(answer, Err(AppError::Validation(_))),
+                "{what}: {answer:?}"
+            );
+        }
+        assert!(matches!(unknown, Err(AppError::NotFound(_))), "{unknown:?}");
+        assert_eq!(stored, 0, "a refused create stores nothing");
+        assert!(from_local.is_ok(), "local to local: {from_local:?}");
+        assert!(from_staging.is_ok(), "staging to local: {from_staging:?}");
+    }
+
+    /// #7715: a rule already stored for such a pair loads, fails every
+    /// artifact when evaluated, and can be edited and deleted. The reason
+    /// names the formats only to a caller who can read the target.
+    #[tokio::test]
+    async fn test_a_stored_rule_for_an_impossible_pair_fails_db_7715() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (member, mname) = tdh::create_user(&pool).await;
+        let (src, _, _sd) = tdh::create_repo(&pool, "local", "npm").await;
+        let (tgt, _, _td) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET visibility = 'private' WHERE id = $1")
+            .bind(tgt)
+            .execute(&pool)
+            .await
+            .expect("make the target private");
+        tdh::grant_repo_access(&pool, src, member).await;
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key) \
+             VALUES ($1, 'p7715/1.0', 'p7715', '1.0', 1, repeat('a', 64), \
+             'application/octet-stream', 'p7715')",
+        )
+        .bind(src)
+        .execute(&pool)
+        .await
+        .expect("seed artifact");
+        let rule = seed_rule(&pool, src, tgt).await;
+        // No criterion, so that only the pair can fail the rule.
+        sqlx::query("UPDATE promotion_rules SET max_cve_severity = NULL WHERE id = $1")
+            .bind(rule)
+            .execute(&pool)
+            .await
+            .expect("clear the criterion");
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let evaluate = |auth: AuthExtension| {
+            super::evaluate_rule(State(state.clone()), Extension(auth), Path(rule))
+        };
+
+        let by_admin = evaluate(tdh::admin_auth(admin, &aname)).await;
+        let by_member = evaluate(tdh::make_auth(member, &mname)).await;
+        let loaded = super::get_rule(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(rule),
+        )
+        .await;
+        let edited = super::update_rule(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(rule),
+            Json(serde_json::from_value(serde_json::json!({ "is_enabled": false })).unwrap()),
+        )
+        .await;
+        let deleted = super::delete_rule(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(rule),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM promotion_rules WHERE id = $1")
+            .bind(rule)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, src, member).await;
+        tdh::cleanup(&pool, tgt, admin).await;
+
+        let by_admin = by_admin.expect("evaluate as admin").0;
+        assert_eq!((by_admin.passed, by_admin.failed), (0, 1));
+        assert!(!by_admin.results[0].passed);
+        assert!(
+            by_admin.results[0].violations[0].contains("format mismatch"),
+            "{:?}",
+            by_admin.results[0].violations
+        );
+        let by_member = by_member.expect("evaluate as a member of the source").0;
+        assert_eq!((by_member.passed, by_member.failed), (0, 1));
+        assert!(
+            !format!("{:?}", by_member.results[0].violations).contains("Generic"),
+            "the target's format is hidden: {:?}",
+            by_member.results[0].violations
+        );
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(!edited.expect("edit an old rule").0.is_enabled);
+        assert!(deleted.is_ok(), "{deleted:?}");
     }
 }
