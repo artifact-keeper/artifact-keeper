@@ -1381,13 +1381,16 @@ impl MigrationService {
     /// Generate migration report
     #[allow(clippy::type_complexity)]
     pub async fn generate_report(&self, job_id: Uuid) -> Result<Uuid, MigrationError> {
-        let (config_json, status, started_at, finished_at): (
+        let (config_json, status, started_at, finished_at, source_type): (
             serde_json::Value,
             String,
             Option<chrono::DateTime<chrono::Utc>>,
             Option<chrono::DateTime<chrono::Utc>>,
+            String,
         ) = sqlx::query_as(
-            "SELECT config, status, started_at, finished_at FROM migration_jobs WHERE id = $1",
+            "SELECT j.config, j.status, j.started_at, j.finished_at, c.source_type \
+             FROM migration_jobs j JOIN source_connections c ON c.id = j.source_connection_id \
+             WHERE j.id = $1",
         )
         .bind(job_id)
         .fetch_one(&self.db)
@@ -1444,10 +1447,29 @@ impl MigrationService {
         .fetch_all(&self.db)
         .await?;
 
-        // Build summary JSON
+        // Neither adapter imports an event ledger or prior security decisions.
+        // Nexus may write a lastDownloaded marker. The option only tells us it
+        // was requested: a dry run, missing source date, or retention may leave
+        // no row. No job timestamp proves the start of reliable coverage.
+        let history_status = match source_type.as_str() {
+            "artifactory" | "nexus" => "not_imported",
+            _ => "unknown",
+        };
+        let marker_requested = (source_type == "nexus").then(|| {
+            config_json["import_source_timestamps"]
+                .as_bool()
+                .unwrap_or(false)
+        });
         let mut summary = serde_json::json!({
             "duration_seconds": duration,
             "total_bytes_transferred": transferred,
+            "history_coverage": {
+                "source_type": source_type,
+                "download_events": history_status,
+                "security_history": history_status,
+                "earliest_reliable_at": null,
+                "nexus_last_download_marker_requested": marker_requested,
+            },
         });
 
         for (item_type, total, comp, fail, skip) in &type_counts {
@@ -4222,6 +4244,58 @@ mod tests {
             .bind(conn_id)
             .execute(pool)
             .await;
+    }
+
+    #[tokio::test]
+    async fn test_report_history_coverage_7618() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (conn, job) = seed_job_with_figures(&pool, "history7618", (0, 0, 0, 0, 0, 0)).await;
+        let service = MigrationService::new(pool.clone());
+        for (source, timestamps, requested) in [
+            ("nexus", false, Some(false)),
+            ("nexus", true, Some(true)),
+            ("artifactory", true, None),
+        ] {
+            sqlx::query("UPDATE source_connections SET source_type = $2 WHERE id = $1")
+                .bind(conn)
+                .bind(source)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE migration_jobs SET status = 'completed', started_at = NOW(), \
+                 finished_at = NOW(), config = $2 WHERE id = $1",
+            )
+            .bind(job)
+            .bind(serde_json::json!({"import_source_timestamps": timestamps}))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            service.generate_report(job).await.unwrap();
+            let coverage: serde_json::Value = sqlx::query_scalar(
+                "SELECT summary->'history_coverage' FROM migration_reports WHERE job_id = $1",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                coverage,
+                serde_json::json!({
+                    "source_type": source,
+                    "download_events": "not_imported",
+                    "security_history": "not_imported",
+                    "earliest_reliable_at": null,
+                    "nexus_last_download_marker_requested": requested,
+                })
+            );
+        }
+        drop_job(&pool, job, conn).await;
     }
 
     /// The numerator write is absolute, and the worker's counters restart at
