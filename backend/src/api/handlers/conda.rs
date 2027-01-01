@@ -28691,7 +28691,12 @@ mod package_conditional_tests {
         let etag = format!("\"{sha}\"");
         for uri in layouts(key) {
             let (status, body, headers) = get(state, &uri, &[]).await;
-            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
             assert_eq!(&body[..], bytes, "{uri}");
             assert_eq!(headers[ETAG], etag.as_str(), "{uri}");
             let last_modified = headers
