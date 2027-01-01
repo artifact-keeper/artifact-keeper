@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
 use tracing::warn;
@@ -373,16 +374,73 @@ pub struct CatalogPrune {
     pub packages_removed: u64,
 }
 
+/// SQL expression for the last push of one `package_versions` row's container
+/// tag (#7676). Expects `pv`, `p` and `r` in scope.
+///
+/// `NULL` outside hosted container repositories, whose order does not use it:
+/// in a Remote the tag row is written by a pull. `oci_tags.updated_at` moves on
+/// every push of the tag, `package_versions.created_at` only on the first; it
+/// stands in when the tag row is gone (a tag restored from the trash). One
+/// lookup on the unique key `(repository_id, name, tag)` per version.
+pub fn version_pushed_at_sql() -> &'static str {
+    r#"(CASE
+    WHEN r.repo_type <> 'remote'
+         AND r.format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+    THEN COALESCE(
+        (
+            SELECT t_push.updated_at
+            FROM oci_tags t_push
+            WHERE t_push.repository_id = p.repository_id
+              AND t_push.name = p.name
+              AND t_push.tag = pv.version
+        ),
+        pv.created_at
+    )
+END)"#
+}
+
+/// One version with a live artifact, as [`newest_catalog_version`] ranks it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LiveCatalogVersion {
+    pub package_id: Uuid,
+    pub version: String,
+    pub size_bytes: i64,
+    /// See [`version_pushed_at_sql`]. `None` where the order does not use it.
+    pub pushed_at: Option<DateTime<Utc>>,
+}
+
+/// Every live version of the packages in `package_ids`.
+pub async fn live_catalog_versions(
+    db: &PgPool,
+    package_ids: &[Uuid],
+) -> sqlx::Result<Vec<LiveCatalogVersion>> {
+    let live_version = live_package_version_predicate();
+    let pushed_at = version_pushed_at_sql();
+    sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        r#"
+        SELECT pv.package_id, pv.version, pv.size_bytes, {pushed_at} AS pushed_at
+        FROM package_versions pv
+        JOIN packages p ON p.id = pv.package_id
+        JOIN repositories r ON r.id = p.repository_id
+        WHERE pv.package_id = ANY($1)
+          AND {live_version}
+        "#
+    )))
+    .bind(package_ids)
+    .fetch_all(db)
+    .await
+}
+
 /// The newest of `versions` of a `format` repository by the catalog's own
 /// ordering ([`CatalogVersion`], the rule the publish upsert uses to move
-/// `packages.version` forward), with its size. `None` for an empty slice.
+/// `packages.version` forward). `None` when there is none.
 pub fn newest_catalog_version<'a>(
     format: &str,
-    versions: &'a [(String, i64)],
-) -> Option<&'a (String, i64)> {
+    versions: impl IntoIterator<Item = &'a LiveCatalogVersion>,
+) -> Option<&'a LiveCatalogVersion> {
     versions
-        .iter()
-        .max_by_key(|v| CatalogVersion::new(format, &v.0))
+        .into_iter()
+        .max_by_key(|v| CatalogVersion::new(format, &v.version).pushed_at(v.pushed_at))
 }
 
 /// What [`refresh_package_latest`] found and did.
@@ -443,24 +501,11 @@ pub async fn refresh_package_latest(
         return Ok(out);
     }
 
-    let live_version = live_package_version_predicate();
-    let live: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        r#"
-        SELECT pv.version, pv.size_bytes
-        FROM package_versions pv
-        JOIN packages p ON p.id = pv.package_id
-        JOIN repositories r ON r.id = p.repository_id
-        WHERE pv.package_id = $1
-          AND {live_version}
-        "#
-    )))
-    .bind(package_id)
-    .fetch_all(db)
-    .await?;
-    let Some((newest, size)) = newest_catalog_version(&format, &live) else {
+    let live = live_catalog_versions(db, &[package_id]).await?;
+    let Some(newest) = newest_catalog_version(&format, &live) else {
         return Ok(out);
     };
-    if *newest == current {
+    if newest.version == current {
         return Ok(out);
     }
     out.moved = sqlx::query(
@@ -469,8 +514,8 @@ pub async fn refresh_package_latest(
     )
     .bind(package_id)
     .bind(&current)
-    .bind(newest)
-    .bind(size)
+    .bind(&newest.version)
+    .bind(newest.size_bytes)
     .execute(db)
     .await?
     .rows_affected()
@@ -828,16 +873,17 @@ impl PackageService {
         // both cases (a fresh insert is the same version and updates,
         // matching the old `inserted => true` arm). `updated_at` is bumped by
         // the follow-up statement on every path, exactly as before. The
-        // format comes back with the row, one primary-key read in the same
-        // statement: remote pulls take this path too.
-        let (package_id, current_version, format): (Uuid, String, String) = sqlx::query_as(
+        // format and type come back with the row, two primary-key reads in
+        // the same statement: remote pulls take this path too.
+        let row: (Uuid, String, String, String) = sqlx::query_as(
             r#"
             INSERT INTO packages (repository_id, name, version, description, size_bytes, metadata)
             VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (repository_id, name) DO UPDATE
                 SET updated_at = packages.updated_at
             RETURNING id, version,
-                      (SELECT r.format::text FROM repositories r WHERE r.id = $1)
+                      (SELECT r.format::text FROM repositories r WHERE r.id = $1),
+                      (SELECT r.repo_type::text FROM repositories r WHERE r.id = $1)
             "#,
         )
         .bind(repository_id)
@@ -849,9 +895,14 @@ impl PackageService {
         .fetch_one(&mut *conn)
         .await?;
 
-        // A prerelease does not replace a release (#7660).
+        let (package_id, current_version, format, repo_type) = row;
+
+        // A prerelease does not replace a release (#7660). Of two container
+        // tags that are no versions, this one is the newest push, except in a
+        // Remote, where it was only pulled (#7676).
+        let pushed_now = (repo_type != "remote").then(Utc::now);
         let should_update_package_row = version == current_version
-            || CatalogVersion::new(&format, version)
+            || CatalogVersion::new(&format, version).pushed_at(pushed_now)
                 >= CatalogVersion::new(&format, &current_version);
 
         // Keep `package_versions` deterministic when a package format
@@ -1883,11 +1934,21 @@ mod tests {
             ("npm", &["1.0.0", "1.0.0-rc.1"][..], "1.0.0"),
             ("npm", &["1.0.0-rc.1", "1.0.0"], "1.0.0"),
             ("npm", &["1.10.0", "2.0.0-beta.1"], "1.10.0"),
-            ("npm", &["1.0.0-beta.2", "1.0.0-beta.10", "1.0.0-beta.9"], "1.0.0-beta.10"),
+            (
+                "npm",
+                &["1.0.0-beta.2", "1.0.0-beta.10", "1.0.0-beta.9"],
+                "1.0.0-beta.10",
+            ),
             ("maven", &["2.0", "2.0-rc1"], "2.0"),
             ("pypi", &["1.0", "1.1rc1"], "1.0"),
             ("debian", &["1.0", "1.0-1"], "1.0-1"),
             ("rpm", &["1.0", "1.0-1"], "1.0-1"),
+            // An older version published later does not become Latest. Only
+            // container tags go by the time of the push (#7676).
+            ("maven", &["2.0", "1.0"], "2.0"),
+            ("rpm", &["2.0-1", "1.0-1"], "2.0-1"),
+            ("conda", &["2.0", "1.0"], "2.0"),
+            ("generic", &["2.0.0", "1.0.0"], "2.0.0"),
         ] {
             let Some(fx) = tdh::Fixture::setup("local", format).await else {
                 return;
@@ -1913,6 +1974,60 @@ mod tests {
             let row = row.expect("catalog row");
             assert_eq!(row.version, want, "{format}: {published:?}");
             assert_eq!(row.versions.len(), published.len(), "every version is kept");
+        }
+    }
+
+    /// #7676: Latest of a container package is its highest version tag, else
+    /// the tag pushed last, with that tag's size. In a Remote a pulled tag is
+    /// not a push, so the order of the pulls makes no difference.
+    #[tokio::test]
+    async fn docker_latest_is_the_highest_version_tag_or_the_newest_push_7676() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        for (repo_type, tags, want) in [
+            ("local", &["2.0.0", "sha-abc", "2.1.0"][..], "2.1.0"),
+            (
+                "local",
+                &["2.1.0", "latest", "sha-abc", "20240101"],
+                "2.1.0",
+            ),
+            ("local", &["1", "latest", "r7"], "1"),
+            ("local", &["3.0.0", "2.9.9"], "3.0.0"),
+            ("local", &["3.0.0", "4.0.0-rc1"], "3.0.0"),
+            ("local", &["sha-b", "latest", "sha-a"], "sha-a"),
+            ("remote", &["3.0.0", "2.9.9", "latest"], "3.0.0"),
+            ("remote", &["stable", "edge"], "stable"),
+            ("remote", &["edge", "stable"], "stable"),
+        ] {
+            let Some(fx) = tdh::Fixture::setup(repo_type, "docker").await else {
+                return;
+            };
+            let service = PackageService::new(fx.pool.clone());
+            for (i, tag) in tags.iter().enumerate() {
+                service
+                    .create_or_update_from_artifact(
+                        fx.repo_id,
+                        "demo",
+                        tag,
+                        i as i64 + 1,
+                        &format!("{i:064}"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("catalog the tag");
+            }
+            let latest: (String, i64) = sqlx::query_as(
+                "SELECT version, size_bytes FROM packages WHERE repository_id = $1 AND name = 'demo'",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("catalog row");
+            fx.teardown().await;
+
+            let size = tags.iter().position(|t| *t == want).expect("tag") as i64 + 1;
+            assert_eq!(latest, (want.to_string(), size), "{repo_type}: {tags:?}");
         }
     }
 
