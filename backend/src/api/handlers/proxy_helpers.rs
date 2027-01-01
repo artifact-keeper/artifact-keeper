@@ -14199,8 +14199,10 @@ async fn run_scan_within(
 
 /// Write the verdict row. When `observed` is set, only if the row still has that
 /// `scanned_at` (`None` inside: no row), and the return says whether it did. A
-/// write that fails is logged and counts as done: the verdict still decides the
-/// request.
+/// failed write, like a timed-out write, is inconclusive for all waiters.
+/// One worker can serve multiple callers with different Virtual policies.
+/// In particular the worker must never decide on behalf of its waiters
+/// that an older set of licenses can substitute for the new scan.
 #[allow(clippy::too_many_arguments)]
 async fn record_verdict_row(
     pss: &crate::services::proxy_scan_service::ProxyScanService,
@@ -14254,10 +14256,7 @@ async fn record_verdict_row(
         Ok(written) => Ok(written),
         Err(e) => {
             tracing::warn!(repo_id = %repo_id, file = %filename, error = %e, "failed to persist proxy scan verdict");
-            if pss.requires_license_evidence(repo_id).await {
-                return Err(ProxyScanInconclusive::ScanFailed);
-            }
-            Ok(true)
+            Err(ProxyScanInconclusive::ScanFailed)
         }
     }
 }
@@ -19679,6 +19678,50 @@ mod tests {
             );
         }
         tdh::drop_proxy_verdicts(&fx.pool, &[digest]).await;
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_license_failed_write_cannot_satisfy_virtual_waiter_6783() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::security::RawPackage;
+        use crate::services::proxy_license;
+        use crate::services::proxy_scan_service::{ProxyScanService, ProxySeverityGate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let parent = tdh::Fixture::setup("virtual", "pypi").await.unwrap();
+        tdh::link_virtual_member(&fx.pool, parent.repo_id, fx.repo_id, 0).await;
+        sqlx::query("INSERT INTO license_policies (repository_id, name, denied_licenses, action, allow_unknown)
+                     VALUES ($1, 'virtual only', ARRAY['GPL-3.0-only'], 'block', true)")
+            .bind(parent.repo_id).execute(&fx.pool).await.unwrap();
+        let svc = ProxyScanService::new(fx.pool.clone());
+        let digest = format!("{0}{0}", Uuid::new_v4().simple());
+        let mut verdict = rescan_verdict(None, Some(1));
+        verdict.packages.push(RawPackage {
+            name: "demo".into(),
+            version: None,
+            purl: None,
+            source_target: None,
+            license: Some("GPL-3.0-only".into()),
+        });
+        // PostgreSQL TEXT rejects NUL. Fail the write without changing the
+        // schema or affecting another test sharing this database.
+        verdict.scanner_version = Some("invalid\0version".into());
+        let id = fx.repo_id;
+        let key = digest.clone();
+        proxy_license::request_scope(async {
+            proxy_license::remember_chain([(id, parent.repo_id)].into_iter());
+            assert!(proxy_license::needs_gate(&fx.pool, id).await.unwrap());
+            let result = tokio::spawn(async move {
+                record_compared_verdict(&svc, id, &key, "demo.whl", &verdict, None, None, false).await.map(|_| verdict)
+            }).await.unwrap();
+            assert!(matches!(result, Err(ProxyScanInconclusive::ScanFailed)));
+            let outcome = scan_inline_serve_decision(result, ProxySeverityGate::BlockOnAny, id, "demo.whl", &digest);
+            assert!(matches!(outcome, ProxyScanServeOutcome::Deny(r) if r.status() == StatusCode::LOCKED));
+        }).await;
+        parent.teardown().await;
         fx.teardown().await;
     }
 

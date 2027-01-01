@@ -1295,13 +1295,6 @@ impl ProxyScanService {
         Self { db }
     }
 
-    /// On a failed write the gate cannot rely on the previous scan's licenses.
-    pub(crate) async fn requires_license_evidence(&self, repository_id: Uuid) -> bool {
-        super::proxy_license::needs_gate(&self.db, repository_id)
-            .await
-            .unwrap_or(true)
-    }
-
     /// Look up a stored verdict for `(checksum_sha256, scan_type)`.
     pub async fn lookup_verdict(
         &self,
