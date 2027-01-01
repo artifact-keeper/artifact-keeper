@@ -10657,8 +10657,10 @@ mod tests {
             }
 
             /// Review nit: a tenant-scoped admin rejecting another tenant's
-            /// approval gets the same 404 as a nonexistent approval, whether
-            /// it is pending or already decided, and nothing changes.
+            /// approval with a credential that cannot read it gets the same
+            /// 404 as a nonexistent approval, whether it is pending or already
+            /// decided, and nothing changes. One that can read it gets the 403
+            /// of approve (#7714, tested in `approval.rs`).
             #[tokio::test]
             async fn reject_approval_cross_tenant_answers_like_missing() {
                 let Some(w) = world().await else { return };
@@ -10674,10 +10676,13 @@ mod tests {
                 // Admin-capable, but holds grants only on release-c.
                 let other_tenant = make_tenant_admin(&w.pool, "v5vh-xt").await;
                 grant_repo(&w.pool, other_tenant, w.c).await;
+                // Without a reading scope the private repositories are hidden.
+                let mut no_read = admin_ext(other_tenant);
+                no_read.scopes = Some(vec!["write:repositories".to_string()]);
                 let reject = |id: Uuid| {
                     approval::reject_promotion(
                         State(w.state.clone()),
-                        Extension(admin_ext(other_tenant)),
+                        Extension(no_read.clone()),
                         Path(id),
                         Json(review()),
                     )
