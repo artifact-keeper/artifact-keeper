@@ -285,10 +285,14 @@ END)"#
 }
 
 /// Download counts of the packages in `package_ids` (#5346): the sum of their
-/// live versions' counts ([`version_download_count_sql`]), so a package
-/// reports the total of the versions its version list shows. One statement
+/// live versions' counts ([`version_download_count_sql`]). One statement
 /// for a whole listing page. A package missing from the map, or mapped to
 /// `None`, is not tracked (a Remote package with no version digest).
+///
+/// In an OCI repository the tags of one image share its digest, and each tag
+/// reports the pulls of that digest: a pull by digest names no tag, so there
+/// is no count per tag. The package total therefore counts each digest once
+/// (#7672) and can be lower than the sum over its version list.
 pub async fn package_download_counts(
     db: &PgPool,
     package_ids: &[Uuid],
@@ -298,12 +302,27 @@ pub async fn package_download_counts(
     }
     let sql = format!(
         r#"
+        WITH counted AS (
+            SELECT DISTINCT ON (
+                       pv.package_id,
+                       CASE
+                           WHEN r.format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                                AND pv.checksum_sha256 <> ''
+                           THEN pv.checksum_sha256::text
+                           ELSE pv.id::text
+                       END
+                   ) pv.id
+            FROM packages p
+            JOIN repositories r ON r.id = p.repository_id
+            JOIN package_versions pv ON pv.package_id = p.id
+            WHERE p.id = ANY($1)
+              AND {live}
+        )
         SELECT p.id, SUM({count})::BIGINT
-        FROM packages p
+        FROM counted
+        JOIN package_versions pv ON pv.id = counted.id
+        JOIN packages p ON p.id = pv.package_id
         JOIN repositories r ON r.id = p.repository_id
-        JOIN package_versions pv ON pv.package_id = p.id
-        WHERE p.id = ANY($1)
-          AND {live}
         GROUP BY p.id
         "#,
         count = version_download_count_sql(),

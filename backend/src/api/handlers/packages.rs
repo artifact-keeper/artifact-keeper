@@ -2701,5 +2701,60 @@ mod tests {
             assert_eq!(hub_listed, 3, "the library/ path counts for dl-hub");
             assert_eq!(org_listed, 1, "dl-org/dl-hub counts only its own pull");
         }
+
+        /// #7672: the tags of one image share its digest, so the package counts
+        /// a pull once however many tags name it. Two images add up, and each
+        /// tag still reports the pulls of its digest.
+        #[tokio::test]
+        async fn docker_package_counts_a_pull_once_for_all_tags_7672() {
+            let Some(f) = tdh::Fixture::setup("local", "docker").await else {
+                return;
+            };
+            let (first, second) = ("a".repeat(64), "b".repeat(64));
+            let mut pkg = Uuid::nil();
+            for (tag, digest) in [
+                ("3", &first),
+                ("3.1", &first),
+                ("3.1.4", &first),
+                ("stable", &first),
+                ("2.0.0", &second),
+            ] {
+                // The catalog rows have the same shape as a Remote's; the
+                // manifest row below is what makes the tag live here.
+                pkg = seed_remote_version(&f.pool, f.repo_id, "dl-tags", tag, digest).await;
+                let id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key) \
+                     VALUES ($1, $2, $3, $4, 1, $5, \
+                     'application/vnd.oci.image.manifest.v1+json', $6) RETURNING id",
+                )
+                .bind(f.repo_id)
+                .bind(format!("v2/dl-tags/manifests/{tag}"))
+                .bind(format!("dl-tags:{tag}"))
+                .bind(tag)
+                .bind(digest)
+                .bind(format!("oci-manifests/sha256:{digest}"))
+                .fetch_one(&f.pool)
+                .await
+                .expect("seed manifest row");
+                match tag {
+                    "3.1" => record_downloads(&f.pool, id, 2).await,
+                    "2.0.0" => record_downloads(&f.pool, id, 1).await,
+                    _ => {}
+                }
+            }
+
+            let versions = version_counts(&f, pkg).await;
+            let detail = package_count(&f, pkg).await;
+            let listed = listed_count(&f, "dl-tags").await;
+            f.teardown().await;
+
+            for tag in ["3", "3.1", "3.1.4", "stable"] {
+                assert_eq!(versions[tag], 2, "{tag} reports the pulls of its digest");
+            }
+            assert_eq!(versions["2.0.0"], 1);
+            assert_eq!(detail, 3, "two pulls of one image and one of the other");
+            assert_eq!(listed, 3);
+        }
     }
 }
