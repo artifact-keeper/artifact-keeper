@@ -198,6 +198,29 @@ pub(crate) fn scanner_adapter_probe_urls(config: &Config) -> Vec<(&'static str, 
     urls
 }
 
+/// The services [`HealthMonitorService::check_all_services`] probes with this
+/// configuration. `alert_state` keeps the last row of a service that was
+/// removed from it, which says nothing about today (#7704). A probe added
+/// there must be named here.
+pub(crate) fn monitored_services(config: &Config) -> Vec<&'static str> {
+    let mut names = vec!["database", "storage"];
+    names.extend(scanner_adapter_probe_urls(config).iter().map(|(n, _)| *n));
+    for (name, configured) in [
+        ("trivy", config.trivy_url.is_some()),
+        ("opensearch", config.opensearch_url.is_some()),
+        ("openscap", config.openscap_url.is_some()),
+        (
+            "dependency-track",
+            dependency_track_probe_url(config).is_some(),
+        ),
+    ] {
+        if configured {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// `Some((postgres_started_at, last_check))` when Postgres started after the
 /// last recorded database check, i.e. it restarted in between (#5651). No
 /// previous check (a fresh install) is not a restart.
@@ -1546,6 +1569,55 @@ mod tests {
         let again = monitor.check_database().await.expect("check");
         assert_eq!(again.len(), 1, "{again:?}");
         assert_eq!(again[0].status, "healthy");
+    }
+
+    /// #7704: [`monitored_services`] names exactly the services a check
+    /// records, so the alert list hides none of them.
+    #[tokio::test]
+    async fn monitored_services_are_the_ones_a_check_records_7704() {
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let monitor = HealthMonitorService::new(
+            iso.pool.clone(),
+            MonitorConfig {
+                check_timeout_secs: 2,
+                ..MonitorConfig::default()
+            },
+        );
+        // Nothing listens on port 9 (discard) on the test host.
+        let url = || Some("http://127.0.0.1:9".to_string());
+        let all = Config {
+            trivy_adapter_url: url(),
+            scan_worker_trivy_adapter_url: Some("http://127.0.0.1:9/worker".to_string()),
+            trivy_url: url(),
+            opensearch_url: url(),
+            openscap_url: url(),
+            dependency_track_url: url(),
+            dependency_track_enabled: true,
+            ..Config::default()
+        };
+        // Disabled, although its URL is still set.
+        let none = Config {
+            dependency_track_url: url(),
+            ..Config::default()
+        };
+        let storage: Arc<dyn StorageBackend> = Arc::new(DownStorage);
+        for (config, count) in [(all, 8), (none, 2)] {
+            let checked: std::collections::BTreeSet<String> = monitor
+                .check_all_services(&config, Some(&storage))
+                .await
+                .expect("check")
+                .into_iter()
+                .map(|e| e.service_name)
+                .collect();
+            let named: std::collections::BTreeSet<String> = monitored_services(&config)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(named, checked);
+            assert_eq!(named.len(), count);
+        }
     }
 
     // -----------------------------------------------------------------------
