@@ -1796,7 +1796,36 @@ impl ScanResultService {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        let prepared = Self::prepare_scan_placeholder_on(
+            &mut tx,
+            artifact_id,
+            repository_id,
+            checksum_sha256,
+            scan_type,
+            ttl_days,
+            zero_findings_ttl_days,
+            oci_identity,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(prepared)
+    }
 
+    /// [`Self::prepare_scan_placeholder`] in the caller's transaction, which
+    /// holds the advisory lock until it ends.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_scan_placeholder_on(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        checksum_sha256: &str,
+        scan_type: &str,
+        ttl_days: i32,
+        zero_findings_ttl_days: i32,
+        oci_identity: Option<&str>,
+    ) -> Result<(Uuid, bool)> {
         // Serialize concurrent preparers for this (artifact_id, scan_type)
         // so the re-check below sees any placeholder a racing caller has
         // already committed. Transaction-scoped lock is released on commit
@@ -1811,7 +1840,7 @@ impl ScanResultService {
         sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
             .bind(lock_key_a)
             .bind(lock_key_b)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1857,14 +1886,11 @@ impl ScanResultService {
             OCI_MANIFEST_SCAN_IDENTITY,
             OCI_MANIFEST_FILE_SCAN_IDENTITY,
         ])
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if let Some((id,)) = completed {
-            tx.commit()
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
             return Ok((id, false));
         }
 
@@ -1886,19 +1912,35 @@ impl ScanResultService {
         .bind(artifact_id)
         .bind(checksum_sha256)
         .bind(scan_type)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if let Some((id,)) = running {
-            tx.commit()
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
             return Ok((id, false));
         }
 
         // 3. No reusable or in-flight row: insert a fresh placeholder.
-        let (id,): (Uuid,) = sqlx::query_as(
+        let id = Self::insert_scan_placeholder_on(
+            conn,
+            artifact_id,
+            repository_id,
+            checksum_sha256,
+            scan_type,
+        )
+        .await?;
+        Ok((id, true))
+    }
+
+    /// Insert a `running` placeholder row in the caller's transaction.
+    pub(crate) async fn insert_scan_placeholder_on(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        checksum_sha256: &str,
+        scan_type: &str,
+    ) -> Result<Uuid> {
+        sqlx::query_scalar(
             r#"
             INSERT INTO scan_results
                 (artifact_id, repository_id, scan_type, status, started_at, checksum_sha256)
@@ -1910,15 +1952,30 @@ impl ScanResultService {
         .bind(repository_id)
         .bind(scan_type)
         .bind(checksum_sha256)
-        .fetch_one(&mut *tx)
+        .fetch_one(conn)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
 
-        tx.commit()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok((id, true))
+    /// Those of the rows `ids` of an artifact still waiting for their scan, as
+    /// `(scan_type, id)`. A row a queue worker inserted for itself (it carries
+    /// that worker's claim) is left out: its own job settles it.
+    pub(crate) async fn waiting_placeholders_on(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<(String, Uuid)>> {
+        sqlx::query_as(
+            "SELECT scan_type, id FROM scan_results \
+             WHERE id = ANY($1) AND artifact_id = $2 AND status = 'running' \
+               AND queue_claim_token IS NULL \
+             ORDER BY scan_type",
+        )
+        .bind(ids)
+        .bind(artifact_id)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Copy scan results from a source scan to a new artifact.
