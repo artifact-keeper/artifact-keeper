@@ -39,6 +39,7 @@ use crate::services::audit_service::{
 use crate::services::auth_config_service::AuthConfigService;
 use crate::services::auth_config_service::SamlConfigRow;
 use crate::services::auth_config_service::SsoProviderInfo;
+use crate::services::auth_config_service::SsoSession;
 use crate::services::auth_service::{AuthService, FederatedCredentials};
 use crate::services::http_client::{read_json_capped, MAX_OIDC_RESPONSE_BYTES};
 use crate::services::metrics_service::AuthFailureReason;
@@ -660,7 +661,7 @@ async fn finish_silent_denied(state: &SharedState, sso_state: Option<&str>) -> R
         OidcCallbackQuery,
     ),
     responses(
-        (status = 307, description = "Redirect to frontend with exchange code, or to /callback?silent_denied=1 when a prompt=none probe found no IdP session"),
+        (status = 307, description = "Redirect to frontend with exchange code, to /callback?silent_denied=1 when a prompt=none probe found no IdP session, or, for a request that accepts text/html, to /callback?error=<code> instead of the 400 or 401 (#7668)"),
         (status = 200, description = "A login started with client=cli: a text/plain page showing the exchange code; no session is set in the browser", content_type = "text/plain"),
         (status = 400, description = "Invalid callback parameters", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "IdP error, invalid/expired SSO state, or a login not started in this browser (#5486)", body = crate::api::openapi::ErrorResponse),
@@ -674,47 +675,7 @@ pub async fn oidc_callback(
     headers: HeaderMap,
     base_url: OidcBaseUrl,
 ) -> Result<Response> {
-    // Resolve parameter shape BEFORE hitting the session store. Empty state or
-    // code is a malformed callback (400), an IdP error redirect is a 401, not a
-    // CSRF failure. See `resolve_oidc_callback` doc comment.
-    let (auth_code, sso_state) = match resolve_oidc_callback(&params)? {
-        ResolvedOidcCallback::Proceed { code, state } => (code, state),
-        ResolvedOidcCallback::SilentDenied => {
-            return Ok(finish_silent_denied(&state, params.state.as_deref()).await);
-        }
-    };
-
-    // Validate SSO session (CSRF check), then delegate to shared logic.
-    //
-    // Security: the path id MUST match the provider_id that was bound to the
-    // SSO session at login time. Without this check, an attacker can mint a
-    // valid (state, code) pair against provider A and replay the callback at
-    // /oidc/{B}/callback so the PKCE code_verifier and code travel to
-    // provider B's token endpoint. We derive provider_id from the session
-    // (the authoritative side) and reject if the URL path disagrees.
-    //
-    // #5486: and the state must have been minted for THIS browser, checked
-    // before the state is consumed.
-    let (binding, handoff) = require_callback_binding(&state, &headers, &sso_state, "oidc").await?;
-    let session = AuthConfigService::validate_sso_session(&state.db, &sso_state)
-        .await
-        .inspect_err(|e| record_sso_auth_failure(e, AuthFailureReason::InvalidToken))?;
-    if session.provider_id != id {
-        let err = AppError::Authentication("SSO state does not match provider".to_string());
-        record_sso_auth_failure(&err, AuthFailureReason::InvalidToken);
-        return Err(err);
-    }
-    oidc_callback_inner(
-        state,
-        session.provider_id,
-        auth_code,
-        session.nonce,
-        session.pkce_code_verifier,
-        base_url,
-        binding,
-        handoff,
-    )
-    .await
+    run_oidc_callback(state, Some(id), params, headers, base_url).await
 }
 
 /// Handle OIDC callback without provider UUID in the path.
@@ -729,21 +690,33 @@ pub async fn oidc_callback_generic(
     headers: HeaderMap,
     base_url: OidcBaseUrl,
 ) -> Result<Response> {
-    // Resolve parameter shape BEFORE hitting the session store. See
-    // `resolve_oidc_callback` doc comment.
-    let (auth_code, sso_state) = match resolve_oidc_callback(&params)? {
-        ResolvedOidcCallback::Proceed { code, state } => (code, state),
-        ResolvedOidcCallback::SilentDenied => {
+    run_oidc_callback(state, None, params, headers, base_url).await
+}
+
+/// Both callback routes. `path_provider` is the provider id in the path, if
+/// the route has one.
+async fn run_oidc_callback(
+    state: SharedState,
+    path_provider: Option<Uuid>,
+    params: OidcCallbackQuery,
+    headers: HeaderMap,
+    base_url: OidcBaseUrl,
+) -> Result<Response> {
+    // Resolve parameter shape BEFORE hitting the session store. Empty state or
+    // code is a malformed callback (400), an IdP error redirect is a 401, not a
+    // CSRF failure. See `resolve_oidc_callback` doc comment.
+    let (auth_code, sso_state) = match resolve_oidc_callback(&params) {
+        Ok(ResolvedOidcCallback::Proceed { code, state }) => (code, state),
+        Ok(ResolvedOidcCallback::SilentDenied) => {
             return Ok(finish_silent_denied(&state, params.state.as_deref()).await);
         }
+        Err(e) => return refuse_oidc_callback(&headers, params.error.as_deref(), e),
     };
-
-    // The state must have been minted for this browser (#5486), then the SSO
-    // session is consumed and resolves the provider.
-    let (binding, handoff) = require_callback_binding(&state, &headers, &sso_state, "oidc").await?;
-    let session = AuthConfigService::validate_sso_session(&state.db, &sso_state)
-        .await
-        .inspect_err(|e| record_sso_auth_failure(e, AuthFailureReason::InvalidToken))?;
+    let (session, binding, handoff) =
+        match take_oidc_login(&state, &headers, &sso_state, path_provider).await {
+            Ok(login) => login,
+            Err(e) => return refuse_oidc_callback(&headers, None, e),
+        };
     oidc_callback_inner(
         state,
         session.provider_id,
@@ -755,6 +728,71 @@ pub async fn oidc_callback_generic(
         handoff,
     )
     .await
+}
+
+/// Validate the SSO session of a callback (CSRF check) and consume it.
+///
+/// Security: a provider id in the path MUST match the provider_id that was
+/// bound to the SSO session at login time. Without this check, an attacker can
+/// mint a valid (state, code) pair against provider A and replay the callback
+/// at /oidc/{B}/callback so the PKCE code_verifier and code travel to
+/// provider B's token endpoint. We derive provider_id from the session
+/// (the authoritative side) and reject if the URL path disagrees.
+///
+/// #5486: and the state must have been minted for THIS browser, checked
+/// before the state is consumed.
+async fn take_oidc_login(
+    state: &SharedState,
+    headers: &HeaderMap,
+    sso_state: &str,
+    path_provider: Option<Uuid>,
+) -> Result<(SsoSession, String, FederatedHandoff)> {
+    let (binding, handoff) = require_callback_binding(state, headers, sso_state, "oidc").await?;
+    let session = AuthConfigService::validate_sso_session(&state.db, sso_state)
+        .await
+        .inspect_err(|e| record_sso_auth_failure(e, AuthFailureReason::InvalidToken))?;
+    if path_provider.is_some_and(|id| id != session.provider_id) {
+        let err = AppError::Authentication("SSO state does not match provider".to_string());
+        record_sso_auth_failure(&err, AuthFailureReason::InvalidToken);
+        return Err(err);
+    }
+    Ok((session, binding, handoff))
+}
+
+/// Answer a callback refused before the code exchange (#7668). A browser
+/// (`Accept` lists `text/html`) goes to the frontend's `/callback` page, which
+/// explains the error and links to the login; any other client keeps the JSON
+/// error, and so does a server-side failure.
+///
+/// The location is a fixed local path with a code from a fixed list. Anyone
+/// can craft a callback link, so nothing else of the request (the provider's
+/// `error_description`, an unknown `error`, the state) may reach the page.
+#[allow(clippy::result_large_err)]
+fn refuse_oidc_callback(
+    headers: &HeaderMap,
+    idp_error: Option<&str>,
+    err: AppError,
+) -> Result<Response> {
+    let accepts_html = headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.to_ascii_lowercase().contains("text/html"));
+    if !accepts_html {
+        return Err(err);
+    }
+    let code = match (&err, idp_error.filter(|e| !e.is_empty())) {
+        (AppError::Authentication(_), Some("access_denied")) => "access_denied",
+        (AppError::Authentication(_), Some("invalid_request")) => "invalid_request",
+        (AppError::Authentication(_), Some("server_error")) => "server_error",
+        (AppError::Authentication(_), Some("temporarily_unavailable")) => "temporarily_unavailable",
+        (AppError::Authentication(_), Some(_)) => "login_failed",
+        // An unknown, used or expired state, or another browser's.
+        (AppError::Authentication(_), None) => "expired",
+        (AppError::Validation(_), _) => "invalid_request",
+        _ => return Err(err),
+    };
+    Ok(Redirect::temporary(&format!("/callback?error={code}")).into_response())
 }
 
 /// Shared OIDC callback logic used by both the provider-specific and generic
@@ -5188,6 +5226,113 @@ mod tests {
             2
         );
         assert_eq!(counted.get("ak_auth_failures_total", &[]), 2);
+    }
+
+    /// #7668: a browser whose OIDC login the provider or the state check
+    /// refuses lands on the frontend's error page, with a code from a fixed
+    /// list and nothing else of the request. Other clients keep the JSON.
+    #[tokio::test]
+    async fn refused_oidc_callbacks_send_a_browser_to_the_error_page_7668() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        const HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ph-7668-{}", Uuid::new_v4()));
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let secret = state.config.jwt_secret.clone();
+        let app = tdh::router_anon(super::router(), state);
+        let call = |uri: String, accept: Option<&str>, cookie: Option<&str>| {
+            let mut req = axum::http::Request::builder().uri(uri);
+            if let Some(accept) = accept {
+                req = req.header("accept", accept);
+            }
+            if let Some(cookie) = cookie {
+                req = req.header("cookie", cookie);
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let (status, body, headers) = tdh::send_with_headers(app, req).await;
+                let location = headers
+                    .get("location")
+                    .map(|v| v.to_str().unwrap().to_string());
+                assert!(!headers.contains_key("set-cookie"), "no session is set");
+                (status, location, body)
+            }
+        };
+
+        let provider_id = Uuid::new_v4();
+        for route in [
+            "/oidc/callback".to_string(),
+            format!("/oidc/{provider_id}/callback"),
+        ] {
+            for (query, json_status, code) in [
+                (
+                    "error=access_denied&error_description=Call+555&state=x",
+                    StatusCode::UNAUTHORIZED,
+                    "access_denied",
+                ),
+                (
+                    "error=temporarily_unavailable",
+                    StatusCode::UNAUTHORIZED,
+                    "temporarily_unavailable",
+                ),
+                (
+                    "error=https%3A%2F%2Fevil.example%26x&error_description=Call+555",
+                    StatusCode::UNAUTHORIZED,
+                    "login_failed",
+                ),
+                ("code=x&state=unknown", StatusCode::UNAUTHORIZED, "expired"),
+                ("state=x", StatusCode::BAD_REQUEST, "invalid_request"),
+            ] {
+                let uri = format!("{route}?{query}");
+                let (status, location, _) = call(uri.clone(), Some(HTML), None).await;
+                assert_eq!(status, StatusCode::TEMPORARY_REDIRECT, "{uri}");
+                assert_eq!(location, Some(format!("/callback?error={code}")), "{uri}");
+                for accept in [None, Some("application/json"), Some("*/*")] {
+                    let (status, location, body) = call(uri.clone(), accept, None).await;
+                    assert_eq!((status, location), (json_status, None), "{uri} {accept:?}");
+                    serde_json::from_slice::<serde_json::Value>(&body).expect("JSON error");
+                }
+            }
+
+            // The silent probe's answer does not depend on `Accept`.
+            for accept in [None, Some(HTML)] {
+                let uri = format!("{route}?error=login_required&state=x");
+                let (status, location, _) = call(uri, accept, None).await;
+                assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+                assert_eq!(location.as_deref(), Some(SILENT_DENIED_CALLBACK_URL));
+            }
+
+            // This browser's own login, finished after it expired.
+            for (accept, expected) in [
+                (Some(HTML), StatusCode::TEMPORARY_REDIRECT),
+                (None, StatusCode::UNAUTHORIZED),
+            ] {
+                let session = AuthConfigService::create_sso_session(&pool, "oidc", provider_id)
+                    .await
+                    .expect("login state");
+                sqlx::query(
+                    "UPDATE sso_sessions SET expires_at = NOW() - INTERVAL '1 minute' \
+                     WHERE state = $1",
+                )
+                .bind(&session.state)
+                .execute(&pool)
+                .await
+                .expect("expire the login state");
+                let (name, value) = sso_binding::binding_cookie(&secret, &session.state);
+                let uri = format!("{route}?code=x&state={}", session.state);
+                let (status, location, _) =
+                    call(uri, accept, Some(&format!("{name}={value}"))).await;
+                assert_eq!(status, expected);
+                assert_eq!(
+                    location.as_deref(),
+                    accept.map(|_| "/callback?error=expired")
+                );
+            }
+        }
     }
 
     #[tokio::test]
