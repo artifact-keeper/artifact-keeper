@@ -16,8 +16,9 @@ use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::services::package_service::{
-    live_package_predicate, live_package_version_predicate, newest_catalog_version,
-    package_download_count_over_versions, package_download_counts, version_download_count_sql,
+    live_catalog_versions, live_package_predicate, live_package_version_predicate,
+    newest_catalog_version, package_download_count_over_versions, package_download_counts,
+    version_download_count_sql, version_pushed_at_sql, LiveCatalogVersion,
 };
 use crate::services::repository_service::{
     build_visibility_clause_for, RepoVisibility, VisibilityBind,
@@ -604,6 +605,7 @@ struct ListedVersion {
     #[sqlx(flatten)]
     row: PackageVersionRow,
     format: String,
+    pushed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -716,10 +718,12 @@ pub async fn get_package_versions(
     // without any catalog write.
     let live_versions = live_package_version_predicate();
     let download_count = version_download_count_sql();
+    let pushed_at = version_pushed_at_sql();
     let versions_sql = format!(
         r#"
         SELECT pv.version, pv.size_bytes, {download_count} AS download_count,
-               pv.created_at, pv.checksum_sha256, r.format::text AS format
+               pv.created_at, pv.checksum_sha256, r.format::text AS format,
+               {pushed_at} AS pushed_at
         FROM package_versions pv
         JOIN packages p ON p.id = pv.package_id
         JOIN repositories r ON r.id = p.repository_id
@@ -740,7 +744,7 @@ pub async fn get_package_versions(
     // Newest first, in the order that chooses Latest (#7660).
     versions.sort_by_cached_key(|v| {
         std::cmp::Reverse((
-            CatalogVersion::new(&v.format, &v.row.version),
+            CatalogVersion::new(&v.format, &v.row.version).pushed_at(v.pushed_at),
             v.row.created_at,
         ))
     });
@@ -775,37 +779,50 @@ async fn with_live_latest(
     if ids.is_empty() {
         return Ok(rows);
     }
+    // One version per row is enough to see that Latest is live. The others are
+    // read only for a row whose Latest is not.
     let live_versions = live_package_version_predicate();
     let sql = format!(
         r#"
-        SELECT pv.package_id, pv.version, pv.size_bytes
-        FROM package_versions pv
-        JOIN packages p ON p.id = pv.package_id
+        SELECT pv.package_id
+        FROM packages p
         JOIN repositories r ON r.id = p.repository_id
-        WHERE pv.package_id = ANY($1)
+        JOIN package_versions pv ON pv.package_id = p.id AND pv.version = p.version
+        WHERE p.id = ANY($1)
           AND {live_versions}
         "#
     );
-    let live: Vec<(Uuid, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+    let current: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql))
         .bind(&ids)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    let mut by_package: std::collections::HashMap<Uuid, Vec<(String, i64)>> =
+    let current: std::collections::HashSet<Uuid> = current.into_iter().collect();
+    let stale: Vec<Uuid> = ids.into_iter().filter(|id| !current.contains(id)).collect();
+    if stale.is_empty() {
+        return Ok(rows);
+    }
+    let live = live_catalog_versions(&state.db, &stale)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let mut by_package: std::collections::HashMap<Uuid, Vec<LiveCatalogVersion>> =
         std::collections::HashMap::new();
-    for (id, version, size) in live {
-        by_package.entry(id).or_default().push((version, size));
+    for version in live {
+        by_package
+            .entry(version.package_id)
+            .or_default()
+            .push(version);
     }
     for row in rows.iter_mut().filter(|r| r.format != "mcp") {
         let Some(versions) = by_package.get(&row.id) else {
             continue;
         };
-        if versions.iter().any(|(v, _)| *v == row.version) {
+        if versions.iter().any(|v| v.version == row.version) {
             continue;
         }
-        if let Some((version, size)) = newest_catalog_version(&row.format, versions) {
-            row.version = version.clone();
-            row.size_bytes = *size;
+        if let Some(newest) = newest_catalog_version(&row.format, versions) {
+            row.version = newest.version.clone();
+            row.size_bytes = newest.size_bytes;
         }
     }
     Ok(rows)
@@ -2429,6 +2446,95 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let json: serde_json::Value = serde_json::from_slice(&body).expect("package json");
             assert_eq!(json["version"], "1.0.0");
+        }
+
+        /// #7676: when the Latest tag of an image is gone, the next highest
+        /// version tag takes over, then the tag pushed last. A re-push counts
+        /// although the version row keeps its creation time, and the version
+        /// list is in the same order.
+        #[tokio::test]
+        async fn docker_latest_after_deletes_7676() {
+            let Some(f) = tdh::Fixture::setup("local", "docker").await else {
+                return;
+            };
+            let mut pkg = Uuid::nil();
+            // (tag, minutes since its last push), in the order first pushed.
+            for (i, (tag, age)) in [("edge", 1), ("sha-abc", 3), ("2.0.0", 9), ("2.1.0", 2)]
+                .into_iter()
+                .enumerate()
+            {
+                let checksum = format!("{i:064}");
+                sqlx::query(
+                    "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key) \
+                     VALUES ($1, $2, $3, $4, 1, $5, \
+                     'application/vnd.oci.image.manifest.v1+json', $6)",
+                )
+                .bind(f.repo_id)
+                .bind(format!("v2/demo/manifests/{tag}"))
+                .bind(format!("demo:{tag}"))
+                .bind(tag)
+                .bind(&checksum)
+                .bind(format!("oci-manifests/sha256:{checksum}"))
+                .execute(&f.pool)
+                .await
+                .expect("seed manifest row");
+                sqlx::query(
+                    "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, updated_at) \
+                     VALUES ($1, 'demo', $2, $3, NOW() - make_interval(mins => $4))",
+                )
+                .bind(f.repo_id)
+                .bind(tag)
+                .bind(format!("sha256:{checksum}"))
+                .bind(age)
+                .execute(&f.pool)
+                .await
+                .expect("seed tag");
+                pkg = crate::services::package_service::PackageService::new(f.pool.clone())
+                    .create_or_update_from_artifact(
+                        f.repo_id,
+                        "demo",
+                        tag,
+                        i as i64 + 1,
+                        &checksum,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("catalog the tag");
+            }
+
+            let versions = listed_versions(&f, pkg).await;
+            let mut latest = Vec::new();
+            for deleted in [None, Some(3), Some(2), Some(0)] {
+                if let Some(i) = deleted {
+                    set_deleted(&f.pool, f.repo_id, &format!("{i:064}"), true).await;
+                }
+                let (status, body) = tdh::send(app(&f), tdh::get(format!("/{pkg}"))).await;
+                assert_eq!(status, StatusCode::OK);
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("package json");
+                latest.push((
+                    json["version"].as_str().expect("version").to_string(),
+                    json["size_bytes"].as_i64().expect("size"),
+                ));
+            }
+            sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+                .bind(f.repo_id)
+                .execute(&f.pool)
+                .await
+                .expect("remove tags");
+            f.teardown().await;
+
+            assert_eq!(versions, vec!["2.1.0", "2.0.0", "edge", "sha-abc"]);
+            assert_eq!(
+                latest,
+                vec![
+                    ("2.1.0".to_string(), 4),
+                    ("2.0.0".to_string(), 3),
+                    ("edge".to_string(), 1),
+                    ("sha-abc".to_string(), 2),
+                ]
+            );
         }
 
         /// Remote repositories are exempt: proxy-cached artifacts are
