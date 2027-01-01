@@ -1678,7 +1678,7 @@ pub async fn approve_promotion(
     request_body = ReviewRequest,
     responses(
         (status = 200, description = "Promotion rejected", body = ApprovalResponse),
-        (status = 403, description = "Admin access required", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Admin access required, or no role on the source or target repository", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Approval request not found", body = crate::api::openapi::ErrorResponse),
         (status = 409, description = "Approval already reviewed", body = crate::api::openapi::ErrorResponse),
     ),
@@ -1716,25 +1716,36 @@ pub async fn reject_promotion(
             )?;
             // Tenant gate, as on approve: a tenant-scoped admin must not
             // reject approvals for another tenant's repositories. It runs
-            // before the guarded update below, which is the status check, and
-            // answers like a missing approval, so another tenant's approval
-            // reveals neither its existence nor whether it is still pending.
+            // before the guarded update below, which is the status check.
+            // A caller who can read both repositories can read the request
+            // (`get_approval`, the lists), so it gets the 403 of approve
+            // (#7714). For anyone else the answer is that of a missing
+            // approval, so it reveals neither that the request exists nor
+            // whether it is still pending.
             let repo_service = RepositoryService::new(state.db.clone());
             let source_repo = repo_service.get_by_id(source_repo_id).await?;
             let target_repo = repo_service.get_by_id(target_repo_id).await?;
-            crate::api::handlers::promotion::require_promotion_tenant_access(
+            if let Err(refusal) = crate::api::handlers::promotion::require_promotion_tenant_access(
                 &repo_service,
                 auth.user_id,
                 &source_repo,
                 &target_repo,
             )
             .await
-            .map_err(|e| match e {
-                AppError::Authorization(_) => {
-                    AppError::NotFound("Approval request not found".to_string())
+            {
+                if matches!(refusal, AppError::Authorization(_)) {
+                    for repo_id in [source_repo_id, target_repo_id] {
+                        require_repo_id_visible(
+                            &state.db,
+                            &auth,
+                            repo_id,
+                            "Approval request not found",
+                        )
+                        .await?;
+                    }
                 }
-                other => other,
-            })?;
+                return Err(refusal);
+            }
         }
     }
 
@@ -5832,6 +5843,86 @@ mod tests {
 
             cleanup(&pool, &[src, tgt], corp_admin).await;
             cleanup_user(&pool, requester).await;
+        }
+
+        /// #7714: an administrator without a role on the repositories sees the
+        /// request in the queue, so reject answers the 403 of approve and not
+        /// "not found". Nothing is decided, and a role on both lifts it.
+        #[tokio::test]
+        async fn test_reject_of_a_listed_request_answers_like_approve_7714() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr7714-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr7714-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s7714", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t7714", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let admin = make_tenant_admin(&pool, "7714").await;
+            let requester = make_requester(&pool, "7714").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "pkg7714").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            let review = || {
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                    expected_checksum_sha256: None,
+                })
+            };
+            let reject = || {
+                reject_promotion(
+                    State(state.clone()),
+                    Extension(admin_ext(admin)),
+                    Path(approval),
+                    review(),
+                )
+            };
+
+            let listed = list_pending_approvals(
+                State(state.clone()),
+                Extension(admin_ext(admin)),
+                Query(PendingQuery {
+                    page: None,
+                    per_page: None,
+                    source_repository: Some(src_key.clone()),
+                }),
+            )
+            .await;
+            let approve = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(admin)),
+                Path(approval),
+                review(),
+            )
+            .await;
+            let no_role = reject().await;
+            grant_repo(&pool, admin, src).await;
+            let source_role = reject().await;
+            let status = approval_status(&pool, approval).await;
+            grant_repo(&pool, admin, tgt).await;
+            let both_roles = reject().await;
+
+            cleanup(&pool, &[src, tgt], admin).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let refusal = |what: &str, answer: Result<Json<ApprovalResponse>>| match answer {
+                Err(AppError::Authorization(msg)) => msg,
+                other => panic!("{what}: expected a 403, got {other:?}"),
+            };
+            let listed = listed.expect("the queue").0.items;
+            assert!(listed.iter().any(|a| a.id == approval), "listed");
+            let approve = refusal("approve", approve);
+            assert!(approve.contains(&src_key), "{approve}");
+            assert_eq!(refusal("reject", no_role), approve);
+            let source_role = refusal("reject with a role on the source", source_role);
+            assert!(source_role.contains(&tgt_key), "{source_role}");
+            assert_eq!(status, "pending", "a refused reject decides nothing");
+            assert!(both_roles.is_ok(), "{both_roles:?}");
         }
 
         // -------------------------------------------------------------------
