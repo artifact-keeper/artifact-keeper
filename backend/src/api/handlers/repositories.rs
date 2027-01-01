@@ -16311,6 +16311,10 @@ pub struct VirtualMembersListResponse {
     pub members: Vec<VirtualMemberResponse>,
 }
 
+/// How often a member update reads the membership before it answers 409. Each
+/// attempt but the last needs another update to have added a member meanwhile.
+const MEMBER_UPDATE_ATTEMPTS: u32 = 10;
+
 // Row type for virtual member queries
 #[derive(sqlx::FromRow)]
 struct VirtualMemberRow {
@@ -16371,6 +16375,23 @@ pub(crate) async fn visible_virtual_members(
     auth: &AuthExtension,
     key: &str,
 ) -> Result<(Vec<VirtualMemberResponse>, bool)> {
+    let (repo_id, members, _) = split_virtual_members(state, auth, key).await?;
+    // #4690: an empty member list for a caller who holds read on the virtual
+    // itself says why. Keyed on the readable set being empty, never on how
+    // many members were dropped, so it is the same for a virtual with no
+    // members at all (#3452).
+    let notice = members.is_empty() && holds_virtual_read_grant(state, auth, repo_id).await?;
+    Ok((members, notice))
+}
+
+/// The id of virtual repository `key`, its members that `auth` may see, in
+/// priority order, and the ids of its other members. Both halves come from one
+/// read of the membership.
+async fn split_virtual_members(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key: &str,
+) -> Result<(Uuid, Vec<VirtualMemberResponse>, Vec<Uuid>)> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(key).await?;
 
@@ -16461,18 +16482,14 @@ pub(crate) async fn visible_virtual_members(
         })
         .map(|row| row.member_repo_id)
         .collect();
-    let members = members
+    let (members, hidden): (Vec<_>, Vec<_>) = members
         .into_iter()
-        .filter(|row| visible.contains(&row.member_repo_id))
-        .map(map_member_row)
-        .collect();
-
-    // #4690: an empty member list for a caller who holds read on the virtual
-    // itself says why. Keyed on the readable set being empty, never on how
-    // many members were dropped, so it is the same for a virtual with no
-    // members at all (#3452).
-    let notice = visible.is_empty() && holds_virtual_read_grant(state, auth, repo.id).await?;
-    Ok((members, notice))
+        .partition(|row| visible.contains(&row.member_repo_id));
+    Ok((
+        repo.id,
+        members.into_iter().map(map_member_row).collect(),
+        hidden.iter().map(|row| row.member_repo_id).collect(),
+    ))
 }
 
 /// Add a member to a virtual repository
@@ -16739,13 +16756,12 @@ pub async fn update_virtual_members(
     }
 
     // #7693: a member hidden from the caller cannot be left out on purpose, so
-    // the service keeps every member that is not in this list.
-    let visible: Vec<Uuid> = visible_virtual_members(&state, &auth, &key)
-        .await?
-        .0
-        .iter()
-        .map(|member| member.member_repo_id)
-        .collect();
+    // the service keeps those.
+    let (_, members, mut hidden) = split_virtual_members(&state, &auth, &key).await?;
+    let ids = |members: &[VirtualMemberResponse]| -> Vec<Uuid> {
+        members.iter().map(|m| m.member_repo_id).collect()
+    };
+    let mut visible = ids(&members);
 
     // Resolve every member_repo lookup up front. Reads do not need
     // transactional protection and resolving first means a bad key fails fast
@@ -16817,9 +16833,32 @@ pub async fn update_virtual_members(
     // transaction (remove absent, insert new, refresh priorities). The service
     // takes the process-wide member-graph advisory lock so this never contends
     // with a concurrent add/remove/reorder.
-    service
-        .set_virtual_members(virtual_repo.id, &desired, &visible, &not_attachable)
-        .await?;
+    //
+    // Another update can add a member after the read above. The service then
+    // changes nothing, and the membership is read again: whether the caller
+    // sees that member decides whether leaving it out removes it.
+    let mut attempts = 1;
+    while !service
+        .set_virtual_members(
+            virtual_repo.id,
+            &desired,
+            &visible,
+            &hidden,
+            &not_attachable,
+        )
+        .await?
+    {
+        if attempts == MEMBER_UPDATE_ATTEMPTS {
+            return Err(AppError::Conflict(
+                "The member list keeps changing while it is being updated. Retry shortly"
+                    .to_string(),
+            ));
+        }
+        attempts += 1;
+        let (_, members, now_hidden) = split_virtual_members(&state, &auth, &key).await?;
+        visible = ids(&members);
+        hidden = now_hidden;
+    }
 
     // Return updated list. Pass the same auth context so the listing is
     // filtered to caller-visible members consistently.
@@ -45667,6 +45706,85 @@ mod virtual_member_visibility_tests {
         }
     }
 
+    /// An update replaces the members another update committed after this one
+    /// read the membership: the result is one of the two lists, not both. The
+    /// lock is held here until the request waits for it, so the other update
+    /// falls exactly in between.
+    #[tokio::test]
+    async fn update_members_replaces_members_added_meanwhile_7693() {
+        use crate::services::repository_service::VIRTUAL_MEMBER_GRAPH_LOCK_KEY as LOCK;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        let (added_id, _, added_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/{}/members", fx.virt_key))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "members": [{ "member_key": fx.public_key, "priority": 1 }]
+                })
+                .to_string(),
+            ))
+            .expect("build request");
+        let router = tdh::router_with_auth(super::router(), fx.state.clone(), fx.admin_session());
+
+        let mut other = pool.begin().await.expect("begin the other update");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LOCK)
+            .execute(&mut *other)
+            .await
+            .expect("take the member lock");
+        let update = tokio::spawn(tdh::send(router, request));
+        let mut waiting = false;
+        for _ in 0..200 {
+            waiting = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND ((classid::bigint << 32) | objid::bigint) = $1)",
+            )
+            .bind(LOCK)
+            .fetch_one(&pool)
+            .await
+            .expect("read the locks");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 9)",
+        )
+        .bind(fx.virt_id)
+        .bind(added_id)
+        .execute(&mut *other)
+        .await
+        .expect("add a member");
+        other.commit().await.expect("commit the other update");
+        let (status, body) = update.await.expect("the update finishes");
+        let stored: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1",
+        )
+        .bind(fx.virt_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read membership");
+
+        let public_id = fx.public_id;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(added_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&added_dir);
+        fx.cleanup().await;
+
+        assert!(waiting, "the update never waited for the lock");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(stored, [public_id]);
+    }
+
     /// #7693: a caller who edits the member list of a virtual repository does
     /// not remove a member hidden from them, nor learn of it. A caller who sees
     /// every member still replaces the full set.
@@ -45830,6 +45948,7 @@ mod virtual_member_visibility_tests {
                 fx.virt_id,
                 &[(internal_id, 1)],
                 &[internal_id],
+                &[],
                 &[internal_id],
             )
             .await;
