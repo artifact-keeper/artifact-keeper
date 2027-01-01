@@ -17,7 +17,10 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
-use crate::services::audit_service::{api_token_mint_audit_entry, audit_fire_and_forget};
+use crate::models::user::User;
+use crate::services::audit_service::{
+    api_token_mint_audit_entry, audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
+};
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
 };
@@ -336,6 +339,30 @@ pub(crate) fn build_token_info_response(
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// Record `action` by the administrator `auth` on service account `account`
+/// (#7667), with the actions normal users have. Best-effort. The name is
+/// recorded because a delete removes the row it could be looked up in.
+async fn audit_service_account(
+    state: &SharedState,
+    action: AuditAction,
+    auth: &AuthExtension,
+    account: &User,
+) {
+    audit_fire_and_forget(
+        state.db.clone(),
+        AuditEntry::new(action, ResourceType::User)
+            .user(auth.user_id)
+            .resource(account.id)
+            .details(serde_json::json!({
+                "actor_id": auth.user_id.to_string(),
+                "username": account.username,
+                "is_service_account": true,
+                "is_active": account.is_active,
+            })),
+    )
+    .await;
+}
+
 /// List all service accounts
 #[utoipa::path(
     get,
@@ -393,6 +420,7 @@ pub async fn create_service_account(
         user.id,
         Some(auth.username.clone()),
     );
+    audit_service_account(&state, AuditAction::UserCreated, &auth, &user).await;
 
     Ok(Json(ServiceAccountResponse {
         id: user.id,
@@ -479,6 +507,7 @@ pub async fn update_service_account(
         user.id,
         Some(auth.username.clone()),
     );
+    audit_service_account(&state, AuditAction::UserUpdated, &auth, &user).await;
 
     Ok(Json(ServiceAccountResponse {
         id: user.id,
@@ -518,11 +547,13 @@ pub async fn delete_service_account(
     invalidate_user_tokens(id);
 
     let svc = ServiceAccountService::new(state.db.clone());
+    let account = svc.get(id).await?;
     svc.delete(id).await?;
 
     state
         .event_bus
         .emit("service_account.deleted", id, Some(auth.username.clone()));
+    audit_service_account(&state, AuditAction::UserDeleted, &auth, &account).await;
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -2796,5 +2827,111 @@ mod audit_db_tests {
             .bind(admin_id)
             .execute(&pool)
             .await;
+    }
+    /// #7667: creating, editing, deactivating and deleting a service account
+    /// each write one audit row that names the administrator and the account.
+    /// A refused call writes none.
+    #[tokio::test]
+    async fn service_account_lifecycle_is_audited_7667() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let admin = tdh::admin_auth(admin_id, &admin_name);
+        let call = |auth: AuthExtension, method: Method, uri: String, body: serde_json::Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            tdh::send(build_app(state.clone(), auth), req)
+        };
+
+        let name = format!("lifecycle-{}", Uuid::new_v4().simple());
+        let (created, body) = call(
+            admin.clone(),
+            Method::POST,
+            "/".to_string(),
+            json!({ "name": name }),
+        )
+        .await;
+        assert!(
+            created.is_success(),
+            "create: {created} {}",
+            String::from_utf8_lossy(&body)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+        let username = body["username"].as_str().unwrap().to_string();
+        let uri = format!("/{id}");
+        let created_row = tdh::audit_row_eventually(&pool, id, "USER_CREATED").await;
+
+        let non_admin = tdh::make_auth(admin_id, &admin_name);
+        let (refused_edit, _) = call(
+            non_admin.clone(),
+            Method::PATCH,
+            uri.clone(),
+            json!({ "is_active": false }),
+        )
+        .await;
+        let (refused_delete, _) = call(non_admin, Method::DELETE, uri.clone(), json!({})).await;
+
+        let (edited, _) = call(
+            admin.clone(),
+            Method::PATCH,
+            uri.clone(),
+            json!({ "display_name": "Build bot" }),
+        )
+        .await;
+        let edits = tdh::audit_count_eventually(&pool, id, "USER_UPDATED", 1).await;
+        let (deactivated, _) = call(
+            admin.clone(),
+            Method::PATCH,
+            uri.clone(),
+            json!({ "is_active": false }),
+        )
+        .await;
+        let updates = tdh::audit_count_eventually(&pool, id, "USER_UPDATED", 2).await;
+        let updated_row = tdh::audit_row_eventually(&pool, id, "USER_UPDATED").await;
+        let (deleted, _) = call(admin.clone(), Method::DELETE, uri.clone(), json!({})).await;
+        let deleted_row = tdh::audit_row_eventually(&pool, id, "USER_DELETED").await;
+        let (deleted_again, _) = call(admin, Method::DELETE, uri, json!({})).await;
+        let deletes = tdh::audit_count(&pool, id, "USER_DELETED").await;
+        let creates = tdh::audit_count(&pool, id, "USER_CREATED").await;
+
+        let _ = sqlx::query("DELETE FROM audit_log WHERE resource_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, admin_id).await;
+
+        assert_eq!(refused_edit, StatusCode::FORBIDDEN);
+        assert_eq!(refused_delete, StatusCode::FORBIDDEN);
+        assert_eq!(
+            (edited, deactivated, deleted, deleted_again),
+            (
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::NO_CONTENT,
+                StatusCode::NOT_FOUND
+            )
+        );
+        assert_eq!(
+            (creates, edits, updates, deletes),
+            (1, 1, 2, 1),
+            "one row per change, none for a refused call"
+        );
+        for (row, active) in [
+            (created_row, true),
+            (updated_row, false),
+            (deleted_row, false),
+        ] {
+            assert_eq!(row.user_id, Some(admin_id), "{row:?}");
+            assert_eq!(row.details["username"], username.as_str(), "{row:?}");
+            assert_eq!(row.details["is_service_account"], true, "{row:?}");
+            assert_eq!(row.details["is_active"], active, "{row:?}");
+        }
     }
 }
