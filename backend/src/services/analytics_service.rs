@@ -84,6 +84,9 @@ pub struct RepositoryStorageBreakdown {
     pub repository_key: String,
     pub repository_name: String,
     pub format: String,
+    /// Stored artifacts without the proxy cache. The manifests a Remote
+    /// container repository caches also have `artifacts` rows; they count in
+    /// `proxy_artifact_count` only (#7697).
     pub artifact_count: i64,
     /// Stored bytes without the proxy cache: `hosted_bytes + oci_bytes` of
     /// `repository_usage_ledger`, so that this and `proxy_storage_bytes` add up
@@ -243,7 +246,9 @@ impl AnalyticsService {
                  WHERE a2.repository_id = r.id)
             FROM repositories r
             LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
+            -- Without a Remote's cached manifests: see `get_storage_breakdown`.
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
+                AND NOT (r.repo_type = 'remote' AND a.storage_key LIKE 'oci-manifests/%')
             GROUP BY r.id, l.hosted_bytes, l.oci_bytes
             ON CONFLICT (repository_id, snapshot_date) DO UPDATE SET
                 artifact_count = EXCLUDED.artifact_count,
@@ -368,9 +373,12 @@ impl AnalyticsService {
             -- and the layers are in `oci_blobs` (#4483, #7602).
             LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
             -- Legacy backfilled `proxy-cache/%` rows describe objects the
-            -- proxy catalog above already counts (#1280).
+            -- proxy catalog above already counts (#1280). So do the
+            -- `oci-manifests/%` rows of a Remote, two per pulled tag; nobody
+            -- uploaded them (#7697).
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
                 AND a.storage_key NOT LIKE 'proxy-cache/%'
+                AND NOT (r.repo_type = 'remote' AND a.storage_key LIKE 'oci-manifests/%')
             GROUP BY r.id, r.key, r.name, r.format, pc.artifact_count, pc.storage_bytes,
                 l.hosted_bytes, l.oci_bytes
             -- Order by the total the UI shows: a remote repository holds all of
@@ -1402,7 +1410,7 @@ mod tests {
             (b.artifact_count, b.storage_bytes, b.proxy_storage_bytes)
         };
         assert_eq!(row(hosted), (2, LAYERS, 0), "two tags of one image");
-        assert_eq!(row(remote), (1, 0, CACHED), "cached layers only");
+        assert_eq!(row(remote), (0, 0, CACHED), "cached objects only");
         assert_eq!(row(plain), (1, PLAIN, 0), "other formats are unchanged");
         let order: Vec<Uuid> = breakdown.iter().map(|b| b.repository_id).collect();
         assert_eq!(order[..3], [plain, hosted, remote], "largest first");
@@ -1424,7 +1432,7 @@ mod tests {
             (s.artifact_count, s.storage_bytes)
         };
         assert_eq!(snapshot(hosted), (2, LAYERS));
-        assert_eq!(snapshot(remote), (1, 0));
+        assert_eq!(snapshot(remote), (0, 0), "no cached manifests (#7697)");
         assert_eq!(snapshot(plain), (1, PLAIN));
     }
 
@@ -1913,5 +1921,65 @@ mod tests {
                 ("old".to_string(), 2, 200),
             ]
         );
+    }
+    /// #7697: a tag pulled through a Remote has two `artifacts` rows (tag and
+    /// digest) besides its cache entries. It is cached, not uploaded: it
+    /// counts in the proxy column only and sets no last upload.
+    #[tokio::test]
+    async fn breakdown_counts_a_cached_manifest_once_7697() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "docker").await;
+        let (hosted, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        for repo in [remote, hosted] {
+            for reference in ["latest", "sha256:7697"] {
+                sqlx::query(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                                            checksum_sha256, content_type, storage_key) \
+                     VALUES ($1, 'v2/app/manifests/' || $2, 'app:' || $2, 10, repeat('a', 64), \
+                             'application/octet-stream', 'oci-manifests/sha256:7697')",
+                )
+                .bind(repo)
+                .bind(reference)
+                .execute(&pool)
+                .await
+                .expect("insert manifest row");
+            }
+        }
+        for object in ["manifests/latest", "manifests/sha256:1", "blobs/sha256:2"] {
+            sqlx::query(
+                "INSERT INTO proxy_cache_artifacts \
+                 (repository_id, path, storage_key, metadata_key, size_bytes) \
+                 VALUES ($1, 'v2/app/' || $2, \
+                         'proxy-cache/' || $1::TEXT || '/' || $2 || '/__content__', \
+                         'proxy-cache/' || $1::TEXT || '/' || $2 || '/__meta__', 10)",
+            )
+            .bind(remote)
+            .bind(object)
+            .execute(&pool)
+            .await
+            .expect("insert cached object");
+        }
+
+        let breakdown = AnalyticsService::new(pool.clone())
+            .get_storage_breakdown()
+            .await
+            .expect("breakdown");
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![remote, hosted])
+            .execute(&pool)
+            .await;
+        let row = |id: Uuid| {
+            let b = breakdown.iter().find(|b| b.repository_id == id).unwrap();
+            (
+                b.artifact_count,
+                b.proxy_artifact_count,
+                b.last_upload_at.is_some(),
+            )
+        };
+        assert_eq!(row(remote), (0, 3, false), "cached only, never uploaded");
+        assert_eq!(row(hosted), (2, 0, true), "pushed manifests still count");
     }
 }
