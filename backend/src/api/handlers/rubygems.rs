@@ -126,8 +126,7 @@ async fn gem_info(
             let platform = stored_platform(artifact.metadata.as_ref())
                 .unwrap_or("ruby")
                 .to_owned();
-            (!version.is_empty() && !is_prerelease(&version))
-                .then_some((artifact, version, platform))
+            is_release(&version).then_some((artifact, version, platform))
         })
         .max_by(|(_, a_version, a_platform), (_, b_version, b_platform)| {
             compare_releases(a_version, b_version)
@@ -701,6 +700,14 @@ fn is_prerelease(version: &str) -> bool {
         .any(|c| c.is_ascii_alphabetic() || c == b'-')
 }
 
+// Only dotted decimal versions participate in release ordering. A malformed
+// stored version such as "9_000" has no letters but is not a release.
+fn is_release(version: &str) -> bool {
+    version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Compare release versions as numeric components, with absent components
 /// treated as zero. Ruby versions allow any number of components and digits.
 fn compare_releases(a: &str, b: &str) -> Ordering {
@@ -752,7 +759,11 @@ async fn query_gem_specs(
         // Classify the advertised version, including bare-path generic uploads.
         let (name, version) =
             spec_index_coordinates(path, row.get("name"), version.unwrap_or_default());
-        if version.is_empty() || is_prerelease(&version) != (index == SpecsIndex::Prereleases) {
+        let included = match index {
+            SpecsIndex::Prereleases => is_prerelease(&version),
+            SpecsIndex::Releases | SpecsIndex::Latest => is_release(&version),
+        };
+        if !included {
             continue;
         }
         if index != SpecsIndex::Latest {
@@ -2676,6 +2687,11 @@ mod tests {
 
     #[test]
     fn test_release_comparison_uses_ruby_numeric_segments() {
+        for invalid in ["", "9_000", "1..2", ".1", "1.", "1.2.rc1", "1.2-1"] {
+            assert!(!is_release(invalid), "{invalid}");
+        }
+        assert!(is_release("0"));
+        assert!(is_release("1.02.0.0"));
         assert!(compare_releases("10.0.0", "9.9.9").is_gt());
         assert!(compare_releases("1.2", "1.02.0.0").is_eq());
         assert!(compare_releases("1.2.0.1", "1.2").is_gt());
@@ -3277,10 +3293,12 @@ mod tests {
         };
         let demo = "platform-demo";
         for (version, platform, author) in [
+            ("10.1.0", "arm64-darwin", "New Darwin Author"),
             ("10.0.0", "arm64-darwin", "Darwin Author"),
             ("10.0.0", "x86_64-linux", "Linux Author"),
             ("9.9.0", "x86_64-linux", "Older Author"),
             ("11.0.0.rc1", "x86_64-linux", "Preview Author"),
+            ("9_000", "x86_64-linux", "Malformed Author"),
         ] {
             let yaml = format!(
                 r#"--- !ruby/object:Gem::Specification
@@ -3322,12 +3340,19 @@ required_ruby_version: !ruby/object:Gem::Requirement
             [
                 "platform-demo 10.0.0 arm64-darwin",
                 "platform-demo 10.0.0 x86_64-linux",
+                "platform-demo 10.1.0 arm64-darwin",
                 "platform-demo 9.9.0 x86_64-linux",
             ]
         );
         let (status, body) = get("latest_specs.4.8.gz").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(decode_body(&body), &releases[..2]);
+        assert_eq!(
+            decode_body(&body),
+            [
+                "platform-demo 10.1.0 arm64-darwin",
+                "platform-demo 10.0.0 x86_64-linux",
+            ]
+        );
         let (status, body) = get("prerelease_specs.4.8.gz").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -3338,7 +3363,8 @@ required_ruby_version: !ruby/object:Gem::Requirement
         let (status, body) = get("api/v1/gems/platform-demo.json").await;
         assert_eq!(status, StatusCode::OK);
         let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(info["version"], "10.0.0");
+        assert_eq!(info["version"], "10.1.0");
+        assert_eq!(info["platform"], "arm64-darwin");
 
         for path in [
             "api/v1/versions/platform-demo.json",

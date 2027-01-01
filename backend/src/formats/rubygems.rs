@@ -529,6 +529,7 @@ fn parse_gemspec_details(content: &str, gemspec: &mut GemSpec) {
     }
     fn strings(value: serde_yaml::Value) -> Option<Vec<String>> {
         match value {
+            serde_yaml::Value::Null => None,
             serde_yaml::Value::String(single) => Some(vec![single]),
             other => serde_yaml::from_value(other).ok(),
         }
@@ -892,6 +893,13 @@ pub struct SpecsEntry {
     pub platform: String,
 }
 
+fn declared_licenses(spec: &GemSpec) -> &[String] {
+    spec.licenses
+        .as_deref()
+        .or_else(|| spec.license.as_ref().map(std::slice::from_ref))
+        .unwrap_or_default()
+}
+
 /// Generate gem info JSON
 pub fn generate_gem_info(gemspec: &GemSpec, sha256: &str, downloads: u64) -> GemInfo {
     GemInfo {
@@ -904,7 +912,7 @@ pub fn generate_gem_info(gemspec: &GemSpec, sha256: &str, downloads: u64) -> Gem
             .map(|a| a.join(", "))
             .unwrap_or_default(),
         info: gemspec.description.clone().unwrap_or_default(),
-        licenses: gemspec.licenses.clone().unwrap_or_default(),
+        licenses: declared_licenses(gemspec).to_vec(),
         homepage_uri: gemspec.homepage.clone(),
         source_code_uri: None,
         documentation_uri: None,
@@ -1123,11 +1131,7 @@ pub fn marshal_quick_spec(spec: &GemSpec) -> Vec<u8> {
     let platform = spec.platform.as_deref().unwrap_or("ruby");
     let summary = spec.summary.as_deref().unwrap_or("");
     let authors = spec.authors.as_deref().unwrap_or_default();
-    let licenses = spec
-        .licenses
-        .as_deref()
-        .or_else(|| spec.license.as_ref().map(std::slice::from_ref))
-        .unwrap_or_default();
+    let licenses = declared_licenses(spec);
     let ge0 = vec![(">=".to_string(), "0".to_string())];
     let required_ruby = spec
         .required_ruby_version
@@ -2320,6 +2324,9 @@ license: MIT
         );
         assert_eq!(spec.homepage, Some("https://rubyonrails.org".to_string()));
         assert_eq!(spec.license, Some("MIT".to_string()));
+        assert!(spec.licenses.is_none());
+        assert_eq!(generate_gem_info(&spec, "digest", 0).licenses, ["MIT"]);
+        assert!(marshal_quick_spec(&spec).windows(3).any(|s| s == b"MIT"));
     }
 
     #[test]
