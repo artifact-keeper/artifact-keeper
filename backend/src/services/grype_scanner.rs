@@ -2720,6 +2720,39 @@ mod tests {
     }
 
     #[test]
+    fn grype_inventory_fuller_list_survives_cross_scanner_merge_6458() {
+        use crate::services::declared_dependencies::merge_dependencies;
+        use crate::services::sbom_service::DependencyInfo;
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let full = cyclonedx_license(&json!({"licenses":[
+            {"license":{"id":"ISC"}},{"license":{"name":"MIT AND PSF-2.0"}}
+        ]}))
+        .unwrap();
+        let package = |license: &str| DependencyInfo {
+            name: "dtf/joined".into(),
+            version: Some("1.0.0".into()),
+            purl: Some("pkg:composer/dtf/joined@1.0.0".into()),
+            cpe: None,
+            license: Some(license.into()),
+            sha256: None,
+        };
+        for (first, second) in [("ISC", full.as_str()), (full.as_str(), "ISC")] {
+            let merged = merge_dependencies(vec![package(first), package(second)], vec![]);
+            assert_eq!(merged.len(), 1);
+            let license = merged[0].license.as_deref().unwrap();
+            assert_eq!(license, full);
+            for denied in ["ISC", "MIT", "PSF-2.0"] {
+                assert_eq!(
+                    license_standing(license, &[denied.into()], &[]),
+                    LicenseStanding::Denied
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cyclonedx_license_lists_6458() {
         use crate::services::spdx_licenses::license_declarations;
         use serde_json::json;
