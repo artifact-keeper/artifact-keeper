@@ -1146,7 +1146,8 @@ pub fn resolve_scan_reference(body: &[u8], reference: &str) -> ScanReferenceReso
 pub(crate) const LATEST_SCANS_FOR_ARTIFACT_CTE: &str = "
 WITH latest_scans AS (
     SELECT DISTINCT ON (sr.artifact_id, sr.scan_type) sr.id
-    FROM scan_results sr
+    FROM artifact_current_scan_ids($1) current_ids
+    JOIN scan_results sr ON sr.id = current_ids.scan_result_id
     JOIN artifacts a ON a.id = sr.artifact_id
     WHERE sr.artifact_id = $1
       AND NOT a.is_deleted
@@ -12997,6 +12998,22 @@ impl ScannerService {
             derive_dt_project_info(repo_row, &artifact.repository_id.to_string());
         let project_name = artifact.name.as_str();
 
+        // Do not submit a delayed scan for bytes that have already been replaced.
+        let revision = match crate::services::sbom_service::ArtifactRevision::load(
+            &self.db,
+            artifact.id,
+            artifact.repository_id,
+        )
+        .await
+        {
+            Ok(revision) if revision.matches_digest(&artifact.checksum_sha256) => revision,
+            Ok(_) => return,
+            Err(e) => {
+                warn!(artifact_id = %artifact.id, error = %e, "Failed to read artifact revision for Dependency-Track");
+                return;
+            }
+        };
+
         // Build the dependency list, preferring the scan_packages inventory
         // (#903) so we forward the full dep tree even when Grype found zero
         // CVEs. DT does its own correlation and needs the components. #965.
@@ -13111,13 +13128,7 @@ impl ScannerService {
         // Generate the CycloneDX SBOM
         let sbom_service = SbomService::new(self.db.clone());
         let sbom_doc = match sbom_service
-            .generate_sbom_with_completeness(
-                artifact.id,
-                artifact.repository_id,
-                SbomFormat::CycloneDX,
-                deps,
-                completeness,
-            )
+            .generate_for_revision(&revision, SbomFormat::CycloneDX, deps, completeness, false)
             .await
         {
             Ok(doc) => doc,

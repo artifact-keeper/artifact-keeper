@@ -4,6 +4,7 @@
 use super::{declared_license, DependencyInfo};
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryFormat;
+use crate::models::sbom::SbomFormat;
 use crate::services::scanner_service::{
     format_to_purl_type, ComponentEcosystem, ExpectedComponent,
 };
@@ -29,10 +30,22 @@ pub(super) struct Subject {
     pub inventory_index: Option<usize>,
 }
 
-impl ArtifactIdentity {
-    pub(super) async fn load(db: &PgPool, artifact_id: Uuid, repository_id: Uuid) -> Result<Self> {
+/// Snapshot before reading inventory. A path can be overwritten in place,
+/// including A -> B -> A while the different evidence queries run.
+#[derive(sqlx::FromRow)]
+pub(crate) struct ArtifactRevision {
+    pub(super) artifact_id: Uuid,
+    pub(super) repository_id: Uuid,
+    pub(super) row_version: String,
+    #[sqlx(flatten)]
+    pub(super) identity: ArtifactIdentity,
+}
+
+impl ArtifactRevision {
+    pub(crate) async fn load(db: &PgPool, artifact_id: Uuid, repository_id: Uuid) -> Result<Self> {
         sqlx::query_as(
-            "SELECT r.format, a.name, a.version, a.path, a.checksum_sha256, am.metadata
+            "SELECT a.id AS artifact_id, a.repository_id, a.xmin::text AS row_version,
+                    r.format, a.name, a.version, a.path, a.checksum_sha256, am.metadata
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id
              LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
              WHERE a.id = $1 AND a.repository_id = $2 AND NOT a.is_deleted",
@@ -44,6 +57,78 @@ impl ArtifactIdentity {
         .ok_or_else(|| AppError::NotFound("Artifact not found".into()))
     }
 
+    pub(crate) fn matches_digest(&self, digest: &str) -> bool {
+        self.identity
+            .checksum_sha256
+            .trim()
+            .eq_ignore_ascii_case(digest.trim())
+    }
+
+    /// Older subject-less documents cannot be associated with the current
+    /// bytes safely. Only inspect the explicitly described package, never a
+    /// dependency that happens to carry a matching checksum.
+    pub(super) fn check_source<'a>(
+        &self,
+        format: SbomFormat,
+        doc: &'a Value,
+    ) -> Result<Option<&'a str>> {
+        let (root, version_key, digest, completeness) = match format {
+            SbomFormat::CycloneDX => {
+                let meta = &doc["metadata"];
+                let root = &meta["component"];
+                let digest = root["hashes"]
+                    .as_array()
+                    .and_then(|hashes| hashes.iter().find(|h| h["alg"] == "SHA-256"))
+                    .and_then(|h| h["content"].as_str());
+                let completeness = meta["properties"]
+                    .as_array()
+                    .and_then(|props| {
+                        props
+                            .iter()
+                            .find(|p| p["name"] == "artifact-keeper:scan-completeness")
+                    })
+                    .and_then(|p| p["value"].as_str());
+                (root, "version", digest, completeness)
+            }
+            SbomFormat::SPDX => {
+                let described = doc["relationships"]
+                    .as_array()
+                    .and_then(|rels| {
+                        rels.iter().find(|r| {
+                            r["spdxElementId"] == "SPDXRef-DOCUMENT"
+                                && r["relationshipType"] == "DESCRIBES"
+                        })
+                    })
+                    .and_then(|r| r["relatedSpdxElement"].as_str());
+                let root = described
+                    .and_then(|id| {
+                        doc["packages"]
+                            .as_array()?
+                            .iter()
+                            .find(|p| p["SPDXID"] == id)
+                    })
+                    .unwrap_or(&Value::Null);
+                let digest = root["checksums"]
+                    .as_array()
+                    .and_then(|hashes| hashes.iter().find(|h| h["algorithm"] == "SHA256"))
+                    .and_then(|h| h["checksumValue"].as_str());
+                let completeness = doc["creationInfo"]["comment"]
+                    .as_str()
+                    .and_then(|c| c.strip_prefix("artifact-keeper scan-completeness: "));
+                (root, "versionInfo", digest, completeness)
+            }
+        };
+        if !digest.is_some_and(|sha| self.matches_digest(sha))
+            || root["name"] != self.identity.name
+            || root[version_key].as_str() != self.identity.version.as_deref()
+        {
+            return Err(AppError::Conflict("SBOM does not identify this artifact revision. Regenerate the source SBOM before conversion.".into()));
+        }
+        Ok(completeness)
+    }
+}
+
+impl ArtifactIdentity {
     /// Cached objects have no artifact row. Use the repository-scoped path
     /// and digest that authorized the inventory lookup, even for flat scans.
     pub(crate) fn cached(format: &RepositoryFormat, path: &str, digest: String) -> Self {

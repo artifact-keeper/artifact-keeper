@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 pub(crate) mod declared_license;
 mod subject;
-pub(crate) use subject::ArtifactIdentity;
 use subject::Subject;
+pub(crate) use subject::{ArtifactIdentity, ArtifactRevision};
 
 /// Row aggregating scan_findings into a single CVE detection record per
 /// (artifact_id, cve_id). Used by the scan-derived CVE history projection
@@ -874,11 +874,31 @@ impl SbomService {
         artifact_id: Uuid,
         repository_id: Uuid,
         format: SbomFormat,
-        mut dependencies: Vec<DependencyInfo>,
+        dependencies: Vec<DependencyInfo>,
         inventory_completeness: Option<&str>,
     ) -> Result<SbomDocument> {
-        let identity = ArtifactIdentity::load(&self.db, artifact_id, repository_id).await?;
-        let subject = identity.subject(&dependencies);
+        let revision = ArtifactRevision::load(&self.db, artifact_id, repository_id).await?;
+        self.generate_for_revision(
+            &revision,
+            format,
+            dependencies,
+            inventory_completeness,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn generate_for_revision(
+        &self,
+        revision: &ArtifactRevision,
+        format: SbomFormat,
+        mut dependencies: Vec<DependencyInfo>,
+        inventory_completeness: Option<&str>,
+        force: bool,
+    ) -> Result<SbomDocument> {
+        let artifact_id = revision.artifact_id;
+        let repository_id = revision.repository_id;
+        let subject = revision.identity.subject(&dependencies);
         // Keep the component table, license summary and both wire formats
         // consistent. A document subject alone is not a scanner observation.
         if let Some(i) = subject.inventory_index {
@@ -895,30 +915,40 @@ impl SbomService {
         let content_str = serde_json::to_string(&content)?;
         let content_hash = format!("{:x}", Sha256::digest(content_str.as_bytes()));
 
-        // Cache check: a stored row whose content_hash matches the freshly-
-        // generated content is reusable. Anything else is stale (likely
-        // generated before #903 against an empty / vulnerability-only
-        // dependency list) and must be replaced.
-        let existing = self.get_sbom_by_artifact(artifact_id, format).await?;
-        if let Some(doc) = &existing {
-            if doc.content_hash == content_hash {
-                return Ok(doc.clone());
-            }
+        // Acquire the lock only after manifest reads and rendering. The
+        // revision guard rejects concurrent overwrites, and the transaction
+        // makes replacement of a document and its inventory atomic.
+        let mut tx = self.db.begin().await?;
+        let current = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM artifacts WHERE id = $1 AND repository_id = $2
+               AND xmin::text = $3 AND NOT is_deleted FOR UPDATE",
+        )
+        .bind(artifact_id)
+        .bind(repository_id)
+        .bind(&revision.row_version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.is_none() {
+            return Err(AppError::Conflict(
+                "Artifact changed during SBOM generation. Retry with the current revision.".into(),
+            ));
         }
-
-        // Stale cache: drop components first (FK from sbom_components to
-        // sbom_documents) then the document row. Using ON CONFLICT on the
-        // (artifact_id, format) unique index for the insert below would
-        // leave orphaned component rows, since sbom_components is keyed
-        // on sbom_id which the upsert path preserves.
+        let existing = sqlx::query_as::<_, SbomDocument>(
+            "SELECT * FROM sbom_documents WHERE artifact_id = $1 AND format = $2 FOR UPDATE",
+        )
+        .bind(artifact_id)
+        .bind(format.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(doc) = existing {
-            sqlx::query("DELETE FROM sbom_components WHERE sbom_id = $1")
-                .bind(doc.id)
-                .execute(&self.db)
-                .await?;
+            if !force && doc.content_hash == content_hash {
+                tx.commit().await?;
+                return Ok(doc);
+            }
+            // The component FK cascades on delete (migration 045).
             sqlx::query("DELETE FROM sbom_documents WHERE id = $1")
                 .bind(doc.id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
         }
 
@@ -956,7 +986,7 @@ impl SbomService {
         .bind(&content_hash)
         .bind("artifact-keeper")
         .bind(env!("CARGO_PKG_VERSION"))
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
 
         // Insert components
@@ -980,10 +1010,11 @@ impl SbomService {
             .bind(&component.sha256)
             .bind(&component.supplier)
             .bind(serde_json::json!([]))
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
         }
 
+        tx.commit().await?;
         Ok(doc)
     }
 
@@ -1056,8 +1087,15 @@ impl SbomService {
             return Ok(source);
         }
 
-        // Get components for conversion
+        let revision =
+            ArtifactRevision::load(&self.db, source.artifact_id, source.repository_id).await?;
+        let completeness = revision.check_source(source_format, &source.content)?;
         let components = self.get_sbom_components(sbom_id).await?;
+        if components.len() as i32 != source.component_count {
+            return Err(AppError::Conflict(
+                "SBOM inventory changed during conversion. Regenerate the source SBOM.".into(),
+            ));
+        }
 
         // Convert to dependency info for regeneration
         let deps: Vec<DependencyInfo> = components
@@ -1072,22 +1110,10 @@ impl SbomService {
             })
             .collect();
 
-        // Check if target format already exists
-        if let Some(existing) = self
-            .get_sbom_by_artifact(source.artifact_id, target_format)
-            .await?
-        {
-            return Ok(existing);
-        }
-
-        // Generate new SBOM in target format
-        self.generate_sbom(
-            source.artifact_id,
-            source.repository_id,
-            target_format,
-            deps,
-        )
-        .await
+        // A target row for this artifact ID may predate a path overwrite
+        // or a rescan. Reuse it only via the normal content-hash check.
+        self.generate_for_revision(&revision, target_format, deps, completeness, false)
+            .await
     }
 
     /// Delete SBOM.
@@ -2951,6 +2977,77 @@ mod tests {
             doc.content["packages"][0]["licenseDeclared"],
             "Apache-2.0 AND ISC"
         );
+        teardown(&pool, repo).await;
+    }
+
+    #[tokio::test]
+    async fn sbom_conversion_rejects_replaced_bytes_and_refreshes_stale_target() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let repo = seed_repo(&pool).await;
+        let service = SbomService::new(pool.clone());
+        for (from, to) in [
+            (SbomFormat::CycloneDX, SbomFormat::SPDX),
+            (SbomFormat::SPDX, SbomFormat::CycloneDX),
+        ] {
+            let id = seed_artifact(&pool, repo).await;
+            let deps = vec![conda_dep("old", "1.0", "pkg:conda/old@1.0")];
+            let source = service
+                .generate_sbom(id, repo, from, deps.clone())
+                .await
+                .unwrap();
+            let target = service.convert_sbom(source.id, to).await.unwrap();
+            let old_revision = ArtifactRevision::load(&pool, id, repo).await.unwrap();
+
+            let replacement = "b".repeat(64);
+            sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+                .bind(id)
+                .bind(&replacement)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // Neither the old target nor the old inventory with the new
+            // digest is a valid conversion. Force must not bypass the guard.
+            let converted = service.convert_sbom(source.id, to).await;
+            assert!(matches!(converted, Err(AppError::Conflict(_))));
+            let raced = service
+                .generate_for_revision(&old_revision, to, deps, None, true)
+                .await;
+            assert!(matches!(raced, Err(AppError::Conflict(_))));
+            assert!(service.get_sbom(target.id).await.unwrap().is_some());
+
+            let fresh = service
+                .generate_sbom_with_completeness(id, repo, from, vec![], Some("none"))
+                .await
+                .unwrap();
+            let converted = service.convert_sbom(fresh.id, to).await.unwrap();
+            assert_ne!(converted.id, target.id);
+            assert_eq!(converted.component_count, 0);
+            let doc = &converted.content;
+            match to {
+                SbomFormat::CycloneDX => {
+                    assert_eq!(
+                        doc["metadata"]["component"]["hashes"][0]["content"],
+                        replacement
+                    );
+                    assert_eq!(doc["metadata"]["properties"][0]["value"], "none");
+                    assert_eq!(doc["components"], serde_json::json!([]));
+                }
+                SbomFormat::SPDX => {
+                    assert_eq!(
+                        doc["packages"][0]["checksums"][0]["checksumValue"],
+                        replacement
+                    );
+                    assert_eq!(
+                        doc["creationInfo"]["comment"],
+                        "artifact-keeper scan-completeness: none"
+                    );
+                    assert_eq!(doc["packages"].as_array().unwrap().len(), 1);
+                }
+            }
+        }
         teardown(&pool, repo).await;
     }
 

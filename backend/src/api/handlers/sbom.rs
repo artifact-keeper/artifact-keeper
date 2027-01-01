@@ -29,7 +29,7 @@ use crate::services::environment_lock::{self, LockedEnvironment};
 use crate::services::environment_sbom;
 use crate::services::repository_service::RepoVisibility;
 use crate::services::sbom_service::{
-    ArtifactIdentity, DependencyInfo, LicenseCheckResult, SbomService,
+    ArtifactIdentity, ArtifactRevision, DependencyInfo, LicenseCheckResult, SbomService,
 };
 
 /// The scope a token needs to delete an SBOM, as for deleting an artifact.
@@ -806,6 +806,7 @@ fn default_action() -> String {
     responses(
         (status = 200, description = "Generated SBOM", body = SbomResponse),
         (status = 404, description = "Artifact not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Artifact changed during generation", body = crate::api::openapi::ErrorResponse),
         (status = 422, description = "Validation error", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -852,20 +853,10 @@ async fn generate_sbom(
         .ok_or_else(|| AppError::Validation(format!("Unknown format: {}", body.format)))?;
 
     // GHSA-ww52-pmcg-f53c: read visibility must not authorize a mutation.
-    // Generation writes an attestation row and force_regenerate deletes the
-    // existing one first, so require the repository `write` action through
-    // the canonical deny-by-default choke-point BEFORE either lands.
+    // Check access before snapshotting the revision for extraction. A
+    // forced replacement is deferred until the revision is locked.
     require_repo_action(&auth, repository_id, "write", &state.permission_service).await?;
-
-    // If force_regenerate, delete existing SBOM first
-    if body.force_regenerate {
-        if let Some(existing) = service
-            .get_sbom_by_artifact(body.artifact_id, format)
-            .await?
-        {
-            service.delete_sbom(existing.id).await?;
-        }
-    }
+    let revision = ArtifactRevision::load(&state.db, body.artifact_id, repository_id).await?;
 
     // Extract dependencies, merging scanner inventory with the artifact's own
     // declared dependencies, and carry an honest completeness signal so an
@@ -874,13 +865,7 @@ async fn generate_sbom(
     let (deps, completeness) = extract_dependencies_for_artifact(&state, body.artifact_id).await?;
 
     let doc = service
-        .generate_sbom_with_completeness(
-            body.artifact_id,
-            repository_id,
-            format,
-            deps,
-            completeness,
-        )
+        .generate_for_revision(&revision, format, deps, completeness, body.force_regenerate)
         .await?;
 
     // #1156: SBOMs are an attestation surface relied on for SOC 2 / EU CRA
@@ -1180,6 +1165,7 @@ async fn get_sbom_components(
     responses(
         (status = 200, description = "Converted SBOM with content", body = SbomContentResponse),
         (status = 404, description = "SBOM not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Stale or unverifiable source SBOM", body = crate::api::openapi::ErrorResponse),
         (status = 422, description = "Validation error", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -4751,6 +4737,82 @@ package:
     }
 
     #[tokio::test]
+    async fn sbom_generation_ignores_inventory_and_findings_for_replaced_bytes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(id)
+            .bind("a".repeat(64))
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        seed_finding_for_handler(&fx.pool, id, fx.repo_id, "CVE-2024-1234", "high").await;
+        sqlx::query(
+            "INSERT INTO scan_packages (scan_result_id, artifact_id, name, version)
+             SELECT id, artifact_id, 'old-package', '1.0' FROM scan_results WHERE artifact_id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let (before, completeness) = extract_dependencies_for_artifact(&fx.state, id)
+            .await
+            .unwrap();
+        assert_eq!(before[0].name, "old-package");
+        assert!(completeness.is_none());
+
+        // Both sources must fall away. Otherwise the legacy finding would
+        // become the fallback for a correctly filtered package inventory.
+        let replacement = "b".repeat(64);
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&replacement)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let service = SbomService::new(fx.pool.clone());
+        for format in [SbomFormat::CycloneDX, SbomFormat::SPDX] {
+            let Json(response) = generate_sbom(
+                State(fx.state.clone()),
+                Extension(tdh::admin_auth(fx.user_id, &fx.username)),
+                Json(GenerateSbomRequest {
+                    artifact_id: id,
+                    format: format.as_str().into(),
+                    force_regenerate: false,
+                }),
+            )
+            .await
+            .unwrap();
+            let doc = service.get_sbom(response.id).await.unwrap().unwrap();
+            assert_eq!(doc.component_count, 0);
+            match format {
+                SbomFormat::CycloneDX => {
+                    assert_eq!(
+                        doc.content["metadata"]["component"]["hashes"][0]["content"],
+                        replacement
+                    );
+                    assert_eq!(doc.content["metadata"]["properties"][0]["value"], "none");
+                }
+                SbomFormat::SPDX => {
+                    assert_eq!(
+                        doc.content["packages"][0]["checksums"][0]["checksumValue"],
+                        replacement
+                    );
+                    assert_eq!(
+                        doc.content["creationInfo"]["comment"],
+                        "artifact-keeper scan-completeness: none"
+                    );
+                }
+            }
+        }
+        teardown_scans(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
     async fn test_handler_rejects_malformed_cve_id_before_db_lookup() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
@@ -5464,7 +5526,11 @@ package:
             return;
         };
         let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
-        let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, "cyclonedx").await;
+        let sbom_id = SbomService::new(fx.pool.clone())
+            .generate_sbom(artifact_id, fx.repo_id, SbomFormat::CycloneDX, vec![])
+            .await
+            .unwrap()
+            .id;
         // fixture user is auto-granted repo access (member).
         let res = super::convert_sbom(
             axum::extract::State(fx.state.clone()),
