@@ -23,6 +23,7 @@ use std::sync::Arc;
 pub(crate) struct RecordingStorage {
     inner: Arc<dyn StorageBackend>,
     whole_object_calls: AtomicUsize,
+    stream_reads: AtomicUsize,
     largest_buffer: Arc<AtomicUsize>,
 }
 
@@ -31,6 +32,7 @@ impl RecordingStorage {
         Self {
             inner,
             whole_object_calls: AtomicUsize::new(0),
+            stream_reads: AtomicUsize::new(0),
             largest_buffer: Arc::default(),
         }
     }
@@ -38,6 +40,11 @@ impl RecordingStorage {
     /// Calls to `get` or `put`, which move an object as one buffer.
     pub(crate) fn whole_object_calls(&self) -> usize {
         self.whole_object_calls.load(Ordering::SeqCst)
+    }
+
+    /// Number of attempts to open a storage read stream.
+    pub(crate) fn stream_reads(&self) -> usize {
+        self.stream_reads.load(Ordering::SeqCst)
     }
 
     /// The largest single buffer read or written so far.
@@ -86,6 +93,7 @@ impl StorageBackend for RecordingStorage {
     }
 
     async fn get_stream(&self, key: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+        self.stream_reads.fetch_add(1, Ordering::SeqCst);
         let stream = self.inner.get_stream(key).await?;
         Ok(self.recording(stream))
     }
