@@ -1053,19 +1053,30 @@ impl MigrationService {
         job_id: Uuid,
         warning: &str,
     ) -> Result<bool, MigrationError> {
+        self.record_job_warning_replacing(job_id, warning, "").await
+    }
+
+    /// Replace only a warning that the caller can reproduce exactly.
+    async fn record_job_warning_replacing(
+        &self,
+        job_id: Uuid,
+        warning: &str,
+        previous_warning: &str,
+    ) -> Result<bool, MigrationError> {
         let result = sqlx::query(
             r#"
             UPDATE migration_jobs
             SET error_summary = $1
             WHERE id = $2
               AND status NOT IN ('paused', 'cancelled')
-              AND COALESCE(error_summary, '') = ''
+              AND COALESCE(error_summary, '') IN ('', $4)
               AND ($3::uuid IS NULL OR claim_token = $3)
             "#,
         )
         .bind(warning)
         .bind(job_id)
         .bind(self.claim_token)
+        .bind(previous_warning)
         .execute(&self.db)
         .await?;
 
@@ -1544,7 +1555,8 @@ impl MigrationService {
                 })
             })
             .collect();
-        if let Some(message) = config.identity_import_limitation() {
+        let identity_warning = config.identity_import_limitation();
+        if let Some(message) = &identity_warning {
             warnings_json.push(serde_json::json!({
                 "code": "IDENTITY_IMPORT_UNSUPPORTED",
                 "message": message,
@@ -1578,7 +1590,16 @@ impl MigrationService {
                 degraded.len(),
                 keys.join(", "),
             );
-            self.record_job_warning(job_id, &warning).await?;
+            if let Some(identity_warning) = &identity_warning {
+                self.record_job_warning_replacing(
+                    job_id,
+                    &format!("{warning} {identity_warning}"),
+                    identity_warning,
+                )
+                .await?;
+            } else {
+                self.record_job_warning(job_id, &warning).await?;
+            }
         }
 
         // Insert (or refresh) the report. migration_reports.job_id is UNIQUE,
@@ -2155,7 +2176,7 @@ impl MigrationService {
                 total_bytes = $2,
                 status = 'ready',
                 config = config || $3
-            WHERE id = $4
+            WHERE id = $4 AND status = 'assessing'
             "#,
         )
         // #3928: seed the job's denominator only from an exact count. A lower

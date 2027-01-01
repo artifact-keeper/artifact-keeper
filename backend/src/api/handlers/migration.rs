@@ -1904,36 +1904,43 @@ async fn run_assessment(
     let job_id = job.id;
     let connection_id = job.source_connection_id;
     let config: MigrationConfig = serde_json::from_value(job.config.clone()).unwrap_or_default();
-    tokio::spawn(async move {
-        let service = MigrationService::new(db.clone());
-        let err = match service
-            .run_assessment(connection_id, &*client, &config)
-            .await
-        {
-            Ok(result) => match service.save_assessment(job_id, &result).await {
-                Ok(()) => None,
-                Err(e) => {
-                    tracing::error!(job_id = %job_id, error = %e, "Failed to save assessment results");
-                    Some(e.to_string())
-                }
-            },
-            Err(e) => {
-                tracing::error!(job_id = %job_id, error = %e, "Assessment worker failed");
-                Some(e.to_string())
-            }
-        };
-        if let Some(msg) = err {
-            let _ = sqlx::query(
-                "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2 WHERE id = $1"
-            )
-            .bind(job_id)
-            .bind(msg)
-            .execute(&db)
-            .await;
-        }
-    });
+    tokio::spawn(run_assessment_job(
+        db,
+        job_id,
+        connection_id,
+        client,
+        config,
+    ));
 
     Ok((StatusCode::ACCEPTED, Json(job.into())))
+}
+
+async fn run_assessment_job(
+    db: sqlx::PgPool,
+    job_id: Uuid,
+    connection_id: Uuid,
+    client: Arc<dyn SourceRegistry>,
+    config: MigrationConfig,
+) {
+    let service = MigrationService::new(db.clone());
+    let result = service
+        .run_assessment(connection_id, &*client, &config)
+        .await;
+    let saved = match result {
+        Ok(result) => service.save_assessment(job_id, &result).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = saved {
+        tracing::error!(job_id = %job_id, %error, "Assessment worker failed");
+        let _ = sqlx::query(
+            "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2
+             WHERE id = $1 AND status = 'assessing'",
+        )
+        .bind(job_id)
+        .bind(error.to_string())
+        .execute(&db)
+        .await;
+    }
 }
 
 /// Get assessment results
@@ -3588,6 +3595,78 @@ mod tests {
         assert_eq!(phases["permissions"]["execution"], "failed");
         assert_eq!(report["warnings"][0]["code"], "IDENTITY_IMPORT_UNSUPPORTED");
         assert_eq!(report_row_count(&pool, job).await, 1);
+
+        cleanup_user(&pool, owner).await;
+    }
+
+    #[tokio::test]
+    async fn test_7617_cancelled_assessment_cannot_publish_late_results_or_failure() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let (owner, name) = tdh::create_user(&pool).await;
+        let connection = seed_connection(&pool, owner).await;
+
+        for fail_listing in [false, true] {
+            let job = seed_job(&pool, connection, owner).await;
+            set_job_status(&pool, job, "assessing").await;
+            let server = MockServer::start().await;
+            let delayed_path = if fail_listing {
+                "/api/repositories"
+            } else {
+                Mock::given(method("GET"))
+                    .and(path("/api/repositories"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                    .mount(&server)
+                    .await;
+                "/api/security/users"
+            };
+            let mock = Mock::given(method("GET"))
+                .and(path(delayed_path))
+                .respond_with(
+                    ResponseTemplate::new(if fail_listing { 403 } else { 200 })
+                        .set_body_json(serde_json::json!([]))
+                        .set_delay(Duration::from_secs(2)),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let worker = tokio::spawn(run_assessment_job(
+                pool.clone(),
+                job,
+                connection,
+                Arc::new(ArtifactoryClient::for_tests(server.uri())),
+                MigrationConfig {
+                    include_users: true,
+                    ..MigrationConfig::default()
+                },
+            ));
+
+            tokio::time::timeout(Duration::from_secs(5), mock.wait_until_satisfied())
+                .await
+                .expect("assessment reached the delayed listing");
+            let (response, _) = tdh::send(
+                app_as(state.clone(), tdh::make_auth(owner, &name)),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/{job}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response, StatusCode::OK);
+            worker.await.unwrap();
+
+            let job = get_json(state.clone(), owner, &name, format!("/{job}")).await;
+            assert_eq!(job["status"], "cancelled");
+            assert!(job["config"].get("assessment").is_none());
+            assert!(job["error_summary"].is_null());
+        }
 
         cleanup_user(&pool, owner).await;
     }

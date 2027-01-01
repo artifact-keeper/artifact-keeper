@@ -973,18 +973,14 @@ impl MigrationWorker {
         }
 
         let final_status = determine_final_status(total_failed, total_completed);
-        let final_status = match (final_status, config.identity_import_limitation()) {
-            (
-                MigrationJobStatus::Completed | MigrationJobStatus::CompletedWithErrors,
-                Some(warning),
-            ) => {
-                self.migration_service
-                    .record_job_warning(job_id, &warning)
-                    .await?;
+        let identity_warning = config.identity_import_limitation();
+        let final_status =
+            if identity_warning.is_some() && final_status != MigrationJobStatus::Failed {
                 MigrationJobStatus::CompletedWithErrors
-            }
-            (status, _) => status,
-        };
+            } else {
+                final_status
+            };
+        let mut job_warnings = Vec::new();
 
         // A run that walked repositories it was asked to migrate and moved no
         // counter at all is not evidence of success. It is what a source
@@ -1022,8 +1018,14 @@ impl MigrationWorker {
                 "Migration job completed without moving any per-item counter; \
                  the source enumeration returned nothing"
             );
+            job_warnings.push(warning);
+        }
+        if final_status != MigrationJobStatus::Failed {
+            job_warnings.extend(identity_warning);
+        }
+        if !job_warnings.is_empty() {
             self.migration_service
-                .record_job_warning(job_id, &warning)
+                .record_job_warning(job_id, &job_warnings.join(" "))
                 .await?;
         }
 
@@ -15666,7 +15668,7 @@ mod tests {
     ///
     /// DB-gated via `try_pool` so it skips cleanly without `DATABASE_URL`.
     #[tokio::test]
-    async fn test_completed_job_that_moved_no_counter_is_flagged_3590() {
+    async fn test_7617_completed_job_with_no_artifacts_keeps_both_warnings() {
         use crate::api::handlers::test_db_helpers as tdh;
 
         let Some(pool) = tdh::try_pool().await else {
@@ -15676,6 +15678,12 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "noop-3590").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        sqlx::query("UPDATE migration_jobs SET config = config || $2 WHERE id = $1")
+            .bind(job_id)
+            .bind(serde_json::json!({"include_users": true}))
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // The repository exists and is provisioned; its listing just answers
         // with nothing at all.
@@ -15703,8 +15711,7 @@ mod tests {
         );
         assert_eq!(
             read_job_status(&pool, job_id).await,
-            "completed",
-            "PREMISE: the status alone still reads as a success"
+            "completed_with_errors"
         );
 
         let warning = read_error_summary(&pool, job_id)
@@ -15714,6 +15721,7 @@ mod tests {
             warning.contains("without processing a single artifact"),
             "the warning must name the no-op, not just be non-empty: {warning}"
         );
+        assert!(warning.contains("does not import users"), "{warning}");
 
         let _ = sqlx::query("DELETE FROM repositories WHERE key = $1")
             .bind(&repo_key)
