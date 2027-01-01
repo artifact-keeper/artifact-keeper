@@ -15,7 +15,6 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
-use crate::services::curation_service::version_compare;
 use crate::services::package_service::{
     live_package_predicate, live_package_version_predicate, newest_catalog_version,
     package_download_count_over_versions, package_download_counts, version_download_count_sql,
@@ -23,6 +22,7 @@ use crate::services::package_service::{
 use crate::services::repository_service::{
     build_visibility_clause_for, RepoVisibility, VisibilityBind,
 };
+use crate::services::version_semantics::CatalogVersion;
 
 /// Map an optional authenticated principal to the repository visibility scope
 /// used to filter package listings. Mirrors `list_repositories` so that the
@@ -599,6 +599,14 @@ pub struct PackageVersionRow {
     pub checksum_sha256: String,
 }
 
+/// A [`PackageVersionRow`] with what its place in the list depends on.
+#[derive(FromRow)]
+struct ListedVersion {
+    #[sqlx(flatten)]
+    row: PackageVersionRow,
+    format: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PackageVersionResponse {
     pub version: String,
@@ -712,7 +720,7 @@ pub async fn get_package_versions(
     let versions_sql = format!(
         r#"
         SELECT pv.version, pv.size_bytes, {download_count} AS download_count,
-               pv.created_at, pv.checksum_sha256
+               pv.created_at, pv.checksum_sha256, r.format::text AS format
         FROM package_versions pv
         JOIN packages p ON p.id = pv.package_id
         JOIN repositories r ON r.id = p.repository_id
@@ -720,26 +728,28 @@ pub async fn get_package_versions(
           AND {live_versions}
         "#
     );
-    let mut versions: Vec<PackageVersionRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*versions_sql))
+    let mut versions: Vec<ListedVersion> = sqlx::query_as(sqlx::AssertSqlSafe(&*versions_sql))
         .bind(id)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     if let Some(visible) = mcp_visible_versions(&state, auth.as_ref(), id).await {
-        versions.retain(|v| visible.contains(&v.version));
+        versions.retain(|v| visible.contains(&v.row.version));
     }
 
-    versions.sort_by(|a, b| match version_compare(&a.version, &b.version) {
-        n if n < 0 => std::cmp::Ordering::Greater,
-        n if n > 0 => std::cmp::Ordering::Less,
-        _ => b.created_at.cmp(&a.created_at),
+    // Newest first, in the order that chooses Latest (#7660).
+    versions.sort_by_cached_key(|v| {
+        std::cmp::Reverse((
+            CatalogVersion::new(&v.format, &v.row.version),
+            v.row.created_at,
+        ))
     });
 
     Ok(Json(PackageVersionsResponse {
         versions: versions
             .into_iter()
-            .map(PackageVersionResponse::from)
+            .map(|v| PackageVersionResponse::from(v.row))
             .collect(),
     }))
 }
@@ -794,7 +804,7 @@ async fn with_live_latest(
         if versions.iter().any(|(v, _)| *v == row.version) {
             continue;
         }
-        if let Some((version, size)) = newest_catalog_version(versions) {
+        if let Some((version, size)) = newest_catalog_version(&row.format, versions) {
             row.version = version.clone();
             row.size_bytes = *size;
         }
@@ -2394,6 +2404,32 @@ mod tests {
             );
             assert_eq!(after_versions, vec!["1.1.0", "1.0.0"]);
             assert_eq!(restored, "2.0.0", "a restore makes 2.0.0 Latest again");
+        }
+
+        /// #7660: the version list puts releases before prereleases, and the
+        /// read-side fallback for a deleted Latest chooses a release.
+        #[tokio::test]
+        async fn releases_come_before_prereleases_7660() {
+            let Some(f) = tdh::Fixture::setup("local", "npm").await else {
+                return;
+            };
+            let mut pkg = Uuid::nil();
+            let mut newest = String::new();
+            for version in ["1.0.0-rc.1", "2.0.0-beta.1", "1.0.0", "1.1.0"] {
+                (pkg, newest) = seed_backed_package(&f.pool, f.repo_id, "pre-pkg", version).await;
+            }
+            let versions = listed_versions(&f, pkg).await;
+            set_deleted(&f.pool, f.repo_id, &newest, true).await;
+            let (status, body) = tdh::send(app(&f), tdh::get(format!("/{pkg}"))).await;
+            f.teardown().await;
+
+            assert_eq!(
+                versions,
+                vec!["1.1.0", "1.0.0", "2.0.0-beta.1", "1.0.0-rc.1"]
+            );
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("package json");
+            assert_eq!(json["version"], "1.0.0");
         }
 
         /// Remote repositories are exempt: proxy-cached artifacts are
