@@ -246,6 +246,20 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::{json, Value};
 
+    #[test]
+    fn component_paths_openapi_describes_both_operations() {
+        use utoipa::OpenApi;
+        let spec = serde_json::to_value(super::super::SbomApiDoc::openapi()).unwrap();
+        let route = &spec["paths"]["/api/v1/sbom/component-paths"];
+        for method in ["get", "post"] {
+            assert!(route[method].is_object(), "{method}");
+        }
+        let schemas = &spec["components"]["schemas"];
+        for name in ["IndexedComponentEvidence", "ComponentPathPage", "Source"] {
+            assert!(schemas[name].is_object(), "{name}");
+        }
+    }
+
     async fn seed(fx: &Fixture, path: &str, digest: &str) -> Uuid {
         tdh::seed_artifact_with_checksum(
             &fx.state,

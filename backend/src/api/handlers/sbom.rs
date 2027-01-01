@@ -2638,6 +2638,9 @@ async fn ensure_sbom_repo_action(
         get_proxy_sbom,
     ),
     components(schemas(
+        component_paths::IndexedComponentEvidence,
+        component_paths::ComponentPathPage,
+        crate::services::component_paths::Source,
         GenerateSbomRequest,
         ListSbomsQuery,
         ConvertSbomRequest,
