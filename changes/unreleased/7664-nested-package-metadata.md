@@ -1,0 +1,5 @@
+---
+section: Fixed
+issues: [#7664]
+---
+- **Quality checks read the metadata stored by npm and PyPI uploads** (#7664). A package with a description, license, author and homepage could receive a score of 20. Run the check again to refresh existing scores and findings.
