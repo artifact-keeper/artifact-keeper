@@ -34,8 +34,11 @@ use base64::Engine as _;
 use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use futures::TryStreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io::Write as IoWrite;
 use tracing::info;
 
@@ -104,15 +107,38 @@ async fn gem_info(
     // Strip .json suffix if present
     let gem_name = name.strip_suffix(".json").unwrap_or(&name);
 
-    let artifact = proxy_helpers::find_artifact_by_name_lowercase(
+    let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
         &state.db,
         repo.id,
         gem_name,
         HeldRows::LeftOut,
     )
     .await?;
+    // The highest release; the newest upload when there is none. The list is
+    // newest first and `max_by` keeps the last of equals, hence `rev`.
+    let artifact = artifacts
+        .into_iter()
+        .rev()
+        .map(|artifact| {
+            let (_, version) = spec_index_coordinates(
+                &artifact.path,
+                artifact.name.clone(),
+                artifact.version.clone().unwrap_or_default(),
+            );
+            let platform = stored_platform(artifact.metadata.as_ref())
+                .unwrap_or("ruby")
+                .to_owned();
+            (artifact, version, platform)
+        })
+        .max_by(|(_, a_version, a_platform), (_, b_version, b_platform)| {
+            match (is_release(a_version), is_release(b_version)) {
+                (true, true) => compare_releases(a_version, b_version)
+                    .then_with(|| (a_platform == "ruby").cmp(&(b_platform == "ruby"))),
+                (a_release, b_release) => a_release.cmp(&b_release),
+            }
+        });
 
-    if let Some(artifact) = artifact {
+    if let Some((artifact, version, platform)) = artifact {
         // Get download count
         let download_count: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM download_statistics WHERE artifact_id = $1",
@@ -123,7 +149,6 @@ async fn gem_info(
         .unwrap_or(Some(0))
         .unwrap_or(0);
 
-        let version = artifact.version.unwrap_or_default();
         let description = artifact
             .metadata
             .as_ref()
@@ -138,6 +163,7 @@ async fn gem_info(
         let json = serde_json::json!({
             "name": gem_name,
             "version": version,
+            "platform": platform,
             "info": description,
             "gem_uri": gem_uri,
             "sha": artifact.checksum_sha256,
@@ -641,7 +667,7 @@ async fn push_gem(
         .unwrap())
 }
 
-// `$2` of the three queries: the rows left out (`HeldRows::left_out`). The
+// `$2` holds the rows left out (`HeldRows::left_out`). The
 // platform is the one stored at push time; see [`stored_platform`].
 const SPECS_QUERY: &str = r#"
     SELECT a.name, a.version, a.path,
@@ -651,70 +677,114 @@ const SPECS_QUERY: &str = r#"
     WHERE a.repository_id = $1
       AND a.is_deleted = false
       AND a.id <> ALL($2)
-    ORDER BY a.name, a.created_at DESC
+    ORDER BY a.name, a.created_at DESC, a.id DESC
 "#;
 
-// One entry per name and platform, as rubygems.org lists them: a client asks
-// this index for the newest version and finds only the platforms it lists.
-const LATEST_SPECS_QUERY: &str = r#"
-    SELECT DISTINCT ON (LOWER(a.name), platform) a.name, a.version, a.path,
-           COALESCE(NULLIF(am.metadata->'gemspec'->>'platform', ''), 'ruby') AS platform
-    FROM artifacts a
-    LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-    WHERE a.repository_id = $1
-      AND a.is_deleted = false
-      AND a.id <> ALL($2)
-    ORDER BY LOWER(a.name), platform, a.created_at DESC
-"#;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecsIndex {
+    Releases,
+    Latest,
+    Prereleases,
+}
 
-// Prerelease index: RubyGems treats a version as a prerelease when it contains a
-// letter (e.g. `1.0.0.beta`, `2.1.0.rc1`). `specs.4.8.gz` carries releases;
-// `prerelease_specs.4.8.gz` carries these.
-const PRERELEASE_SPECS_QUERY: &str = r#"
-    SELECT a.name, a.version, a.path,
-           COALESCE(NULLIF(am.metadata->'gemspec'->>'platform', ''), 'ruby') AS platform
-    FROM artifacts a
-    LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-    WHERE a.repository_id = $1
-      AND a.is_deleted = false
-      AND a.id <> ALL($2)
-      AND a.version ~ '[A-Za-z]'
-    ORDER BY a.name, a.created_at DESC
-"#;
+impl SpecsIndex {
+    fn upstream_path(self) -> &'static str {
+        match self {
+            Self::Releases => "specs.4.8.gz",
+            Self::Latest => "latest_specs.4.8.gz",
+            Self::Prereleases => "prerelease_specs.4.8.gz",
+        }
+    }
+}
 
-/// Query gem specs from a single repository using the given SQL.
+fn is_prerelease(version: &str) -> bool {
+    // Gem::Version inserts ".pre." for a hyphen and detects the presence of
+    // letters. A generic upload can still carry a hyphen in its filename.
+    version
+        .bytes()
+        .any(|c| c.is_ascii_alphabetic() || c == b'-')
+}
+
+// Only dotted decimal versions participate in release ordering. A malformed
+// stored version such as "9_000" has no letters but is not a release.
+fn is_release(version: &str) -> bool {
+    version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Compare release versions as numeric components, with absent components
+/// treated as zero. Ruby versions allow any number of components and digits.
+fn compare_releases(a: &str, b: &str) -> Ordering {
+    let mut a = a.split('.');
+    let mut b = b.split('.');
+    loop {
+        let (left, right) = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (left, right) => (
+                left.unwrap_or_default().trim_start_matches('0'),
+                right.unwrap_or_default().trim_start_matches('0'),
+            ),
+        };
+        let order = left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+        if !order.is_eq() {
+            return order;
+        }
+    }
+}
+
+type GemCoordinates = (String, String, String);
+
+/// Query the visible gem specs from a single repository.
 async fn query_gem_specs(
     db: &PgPool,
     repo_id: uuid::Uuid,
-    sql: &str,
+    index: SpecsIndex,
     held: HeldRows,
-) -> Result<Vec<serde_json::Value>, Response> {
+) -> Result<Vec<GemCoordinates>, Response> {
     let refused = held
         .left_out(db, &[repo_id], None)
         .await
         .map_err(IntoResponse::into_response)?;
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let mut rows = sqlx::query(SPECS_QUERY)
         .bind(repo_id)
         .bind(&refused)
-        .fetch_all(db)
-        .await
-        .map_err(crate::api::handlers::db_err)?;
+        .fetch(db);
 
-    Ok(rows
-        .iter()
-        .map(|r| {
-            let name: String = r.get("name");
-            let version: Option<String> = r.get("version");
-            let path: String = r.get("path");
-            let platform: String = r.get("platform");
-            // Advertise coordinates derived from the actual stored filename so a
-            // bare-path generic upload (whole basename as `name` + `sha256-…`
-            // fallback `version`) yields a `{name}-{version}.gem` the download
-            // route can serve, instead of a client-reconstructed 404 (#2754).
-            let (name, version) = spec_index_coordinates(&path, name, version.unwrap_or_default());
-            serde_json::json!([name, version, platform])
-        })
-        .collect())
+    let mut specs = Vec::new();
+    let mut latest = BTreeMap::<_, GemCoordinates>::new();
+    while let Some(row) = rows
+        .try_next()
+        .await
+        .map_err(crate::api::handlers::db_err)?
+    {
+        let version: Option<String> = row.get("version");
+        let path: &str = row.get("path");
+        let platform: String = row.get("platform");
+        // Classify the advertised version, including bare-path generic uploads.
+        let (name, version) =
+            spec_index_coordinates(path, row.get("name"), version.unwrap_or_default());
+        let included = match index {
+            SpecsIndex::Prereleases => is_prerelease(&version),
+            SpecsIndex::Releases | SpecsIndex::Latest => is_release(&version),
+        };
+        if !included {
+            continue;
+        }
+        if index != SpecsIndex::Latest {
+            specs.push((name, version, platform));
+            continue;
+        }
+        let key = (name.to_lowercase(), platform.clone());
+        if latest
+            .get(&key)
+            .is_none_or(|(_, previous, _)| compare_releases(&version, previous).is_gt())
+        {
+            latest.insert(key, (name, version, platform));
+        }
+    }
+    specs.extend(latest.into_values());
+    Ok(specs)
 }
 
 /// The platform the gem's own gemspec declared when it was pushed (#7694), such
@@ -772,53 +842,21 @@ fn gem_download_uri(repo_key: &str, path: &str, name: &str, version: &str) -> St
 async fn query_local_member_specs(
     db: &PgPool,
     members: &[Repository],
-    sql: &str,
-) -> Result<Vec<serde_json::Value>, Response> {
+    index: SpecsIndex,
+) -> Result<Vec<GemCoordinates>, Response> {
     let mut all_specs = Vec::new();
     for member in members {
         if member.repo_type != RepositoryType::Remote {
-            let specs = query_gem_specs(db, member.id, sql, HeldRows::Listed).await?;
+            let specs = query_gem_specs(db, member.id, index, HeldRows::Listed).await?;
             all_specs.extend(specs);
         }
     }
     Ok(all_specs)
 }
 
-/// Convert a spec tuple `[name, version, platform]` JSON value into the
-/// `(name, version, platform)` string triple the Marshal encoder expects.
-/// Missing/non-string fields degrade to empty / `"ruby"` so a malformed
-/// upstream entry can never panic the index build.
-fn spec_tuple(v: &serde_json::Value) -> (String, String, String) {
-    let arr = v.as_array();
-    let get = |i: usize| {
-        arr.and_then(|a| a.get(i))
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-    };
-    let name = get(0).unwrap_or_default();
-    let version = get(1).unwrap_or_default();
-    let platform = get(2).unwrap_or_else(|| "ruby".to_string());
-    (name, version, platform)
-}
-
 /// Marshal-encode specs to a Ruby Marshal 4.8 stream, gzip-compress, and return
-/// as a response. RubyGems / bundler require the legacy index to be a gzipped
-/// `Marshal.dump` of `[[name, Gem::Version, platform], ...]` (NOT JSON, which
-/// aborts the client with `UnsupportedVersionError: Unsupported marshal
-/// version 91.91`).
-#[allow(clippy::result_large_err)]
-fn specs_to_gzip_response(specs: &[serde_json::Value]) -> Result<Response, Response> {
-    let triples: Vec<(String, String, String)> = specs.iter().map(spec_tuple).collect();
-    marshal_gzip_response(&triples)
-}
-
-/// [`spec_tuple`] as a [`SpecEntry`], for merging with decoded upstream entries.
-fn spec_entry(v: &serde_json::Value) -> SpecEntry {
-    let (name, version, platform) = spec_tuple(v);
-    (name.into(), version.into(), platform.into())
-}
-
-/// Marshal-encode `(name, version, platform)` triples and gzip them.
+/// as a response. RubyGems and Bundler expect legacy indexes to be gzipped
+/// `Marshal.dump` output of `[[name, Gem::Version, platform], ...]`.
 #[allow(clippy::result_large_err)]
 fn marshal_gzip_response<S: AsRef<str>>(triples: &[(S, S, S)]) -> Result<Response, Response> {
     let marshal_bytes = crate::formats::rubygems::marshal_specs_index(triples);
@@ -849,7 +887,7 @@ async fn specs_index(
     Path(repo_key): Path<String>,
 ) -> Result<Response, Response> {
     let repo = resolve_rubygems_repo(&state.db, &repo_key).await?;
-    serve_specs_index(&state, &repo, auth.as_ref(), "specs.4.8.gz", SPECS_QUERY).await
+    serve_specs_index(&state, &repo, auth.as_ref(), SpecsIndex::Releases).await
 }
 
 // ---------------------------------------------------------------------------
@@ -862,14 +900,7 @@ async fn latest_specs_index(
     Path(repo_key): Path<String>,
 ) -> Result<Response, Response> {
     let repo = resolve_rubygems_repo(&state.db, &repo_key).await?;
-    serve_specs_index(
-        &state,
-        &repo,
-        auth.as_ref(),
-        "latest_specs.4.8.gz",
-        LATEST_SPECS_QUERY,
-    )
-    .await
+    serve_specs_index(&state, &repo, auth.as_ref(), SpecsIndex::Latest).await
 }
 
 // ---------------------------------------------------------------------------
@@ -882,14 +913,7 @@ async fn prerelease_specs_index(
     Path(repo_key): Path<String>,
 ) -> Result<Response, Response> {
     let repo = resolve_rubygems_repo(&state.db, &repo_key).await?;
-    serve_specs_index(
-        &state,
-        &repo,
-        auth.as_ref(),
-        "prerelease_specs.4.8.gz",
-        PRERELEASE_SPECS_QUERY,
-    )
-    .await
+    serve_specs_index(&state, &repo, auth.as_ref(), SpecsIndex::Prereleases).await
 }
 
 /// Serve a Marshal specs index (`specs`, `latest_specs`, `prerelease_specs`).
@@ -902,24 +926,23 @@ async fn serve_specs_index(
     state: &SharedState,
     repo: &RepoInfo,
     auth: Option<&AuthExtension>,
-    upstream_path: &str,
-    sql: &str,
+    index: SpecsIndex,
 ) -> Result<Response, Response> {
     if repo.repo_type == RepositoryType::Remote {
         return proxy_remote_document(
             state,
             repo,
-            upstream_path,
+            index.upstream_path(),
             LARGE_METADATA_MAX_BYTES,
             "application/gzip",
         )
         .await;
     }
     if repo.repo_type == RepositoryType::Virtual {
-        return serve_virtual_specs_index(state, repo, auth, upstream_path, sql).await;
+        return serve_virtual_specs_index(state, repo, auth, index).await;
     }
-    let specs = query_gem_specs(&state.db, repo.id, sql, HeldRows::LeftOut).await?;
-    specs_to_gzip_response(&specs)
+    let specs = query_gem_specs(&state.db, repo.id, index, HeldRows::LeftOut).await?;
+    marshal_gzip_response(&specs)
 }
 
 /// Virtual specs index: hosted gems plus every remote member's upstream index.
@@ -949,18 +972,9 @@ async fn serve_virtual_specs_index(
     state: &SharedState,
     repo: &RepoInfo,
     auth: Option<&AuthExtension>,
-    upstream_path: &str,
-    sql: &str,
+    index: SpecsIndex,
 ) -> Result<Response, Response> {
-    serve_virtual_specs_index_in(
-        state,
-        repo,
-        auth,
-        upstream_path,
-        sql,
-        RemoteDocumentBudget::process(),
-    )
-    .await
+    serve_virtual_specs_index_in(state, repo, auth, index, RemoteDocumentBudget::process()).await
 }
 
 /// [`serve_virtual_specs_index`] against the given metadata budget.
@@ -968,8 +982,7 @@ async fn serve_virtual_specs_index_in(
     state: &SharedState,
     repo: &RepoInfo,
     auth: Option<&AuthExtension>,
-    upstream_path: &str,
-    sql: &str,
+    index: SpecsIndex,
     budget: RemoteDocumentBudget,
 ) -> Result<Response, Response> {
     // Caller-authorized member walk (#3323): the spec index is content.
@@ -978,10 +991,11 @@ async fn serve_virtual_specs_index_in(
         .iter()
         .filter(|m| is_remote_with_upstream(m))
         .collect();
+    let upstream_path = index.upstream_path();
     if remotes.is_empty() {
-        let mut local = query_local_member_specs(&state.db, &members, sql).await?;
-        dedupe_latest_local(upstream_path, &mut local);
-        return specs_to_gzip_response(&local);
+        let mut local = query_local_member_specs(&state.db, &members, index).await?;
+        dedupe_latest_local(index, &mut local);
+        return marshal_gzip_response(&local);
     }
     let Some(proxy) = state.proxy_service.as_deref() else {
         return Err((
@@ -1019,8 +1033,8 @@ async fn serve_virtual_specs_index_in(
                 proxy,
                 repo.id,
                 &members,
+                index,
                 upstream_path,
-                sql,
                 budget,
             ),
         )
@@ -1034,14 +1048,11 @@ fn is_remote_with_upstream(m: &Repository) -> bool {
 }
 
 /// `latest_specs`: across hosted members the first (highest-priority) one
-/// wins a name on a platform.
-fn dedupe_latest_local(upstream_path: &str, local: &mut Vec<serde_json::Value>) {
-    if upstream_path == "latest_specs.4.8.gz" {
+/// wins a name and platform.
+fn dedupe_latest_local(index: SpecsIndex, local: &mut Vec<GemCoordinates>) {
+    if index == SpecsIndex::Latest {
         let mut seen = std::collections::HashSet::new();
-        local.retain(|spec| {
-            let (name, _, platform) = spec_tuple(spec);
-            seen.insert((name.to_lowercase(), platform))
-        });
+        local.retain(|(name, _, platform)| seen.insert((name.to_lowercase(), platform.clone())));
     }
 }
 
@@ -1165,8 +1176,8 @@ async fn build_merged_specs(
     proxy: &crate::services::proxy_service::ProxyService,
     virtual_id: uuid::Uuid,
     members: &[Repository],
+    index: SpecsIndex,
     upstream_path: &str,
-    sql: &str,
     budget: RemoteDocumentBudget,
 ) -> Result<Bytes, SpecsBuildError> {
     let _slot = crate::util::bounded_archive::acquire_registry_extraction().map_err(|e| {
@@ -1184,15 +1195,20 @@ async fn build_merged_specs(
     #[cfg(not(test))]
     let _ = virtual_id;
 
-    let mut local = query_local_member_specs(db, members, sql)
+    let mut local = query_local_member_specs(db, members, index)
         .await
         .map_err(SpecsBuildError::from_response)?;
-    dedupe_latest_local(upstream_path, &mut local);
+    dedupe_latest_local(index, &mut local);
     let owned = local_owned_gem_names(db, members)
         .await
         .map_err(SpecsBuildError::from_response)?;
-    let mut merged = SpecsMerge::new(local.iter().map(spec_entry).collect(), owned);
-    drop(local);
+    let mut merged = SpecsMerge::new(
+        local
+            .into_iter()
+            .map(|(name, version, platform)| (name.into(), version.into(), platform.into()))
+            .collect(),
+        owned,
+    );
 
     for member in members.iter().filter(|m| is_remote_with_upstream(m)) {
         let (content, _content_type, permit) =
@@ -2675,6 +2691,19 @@ mod tests {
     }
 
     #[test]
+    fn test_release_comparison_uses_ruby_numeric_segments() {
+        for invalid in ["", "9_000", "1..2", ".1", "1.", "1.2.rc1", "1.2-1"] {
+            assert!(!is_release(invalid), "{invalid}");
+        }
+        assert!(is_release("0"));
+        assert!(is_release("1.02.0.0"));
+        assert!(compare_releases("10.0.0", "9.9.9").is_gt());
+        assert!(compare_releases("1.2", "1.02.0.0").is_eq());
+        assert!(compare_releases("1.2.0.1", "1.2").is_gt());
+        assert!(compare_releases("1.10000000000000000000000000", "1.99999999999999999999").is_gt());
+    }
+
+    #[test]
     fn test_gem_download_uri_native_path_is_byte_identical() {
         // Native push: basename already equals `{name}-{version}.gem`.
         assert_eq!(
@@ -2905,11 +2934,8 @@ mod tests {
         use flate2::read::GzDecoder;
         use std::io::Read;
 
-        let specs: Vec<serde_json::Value> = vec![
-            serde_json::json!(["rails", "7.0.0", "ruby"]),
-            serde_json::json!(["sinatra", "3.0.0", "ruby"]),
-        ];
-        let resp = specs_to_gzip_response(&specs).expect("build specs response");
+        let specs = [("rails", "7.0.0", "ruby"), ("sinatra", "3.0.0", "ruby")];
+        let resp = marshal_gzip_response(&specs).expect("build specs response");
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(CONTENT_TYPE).unwrap(),
@@ -2921,8 +2947,7 @@ mod tests {
         // decompressed bytes are Marshal 4.8, NOT JSON. Body extraction goes
         // through the same two functions, so this proves the wire format
         // without buffering the response body.
-        let triples: Vec<(String, String, String)> = specs.iter().map(spec_tuple).collect();
-        let marshal_bytes = crate::formats::rubygems::marshal_specs_index(&triples);
+        let marshal_bytes = crate::formats::rubygems::marshal_specs_index(&specs);
         let compressed = gzip_compress(&marshal_bytes).unwrap();
         assert_eq!(
             &compressed[0..2],
@@ -2949,21 +2974,6 @@ mod tests {
             ("sinatra".into(), "3.0.0".into(), "ruby".into()),
         ]);
         assert_eq!(marshal, expected);
-    }
-
-    #[test]
-    fn test_spec_tuple_extraction() {
-        let (n, v, p) = super::spec_tuple(&serde_json::json!(["rails", "7.0.0", "ruby"]));
-        assert_eq!(
-            (n.as_str(), v.as_str(), p.as_str()),
-            ("rails", "7.0.0", "ruby")
-        );
-        // Missing platform defaults to "ruby"; malformed entry never panics.
-        let (n, v, p) = super::spec_tuple(&serde_json::json!(["only-name"]));
-        assert_eq!(
-            (n.as_str(), v.as_str(), p.as_str()),
-            ("only-name", "", "ruby")
-        );
     }
 
     /// Real `specs.4.8.gz` written by Ruby 3.3 (see
@@ -3071,26 +3081,16 @@ mod tests {
 
     use crate::api::handlers::test_db_helpers as tdh;
 
-    /// #3500. `find_local_quick_spec` narrows candidates with
-    /// `$2 LIKE a.name || '-%'`, whose PATTERN operand is a stored column.
-    /// Without an `ESCAPE` clause a backslash in the stored name — Postgres's
-    /// default `LIKE` escape character — quoted the character after it, so the
-    /// pattern for `foo\bar` became `foobar-%`, which does NOT match the
-    /// request `foo\bar-1.0`. The gem's own row was filtered out before the
-    /// exact Rust re-check could see it and the quick gemspec 404'd.
-    ///
-    /// The other direction is NOT a defect, and is pinned here by a case that
-    /// can only pass if the claim holds. `%` in the stored name `pct%gem`
-    /// widens its pattern to `pct%gem-%`, which the SQL matches against the
-    /// UNRELATED request `pctZZgem-1.0` — so the candidate set really is
-    /// widened — and the answer must still be `None`, because the loop
-    /// re-verifies every row exactly (`name-version == full_name`). A handler
-    /// that returned the first row the narrowing query produced would answer
-    /// `Some(pct%gem)` there. That is why over-matching is not the defect the
-    /// report describes, and why `ESCAPE ''` is the right clause here.
-    ///
-    /// The hyphenated-name case the helper exists for is the other control:
-    /// `foo-bar-1.0` must resolve to the gem named `foo-bar`, not `foo`.
+    pub(super) fn decode_body(body: &[u8]) -> Vec<String> {
+        super::decode_upstream_specs(body)
+            .expect("served index is gzipped Marshal")
+            .iter()
+            .map(|(n, v, p)| format!("{n} {v} {p}"))
+            .collect()
+    }
+
+    /// #3500: quick spec names containing backslashes, hyphens, and percent
+    /// signs must match their literal coordinates.
     #[tokio::test]
     async fn test_find_local_quick_spec_matches_a_name_containing_a_backslash_3500() {
         let Some(f) = tdh::Fixture::setup("local", "rubygems").await else {
@@ -3122,8 +3122,6 @@ mod tests {
         let hyphenated = super::find_local_quick_spec(&f.pool, f.repo_id, "foo-bar-1.0").await;
         let plain = super::find_local_quick_spec(&f.pool, f.repo_id, "foo-1.0").await;
         let percent = super::find_local_quick_spec(&f.pool, f.repo_id, "pct%gem-1.0").await;
-        // The widened pattern `pct%gem-%` MATCHES this request in SQL; only
-        // the exact Rust re-check rejects it.
         let widened = super::find_local_quick_spec(&f.pool, f.repo_id, "pctZZgem-1.0").await;
         let absent = super::find_local_quick_spec(&f.pool, f.repo_id, "nosuchgem-9.9").await;
         f.teardown().await;
@@ -3133,10 +3131,7 @@ mod tests {
                 .expect("lookup must not error")
                 .map(|spec| (spec.name, spec.version)),
             Some((r"foo\bar".to_string(), "1.0".to_string())),
-            r"a stored gem name containing a backslash must still match its own \
-              quick-gemspec request; without `ESCAPE ''` the pattern \
-              `foo\bar-%` is read as `foobar-%` and the row is filtered out \
-              before the exact check runs"
+            "a stored gem name containing a backslash must match its own request"
         );
         assert_eq!(
             hyphenated
@@ -3158,22 +3153,15 @@ mod tests {
                 .expect("lookup must not error")
                 .map(|spec| (spec.name, spec.version)),
             Some(("pct%gem".to_string(), "1.0".to_string())),
-            "a `%` in a stored name only widens the candidate set, and the \
-             exact Rust re-check still selects this gem"
+            "a percent sign in a stored name matches itself"
         );
         assert!(
             widened.expect("lookup must not error").is_none(),
-            "`%` in the stored name `pct%gem` widens its pattern to `pct%gem-%`, which \
-             the narrowing query matches against `pctZZgem-1.0`. The exact re-check in \
-             Rust must still reject it — this is what makes the report's \
-             over-matching claim a non-defect, and a handler that served the first \
-             candidate row would answer Some(pct%gem) here"
+            "a percent sign in a stored name matches literally"
         );
         assert!(
             absent.expect("lookup must not error").is_none(),
-            "control: a request for a gem that does not exist must stay a miss \
-             — `ESCAPE ''` must not turn the narrowing predicate into a \
-             match-anything"
+            "a request for a gem that does not exist must stay a miss"
         );
     }
 
@@ -3297,6 +3285,171 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
+        f.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn test_hosted_rubygems_metadata_platforms_and_latest_release() {
+        use flate2::read::ZlibDecoder;
+        use std::io::Read;
+
+        let Some(f) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        let demo = "platform-demo";
+        for (version, platform, author) in [
+            ("10.1.0", "arm64-darwin", "New Darwin Author"),
+            ("10.0.0", "arm64-darwin", "Darwin Author"),
+            ("10.0.0", "x86_64-linux", "Linux Author"),
+            ("9.9.0", "x86_64-linux", "Older Author"),
+            ("11.0.0.rc1", "x86_64-linux", "Preview Author"),
+            ("9_000", "x86_64-linux", "Malformed Author"),
+        ] {
+            let yaml = format!(
+                r#"--- !ruby/object:Gem::Specification
+name: {demo}
+version: !ruby/object:Gem::Version
+  version: {version}
+platform: {platform}
+authors: [{author}]
+email: ["demo@example.test", "support@example.test"]
+licenses: [MIT]
+required_ruby_version: !ruby/object:Gem::Requirement
+  requirements:
+  - - ">="
+    - !ruby/object:Gem::Version
+      version: '3.4'
+"#
+            );
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/{}/api/v1/gems", f.repo_key))
+                .body(Body::from(build_gem_with_yaml(&yaml)))
+                .unwrap();
+            let (status, body) = tdh::send(f.router_with_auth(super::router()), request).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        }
+
+        let get = |path: &str| {
+            tdh::send(
+                f.router_anon(super::router()),
+                tdh::get(format!("/{}/{path}", f.repo_key)),
+            )
+        };
+        let (status, body) = get("specs.4.8.gz").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut releases = decode_body(&body);
+        releases.sort();
+        assert_eq!(
+            releases,
+            [
+                "platform-demo 10.0.0 arm64-darwin",
+                "platform-demo 10.0.0 x86_64-linux",
+                "platform-demo 10.1.0 arm64-darwin",
+                "platform-demo 9.9.0 x86_64-linux",
+            ]
+        );
+        let (status, body) = get("latest_specs.4.8.gz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            decode_body(&body),
+            [
+                "platform-demo 10.1.0 arm64-darwin",
+                "platform-demo 10.0.0 x86_64-linux",
+            ]
+        );
+        let (status, body) = get("prerelease_specs.4.8.gz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            decode_body(&body),
+            ["platform-demo 11.0.0.rc1 x86_64-linux"]
+        );
+
+        let (status, body) = get("api/v1/gems/platform-demo.json").await;
+        assert_eq!(status, StatusCode::OK);
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["version"], "10.1.0");
+        assert_eq!(info["platform"], "arm64-darwin");
+
+        for path in [
+            "api/v1/versions/platform-demo.json",
+            "api/v1/dependencies?gems=platform-demo",
+        ] {
+            let (status, body) = get(path).await;
+            assert_eq!(status, StatusCode::OK);
+            let entries: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            let mut platforms: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry["number"] == "10.0.0")
+                .map(|entry| entry["platform"].as_str().unwrap())
+                .collect();
+            platforms.sort_unstable();
+            assert_eq!(platforms, ["arm64-darwin", "x86_64-linux"]);
+        }
+
+        let (status, body) =
+            get("quick/Marshal.4.8/platform-demo-10.0.0-x86_64-linux.gemspec.rz").await;
+        assert_eq!(status, StatusCode::OK);
+        let mut marshal = Vec::new();
+        ZlibDecoder::new(&body[..])
+            .read_to_end(&mut marshal)
+            .unwrap();
+        let contains = |s: &str| marshal.windows(s.len()).any(|part| part == s.as_bytes());
+        for expected in [
+            "Linux Author",
+            "x86_64-linux",
+            "3.4",
+            "MIT",
+            "support@example.test",
+        ] {
+            assert!(contains(expected), "quick gemspec dropped {expected}");
+        }
+        assert!(!contains("Darwin Author"));
+        for path in [
+            "quick/Marshal.4.8/platform-demo-10.0.0.gemspec.rz",
+            "quick/Marshal.4.8/platform-demo-10.0.0-java.gemspec.rz",
+        ] {
+            let (status, _) = get(path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        f.teardown().await;
+    }
+
+    /// A gem with prereleases only is still found, as its newest upload; a
+    /// release then takes over, also when it is the lower version.
+    #[tokio::test]
+    async fn test_gem_info_falls_back_to_the_newest_prerelease_7718() {
+        let Some(f) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        for (version, expected) in [
+            ("2.0.0.rc1", "2.0.0.rc1"),
+            ("2.0.0.rc2", "2.0.0.rc2"),
+            ("1.0.0", "1.0.0"),
+            ("2.0.0.rc3", "1.0.0"),
+        ] {
+            let yaml = format!(
+                "--- !ruby/object:Gem::Specification\nname: pre-demo\n\
+                 version: !ruby/object:Gem::Version\n  version: {version}\nplatform: ruby\n"
+            );
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/{}/api/v1/gems", f.repo_key))
+                .body(Body::from(build_gem_with_yaml(&yaml)))
+                .unwrap();
+            let (status, body) = tdh::send(f.router_with_auth(super::router()), request).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+            let (status, body) = tdh::send(
+                f.router_anon(super::router()),
+                tdh::get(format!("/{}/api/v1/gems/pre-demo.json", f.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "after pushing {version}");
+            let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(info["version"], expected, "after pushing {version}");
+        }
         f.teardown().await;
     }
 
@@ -3438,6 +3591,10 @@ mod tests {
     fn build_test_gem(name: &str, version: &str) -> Vec<u8> {
         let yaml =
             format!("--- !ruby/object:Gem::Specification\nname: {name}\nversion: {version}\n");
+        build_gem_with_yaml(&yaml)
+    }
+
+    fn build_gem_with_yaml(yaml: &str) -> Vec<u8> {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut gz, yaml.as_bytes()).unwrap();
         let metadata_gz = gz.finish().unwrap();
@@ -3648,7 +3805,7 @@ mod db_cov_tests {
         fx.teardown().await;
     }
 
-    use super::tests::RUBY_SPECS_GZ;
+    use super::tests::{decode_body, RUBY_SPECS_GZ};
 
     /// Mount `body` with `status` on every specs index path of `server`.
     async fn mount_specs(server: &wiremock::MockServer, status: u16, body: &[u8]) {
@@ -3678,14 +3835,6 @@ mod db_cov_tests {
                 .execute(pool)
                 .await;
         }
-    }
-
-    fn decode_body(body: &[u8]) -> Vec<String> {
-        super::decode_upstream_specs(body)
-            .expect("served index is gzipped Marshal")
-            .iter()
-            .map(|(n, v, p)| format!("{n} {v} {p}"))
-            .collect()
     }
 
     /// #4280: a Remote repo serves the upstream `specs.4.8.gz` byte for byte.
@@ -4298,7 +4447,7 @@ mod db_cov_tests {
         ];
         let (status, body) = &got[0];
         assert_eq!(*status, axum::http::StatusCode::OK);
-        let mut want = vec!["hosted-only 2.0.0.beta1 ruby", "private-gem 1.0.0 ruby"];
+        let mut want = vec!["private-gem 1.0.0 ruby"];
         want.extend(upstream_rest);
         assert_eq!(decode_body(body), want, "specs.4.8.gz");
 
@@ -4401,15 +4550,14 @@ mod db_cov_tests {
             listed.sort();
             listed
         };
-        let all = [
+        let releases = [
             "demo 1.0.0 arm64-darwin",
             "demo 1.0.0 x86_64-linux",
-            "next 2.0.0.rc1 java",
             "old 1.0.0 ruby",
             "plain 1.0.0 ruby",
         ];
-        assert_eq!(decode(&indexes[0]), all, "specs");
-        assert_eq!(decode(&indexes[1]), all, "latest_specs");
+        assert_eq!(decode(&indexes[0]), releases, "specs");
+        assert_eq!(decode(&indexes[1]), releases, "latest_specs");
         assert_eq!(decode(&indexes[2]), ["next 2.0.0.rc1 java"], "prerelease");
         for body in &answers {
             let entries: Vec<serde_json::Value> = serde_json::from_slice(body).expect("JSON");
@@ -4446,16 +4594,36 @@ mod db_cov_tests {
     #[test]
     fn test_dedupe_latest_local_goes_by_name_and_platform_7694() {
         let mut specs = vec![
-            serde_json::json!(["demo", "2.0", "arm64-darwin"]),
-            serde_json::json!(["demo", "2.0", "x86_64-linux"]),
-            serde_json::json!(["Demo", "1.0", "x86_64-linux"]),
+            (
+                "demo".to_string(),
+                "2.0".to_string(),
+                "arm64-darwin".to_string(),
+            ),
+            (
+                "demo".to_string(),
+                "2.0".to_string(),
+                "x86_64-linux".to_string(),
+            ),
+            (
+                "Demo".to_string(),
+                "1.0".to_string(),
+                "x86_64-linux".to_string(),
+            ),
         ];
-        super::dedupe_latest_local("latest_specs.4.8.gz", &mut specs);
+        super::dedupe_latest_local(super::SpecsIndex::Latest, &mut specs);
         assert_eq!(
             specs,
             [
-                serde_json::json!(["demo", "2.0", "arm64-darwin"]),
-                serde_json::json!(["demo", "2.0", "x86_64-linux"]),
+                (
+                    "demo".to_string(),
+                    "2.0".to_string(),
+                    "arm64-darwin".to_string()
+                ),
+                (
+                    "demo".to_string(),
+                    "2.0".to_string(),
+                    "x86_64-linux".to_string()
+                ),
             ]
         );
     }
@@ -5592,8 +5760,8 @@ mod rubygems_metadata_budget_tests {
                         &proxy,
                         uuid::Uuid::new_v4(),
                         &members,
+                        super::SpecsIndex::Releases,
                         &path,
-                        super::SPECS_QUERY,
                         budget,
                     )
                     .await
@@ -5655,8 +5823,7 @@ mod rubygems_metadata_budget_tests {
             &rig.state,
             &repo,
             None,
-            "specs.4.8.gz",
-            super::SPECS_QUERY,
+            super::SpecsIndex::Releases,
             budget,
         )
         .await
