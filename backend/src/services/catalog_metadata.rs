@@ -15,14 +15,14 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
 }
 
 fn display(value: &Value, key: &str) -> Option<String> {
     fn label<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         v.as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
             .or_else(|| text(v, key))
     }
     if let Some(items) = value.as_array() {
@@ -73,11 +73,15 @@ fn dependencies(format: &str, doc: &Value, out: &mut Map<String, Value>) {
             }
         }
         "pypi" => {
-            list.extend(
-                entries(doc, "requires_dist")
-                    .filter(|v| v.is_string())
-                    .cloned(),
-            );
+            if let Some(single) = text(doc, "requires_dist") {
+                list.push(json!(single));
+            } else {
+                list.extend(
+                    entries(doc, "requires_dist")
+                        .filter(|v| v.is_string())
+                        .cloned(),
+                );
+            }
             if !list.is_empty() {
                 out.insert("requires_dist".into(), Value::Array(list));
             }
@@ -146,10 +150,11 @@ fn dependencies(format: &str, doc: &Value, out: &mut Map<String, Value>) {
         }
         "debian" => {
             for key in ["depends", "pre_depends"] {
-                if let Some(deps) = text(doc, key) {
-                    for dep in deps.split(',').map(str::trim).filter(|d| !d.is_empty()) {
-                        list.push(json!({"name":dep,"scope":key}));
-                    }
+                let values = entries(doc, key)
+                    .filter_map(Value::as_str)
+                    .chain(text(doc, key).into_iter().flat_map(|deps| deps.split(',')));
+                for dep in values.map(str::trim).filter(|d| !d.is_empty()) {
+                    list.push(json!({"name":dep,"scope":key}));
                 }
             }
         }
@@ -178,7 +183,7 @@ pub(crate) fn project(format: &str, catalog: &mut Option<Value>, metadata: &Valu
     let form = (format == "pypi")
         .then(|| metadata.get("upload_metadata"))
         .flatten();
-    for source in [Some(doc), form, catalog.as_ref()].into_iter().flatten() {
+    for source in [Some(doc), form].into_iter().flatten() {
         for (target, keys, subfield) in [
             (
                 "license",
@@ -239,6 +244,28 @@ mod tests {
         let result = catalog.unwrap();
         assert_eq!(result["filename"], "keep");
         result
+    }
+
+    #[test]
+    fn native_field_shapes_and_fallback_7700() {
+        let py = view(
+            "pypi",
+            json!({"pkg_info":{"license":"UNKNOWN"},"upload_metadata":{"requires_dist":"lib>=1","license_expression":"MIT"}}),
+        );
+        assert_eq!(py["requires_dist"], json!(["lib>=1"]));
+        assert_eq!(py["license"], "MIT");
+        let mut old = Some(json!({"format":"debian","homepage":"https://removed.test"}));
+        project(
+            "debian",
+            &mut old,
+            &json!({"depends":["libc (>= 1)"],"pre_depends":["init"]}),
+        );
+        let projected = old.unwrap();
+        assert!(projected.get("homepage_url").is_none());
+        assert_eq!(
+            projected["dependencies"],
+            json!([{"name":"libc (>= 1)","scope":"depends"},{"name":"init","scope":"pre_depends"}])
+        );
     }
 
     #[test]
