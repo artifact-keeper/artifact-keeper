@@ -1064,6 +1064,23 @@ pub async fn find_cached_entry(
     }))
 }
 
+/// Whether the repository has a cached object at any of `paths` (#7657). A
+/// placeholder names no cached object and does not count. One probe of the
+/// `(repository_id, path)` unique index per path.
+pub async fn is_cached(db: &PgPool, repository_id: Uuid, paths: &[String]) -> Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM proxy_cache_artifacts \
+         WHERE repository_id = $1 AND path = ANY($2) AND ",
+        not_placeholder_sql!(),
+        ")"
+    ))
+    .bind(repository_id)
+    .bind(paths)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
 /// Record one proxy-served download into the sibling `proxy_download_statistics`
 /// table (#2270 / #2260), counted against the `proxy_cache_artifacts` catalog
 /// row for `(repository_id, path)`.
