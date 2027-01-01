@@ -3560,7 +3560,8 @@ mod tests {
                 .unwrap();
         seed_item(&pool, job, "artifact", "local/file", "completed").await;
         sqlx::query(
-            "INSERT INTO migration_items (job_id, item_type, source_path, status, error_message) +             VALUES ($1, 'permission', 'grant', 'failed', 'grant write failed')",
+            "INSERT INTO migration_items (job_id, item_type, source_path, status, error_message)
+             VALUES ($1, 'permission', 'grant', 'failed', 'grant write failed')",
         )
         .bind(job)
         .execute(&pool)
