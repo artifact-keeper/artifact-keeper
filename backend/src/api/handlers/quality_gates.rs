@@ -121,6 +121,9 @@ pub struct CheckResponse {
     pub medium_count: i32,
     pub low_count: i32,
     pub info_count: i32,
+    /// How many of `issues_count` are suppressed now. The other counts are
+    /// the result of the check and do not change when an issue is suppressed.
+    pub suppressed_count: i32,
     pub checker_version: Option<String>,
     pub error_message: Option<String>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -392,6 +395,7 @@ impl From<crate::models::quality::QualityCheckResult> for CheckResponse {
             medium_count: c.medium_count,
             low_count: c.low_count,
             info_count: c.info_count,
+            suppressed_count: c.suppressed_count,
             checker_version: c.checker_version,
             error_message: c.error_message,
             started_at: c.started_at,
@@ -3267,6 +3271,73 @@ mod tests {
         );
 
         tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// #7708: all three reads of a check say how many of its issues are
+    /// suppressed now, and its own counts stay the result of the check.
+    #[tokio::test]
+    async fn test_check_reads_count_suppressed_issues_7708_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, _gate, issues) =
+            seed_issues_and_gate(&pool, repo_id, &["medium", "low", "low"]).await;
+        // Another check of the same repository: its issues are not counted here.
+        let (_, _, other_issues) = seed_issues_and_gate(&pool, repo_id, &["high"]).await;
+        let check: Uuid =
+            sqlx::query_scalar("SELECT check_result_id FROM quality_check_issues WHERE id = $1")
+                .bind(issues[0])
+                .fetch_one(&pool)
+                .await
+                .expect("check of the issue");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let auth = || tdh::admin_auth(user_id, &username);
+        let svc = QualityCheckService::new(pool.clone());
+
+        // (suppressed, issues, medium, low) of the check in each read.
+        let counts = || async {
+            let (_, one) = json_body(
+                quality_app(state.clone(), auth()),
+                &format!("/checks/{check}"),
+            )
+            .await;
+            let (_, listed) = json_body(
+                quality_app(state.clone(), auth()),
+                &format!("/checks?artifact_id={art}"),
+            )
+            .await;
+            let (_, admin) = json_body(
+                admin_checks_app(state.clone(), auth()),
+                &format!("/?artifact_id={art}"),
+            )
+            .await;
+            [&one, &listed[0], &admin["items"][0]].map(|c| {
+                [
+                    "suppressed_count",
+                    "issues_count",
+                    "medium_count",
+                    "low_count",
+                ]
+                .map(|field| c[field].as_i64())
+            })
+        };
+        let before = counts().await;
+        for issue in [issues[0], issues[1], other_issues[0]] {
+            svc.suppress_issue(issue, user_id, "accepted")
+                .await
+                .expect("suppress");
+        }
+        let suppressed = counts().await;
+        svc.unsuppress_issue(issues[0]).await.expect("unsuppress");
+        let after = counts().await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        let expected = |n: i64| [[Some(n), Some(3), Some(1), Some(2)]; 3];
+        assert_eq!(before, expected(0));
+        assert_eq!(suppressed, expected(2));
+        assert_eq!(after, expected(1));
     }
 
     /// #7411: a minimum on a component the artifact has no score for is a

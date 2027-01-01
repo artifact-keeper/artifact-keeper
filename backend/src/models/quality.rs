@@ -22,6 +22,9 @@ pub struct QualityCheckResult {
     pub medium_count: i32,
     pub low_count: i32,
     pub info_count: i32,
+    /// How many of `issues_count` are suppressed now. Not stored: the other
+    /// counts stay the raw result of the check (#7708).
+    pub suppressed_count: i32,
     pub checker_version: Option<String>,
     pub error_message: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
