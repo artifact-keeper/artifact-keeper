@@ -70,7 +70,7 @@ impl MetadataCompletenessChecker {
         let present = |keys: &[&str]| {
             sources.iter().flatten().any(|source| {
                 keys.iter()
-                    .any(|key| source.get(key).is_some_and(meaningful_field))
+                    .any(|key| source.get(key).is_some_and(|v| meaningful_field(key, v)))
             })
         };
         let mut score: i32 = 0;
@@ -194,16 +194,21 @@ impl MetadataCompletenessChecker {
 /// Returns `true` if `val` is a non-empty JSON string.
 fn is_non_empty_string(val: &Value) -> bool {
     match val {
-        Value::String(s) => !s.trim().is_empty(),
+        Value::String(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"),
         _ => false,
     }
 }
 
 /// Do not give credit for empty arrays or malformed, empty author objects.
-fn meaningful_field(value: &Value) -> bool {
+fn meaningful_field(field: &str, value: &Value) -> bool {
+    let keys: &[&str] = match field {
+        "license" | "licenses" => &["type"],
+        "author" | "authors" | "maintainer" | "maintainers" => &["name", "email"],
+        _ => return is_non_empty_string(value),
+    };
     let meaningful = |v: &Value| {
         is_non_empty_string(v)
-            || ["name", "email", "type", "url"]
+            || keys
                 .iter()
                 .any(|key| v.get(key).is_some_and(is_non_empty_string))
     };
@@ -268,6 +273,27 @@ mod tests {
                 .score,
             70
         );
+    }
+
+    #[test]
+    fn placeholders_and_unrelated_object_fields_are_missing_7664() {
+        for (format, doc) in [
+            (
+                "pypi",
+                json!({"pkg_info":{"summary":"UNKNOWN","license":"UNKNOWN","author":"unknown","home_page":" UNKNOWN "}}),
+            ),
+            (
+                "npm",
+                json!({"version_data":{"license":{"email":"a"},"author":{"type":"x"},"homepage":{"name":"x"}}}),
+            ),
+        ] {
+            assert_eq!(
+                checker()
+                    .check_for_format(format, "demo", Some("1"), Some(&doc))
+                    .score,
+                20
+            );
+        }
     }
 
     #[test]
