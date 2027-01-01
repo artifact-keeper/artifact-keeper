@@ -49,7 +49,7 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::sha2::Sha256;
-use rsa::signature::{SignatureEncoding, Signer};
+use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rsa::RsaPrivateKey;
 use sha2::Digest;
 use std::time::{Duration, Instant};
@@ -399,7 +399,7 @@ impl GcsTokenProvider {
         let unsigned = format!("{}.{}", header_b64, claims_b64);
 
         let signer = rsa::pkcs1v15::SigningKey::<Sha256>::new(signing_key.clone());
-        let signature = signer.sign(unsigned.as_bytes());
+        let signature = signer.sign_with_rng(&mut rsa::rand_core::OsRng, unsigned.as_bytes());
         let jwt = format!("{}.{}", unsigned, BASE64_URL.encode(signature.to_bytes()));
 
         self.exchange_assertion(GOOGLE_TOKEN_URL, &jwt).await
@@ -1397,7 +1397,8 @@ impl GcsBackend {
         // Sign with RSA-SHA256
         let signing_key_with_digest =
             rsa::pkcs1v15::SigningKey::<Sha256>::new(*signing_key.clone());
-        let signature = signing_key_with_digest.sign(string_to_sign.as_bytes());
+        let signature = signing_key_with_digest
+            .sign_with_rng(&mut rsa::rand_core::OsRng, string_to_sign.as_bytes());
         let signature_hex = hex::encode(signature.to_bytes());
 
         // Build final URL

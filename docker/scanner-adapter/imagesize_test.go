@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -372,5 +373,43 @@ func TestFsScanOverCapIs413(t *testing.T) {
 	}
 	if !bytes.Contains(got, []byte("SCANNER_FS_MAX_UPLOAD_BYTES=2048")) {
 		t.Errorf("body %q does not name the bound", got)
+	}
+}
+
+// TestFsScanExtractedOverCapIs413: the cap holds for the extracted files too.
+// A small body can carry a sparse entry for a file far over it.
+func TestFsScanExtractedOverCapIs413(t *testing.T) {
+	const limit = 1 << 20
+	ts := newTestServerWithConfig(t, fsSucceedStub(t), t.TempDir(), func(c *Config) { c.FsMaxUploadBytes = limit })
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		size int64
+		want int
+	}{
+		{limit, http.StatusAccepted},
+		{limit + 1, http.StatusRequestEntityTooLarge},
+	} {
+		body := gnuSparseTar(t, "big.db", tc.size, "tail")
+		resp, err := http.Post(ts.URL+"/api/v1/filesystem/scan", "application/x-tar", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		got := readAll(t, resp)
+		if resp.StatusCode != tc.want {
+			t.Errorf("%d bytes: status = %d, want %d; body=%s", tc.size, resp.StatusCode, tc.want, got)
+		}
+	}
+}
+
+// TestUntarWorkspaceBoundsTheTotal: the bound is on all files together.
+func TestUntarWorkspaceBoundsTheTotal(t *testing.T) {
+	data := tarOf(t, map[string]string{"a": strings.Repeat("x", 600), "b": strings.Repeat("x", 600)})
+	if err := untarWorkspaceOpts(bytes.NewReader(data), t.TempDir(), false, 1200); err != nil {
+		t.Errorf("exactly at the bound: %v", err)
+	}
+	var tooLarge *http.MaxBytesError
+	if err := untarWorkspaceOpts(bytes.NewReader(data), t.TempDir(), false, 1199); !errors.As(err, &tooLarge) {
+		t.Errorf("over the bound: err = %v, want *http.MaxBytesError", err)
 	}
 }

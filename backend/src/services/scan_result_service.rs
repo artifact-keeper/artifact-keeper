@@ -1800,7 +1800,36 @@ impl ScanResultService {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        let prepared = Self::prepare_scan_placeholder_on(
+            &mut tx,
+            artifact_id,
+            repository_id,
+            checksum_sha256,
+            scan_type,
+            ttl_days,
+            zero_findings_ttl_days,
+            oci_identity,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(prepared)
+    }
 
+    /// [`Self::prepare_scan_placeholder`] in the caller's transaction, which
+    /// holds the advisory lock until it ends.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_scan_placeholder_on(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        checksum_sha256: &str,
+        scan_type: &str,
+        ttl_days: i32,
+        zero_findings_ttl_days: i32,
+        oci_identity: Option<&str>,
+    ) -> Result<(Uuid, bool)> {
         // Serialize concurrent preparers for this (artifact_id, scan_type)
         // so the re-check below sees any placeholder a racing caller has
         // already committed. Transaction-scoped lock is released on commit
@@ -1815,7 +1844,7 @@ impl ScanResultService {
         sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
             .bind(lock_key_a)
             .bind(lock_key_b)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1861,14 +1890,11 @@ impl ScanResultService {
             OCI_MANIFEST_SCAN_IDENTITY,
             OCI_MANIFEST_FILE_SCAN_IDENTITY,
         ])
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if let Some((id,)) = completed {
-            tx.commit()
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
             return Ok((id, false));
         }
 
@@ -1890,19 +1916,35 @@ impl ScanResultService {
         .bind(artifact_id)
         .bind(checksum_sha256)
         .bind(scan_type)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if let Some((id,)) = running {
-            tx.commit()
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
             return Ok((id, false));
         }
 
         // 3. No reusable or in-flight row: insert a fresh placeholder.
-        let (id,): (Uuid,) = sqlx::query_as(
+        let id = Self::insert_scan_placeholder_on(
+            conn,
+            artifact_id,
+            repository_id,
+            checksum_sha256,
+            scan_type,
+        )
+        .await?;
+        Ok((id, true))
+    }
+
+    /// Insert a `running` placeholder row in the caller's transaction.
+    pub(crate) async fn insert_scan_placeholder_on(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        checksum_sha256: &str,
+        scan_type: &str,
+    ) -> Result<Uuid> {
+        sqlx::query_scalar(
             r#"
             INSERT INTO scan_results
                 (artifact_id, repository_id, scan_type, status, started_at, checksum_sha256)
@@ -1914,15 +1956,30 @@ impl ScanResultService {
         .bind(repository_id)
         .bind(scan_type)
         .bind(checksum_sha256)
-        .fetch_one(&mut *tx)
+        .fetch_one(conn)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
 
-        tx.commit()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok((id, true))
+    /// Those of the rows `ids` of an artifact still waiting for their scan, as
+    /// `(scan_type, id)`. A row a queue worker inserted for itself (it carries
+    /// that worker's claim) is left out: its own job settles it.
+    pub(crate) async fn waiting_placeholders_on(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<(String, Uuid)>> {
+        sqlx::query_as(
+            "SELECT scan_type, id FROM scan_results \
+             WHERE id = ANY($1) AND artifact_id = $2 AND status = 'running' \
+               AND queue_claim_token IS NULL \
+             ORDER BY scan_type",
+        )
+        .bind(ids)
+        .bind(artifact_id)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Copy scan results from a source scan to a new artifact.
@@ -3801,11 +3858,19 @@ impl ScanResultService {
         // neither: its status is derived the way `RepoSecurityScore::status`
         // does (a floored letter or a fail-closed flag reads `incomplete`),
         // and its letter is the stored one unless it was floored.
+        // #7701: scans of deleted artifacts are left out, as in `list_scans`,
+        // so the tile equals that list's total. The condition has no parameter,
+        // so a cached plan is no worse than a fresh one (unlike #5244).
+        // Subtracting them is cheaper than testing every scan: few artifacts
+        // are in the trash, and both counts see the same snapshot.
         let (repos_with_scanning, total_scans): (i64, i64) = sqlx::query_as(
             r#"
             SELECT
                 (SELECT COUNT(*) FROM scan_configs WHERE scan_enabled = true),
                 (SELECT COUNT(*) FROM scan_results)
+                - (SELECT COUNT(*) FROM scan_results s
+                     JOIN artifacts a ON a.id = s.artifact_id
+                    WHERE a.is_deleted)
             "#,
         )
         .fetch_one(&self.db)
@@ -6085,6 +6150,44 @@ mod tests {
                 .await
                 .expect("score after rescan");
             assert_agree("after the rescan", &views().await, 0, 1, 1, 1);
+        }
+
+        /// #7701: the dashboard's Total Scans is the total of the scan list,
+        /// before and after a scanned artifact is deleted.
+        ///
+        /// Own database: both count every repository's scans.
+        #[tokio::test]
+        async fn total_scans_leaves_out_deleted_artifacts_7701() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = iso.pool.clone();
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let (kept, _) = insert_test_artifact(&pool, repo_id, "kept").await;
+            let (gone, _) = insert_test_artifact(&pool, repo_id, "gone").await;
+            let scans = [(kept, "grype"), (gone, "grype"), (gone, "dependency")];
+            for (artifact_id, scan_type) in scans {
+                svc.create_scan_result(artifact_id, repo_id, scan_type)
+                    .await
+                    .expect("create scan");
+            }
+            let totals = || async {
+                let dash = svc.get_dashboard_summary().await.expect("dashboard");
+                let (_, listed) = svc
+                    .list_scans(None, None, None, None, 0, 10)
+                    .await
+                    .expect("scan list");
+                (dash.total_scans, listed)
+            };
+
+            assert_eq!(totals().await, (3, 3), "before the delete");
+            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+                .bind(gone)
+                .execute(&pool)
+                .await
+                .expect("delete artifact");
+            assert_eq!(totals().await, (1, 1), "after the delete");
         }
 
         /// Build a completed source scan with one High finding.

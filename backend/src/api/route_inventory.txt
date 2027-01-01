@@ -1330,6 +1330,7 @@ arm api/handlers/bazel.rs::get_file serves-bytes probe=/bazel/{repo}/modules/dem
 arm api/handlers/bazel.rs::put_file write `match inserted => Ok(id)`
 arm api/handlers/bazel.rs::put_file write `match inserted => Err(resp)`
 arm api/handlers/bazel.rs::put_file write `if file == "MODULE.bazel"`
+arm api/handlers/bazel.rs::put_file write `if file == "source.json"`
 arm api/handlers/cocoapods.rs::download_pod serves-bytes probe=/cocoapods/{repo}/pods/Demo/1.0.0/Demo-1.0.0.tar.gz `match artifact => Ok(a)`
 arm api/handlers/cocoapods.rs::download_pod serves-bytes probe=/cocoapods/{repo}/pods/Demo/1.0.0/Demo-1.0.0.tar.gz `match artifact => Err(not_found)`
 arm api/handlers/cocoapods.rs::get_podspec metadata-leading-to-bytes `if cdn_layout`
@@ -1456,6 +1457,7 @@ arm api/handlers/repositories.rs::delete_artifact_if write `if delete_blocked_by
 arm api/handlers/repositories.rs::delete_artifact_if write `if crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
 arm api/handlers/repositories.rs::delete_artifact_if write `if matches!(repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle)`
 arm api/handlers/repositories.rs::delete_artifact_if write `if repo.format == RepositoryFormat::Cargo`
+arm api/handlers/repositories.rs::delete_artifact_if write `if repo.repo_type == RepositoryType::Remote && remote_copy_is_cached(&state.db, &repo, &path).await?`
 arm api/handlers/repositories.rs::delete_artifact_if write `if is_npm_family_format(&repo.format)`
 arm api/handlers/repositories.rs::download_artifact guard `if let Some(answer) = super::generic_route_gate::direct_remote(&state, &repo, &path).await`
 arm api/handlers/repositories.rs::download_artifact metadata-leading-to-bytes `if repo.format == RepositoryFormat::Ansible && repo.repo_type != RepositoryType::Virtual`

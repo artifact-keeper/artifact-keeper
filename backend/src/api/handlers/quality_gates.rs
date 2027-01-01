@@ -121,6 +121,9 @@ pub struct CheckResponse {
     pub medium_count: i32,
     pub low_count: i32,
     pub info_count: i32,
+    /// How many of `issues_count` are suppressed now. The other counts are
+    /// the result of the check and do not change when an issue is suppressed.
+    pub suppressed_count: i32,
     pub checker_version: Option<String>,
     pub error_message: Option<String>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -392,6 +395,7 @@ impl From<crate::models::quality::QualityCheckResult> for CheckResponse {
             medium_count: c.medium_count,
             low_count: c.low_count,
             info_count: c.info_count,
+            suppressed_count: c.suppressed_count,
             checker_version: c.checker_version,
             error_message: c.error_message,
             started_at: c.started_at,
@@ -1069,6 +1073,7 @@ async fn list_gates(
     request_body = CreateGateRequest,
     responses(
         (status = 200, description = "Quality gate created", body = GateResponse),
+        (status = 400, description = "A limit is outside its range", body = crate::api::openapi::ErrorResponse),
         (status = 422, description = "Validation error", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1140,6 +1145,7 @@ async fn get_gate(
     request_body = UpdateGateRequest,
     responses(
         (status = 200, description = "Quality gate updated", body = GateResponse),
+        (status = 400, description = "A limit is outside its range", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Quality gate not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1635,6 +1641,151 @@ mod tests {
         assert_eq!(&answers[0], nullable, "left out: kept");
         assert_eq!(answers[1], nulls, "null: removed");
         assert_eq!(&answers[2], nullable, "a value: set");
+    }
+
+    /// #7705: a score outside 0 to 100 and a negative issue limit answer 400
+    /// naming the field, on create and on update, and store nothing. 0, 100 and
+    /// `null` are limits. A gate stored with a negative limit before the check
+    /// still loads and can be edited and deleted.
+    #[tokio::test]
+    async fn test_gate_limits_outside_their_range_are_refused_db_7705() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let create = |mut body: serde_json::Value| {
+            body["name"] = format!("gate-7705-{repo_id}").into();
+            body["repository_id"] = repo_id.to_string().into();
+            super::create_gate(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let update = |id: Uuid, body: serde_json::Value| {
+            super::update_gate(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Path(id),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let bad = [
+            ("min_health_score", 101),
+            ("min_health_score", -1),
+            ("min_security_score", 101),
+            ("min_quality_score", -1),
+            ("min_metadata_score", 101),
+            ("max_critical_issues", -1),
+            ("max_high_issues", -5),
+            ("max_medium_issues", -1),
+        ];
+
+        let mut created = Vec::new();
+        for (field, value) in bad {
+            created.push((field, create(serde_json::json!({ field: value })).await));
+        }
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM quality_gates WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count gates");
+
+        let edges = serde_json::json!({
+            "min_health_score": 100,
+            "min_security_score": 0,
+            "min_quality_score": null,
+            "min_metadata_score": 100,
+            "max_critical_issues": 0,
+            "max_high_issues": 0,
+            "max_medium_issues": null,
+        });
+        let gate = create(edges.clone()).await.expect("limits at the edges").0;
+        let mut updated = Vec::new();
+        for (field, value) in bad {
+            updated.push((
+                field,
+                update(gate.id, serde_json::json!({ field: value })).await,
+            ));
+        }
+        let after = super::get_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(gate.id),
+        )
+        .await
+        .expect("gate after refused updates")
+        .0;
+        let edge_update = update(gate.id, edges.clone()).await;
+
+        // A row from before the check.
+        sqlx::query("UPDATE quality_gates SET max_high_issues = -5 WHERE id = $1")
+            .bind(gate.id)
+            .execute(&pool)
+            .await
+            .expect("store a negative limit");
+        let old_loads = super::get_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(gate.id),
+        )
+        .await;
+        let old_edited = update(gate.id, serde_json::json!({ "description": "edited" })).await;
+        let old_sent_back = update(
+            gate.id,
+            serde_json::json!({ "description": "again", "max_high_issues": -5 }),
+        )
+        .await;
+        let old_worse = update(gate.id, serde_json::json!({ "max_high_issues": -6 })).await;
+        let old_fixed = update(gate.id, serde_json::json!({ "max_high_issues": 3 })).await;
+        sqlx::query("UPDATE quality_gates SET max_high_issues = -5 WHERE id = $1")
+            .bind(gate.id)
+            .execute(&pool)
+            .await
+            .expect("store a negative limit");
+        let old_deleted = super::delete_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(gate.id),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM quality_gates WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, admin).await;
+
+        for (what, answers) in [("create", created), ("update", updated)] {
+            for (field, answer) in answers {
+                match answer {
+                    Err(AppError::Validation(msg)) => {
+                        assert!(msg.contains(field), "{what} {field}: {msg}")
+                    }
+                    other => panic!("{what} {field}: expected a 400, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(stored, 0, "a refused create stores nothing");
+        let after = serde_json::to_value(after).unwrap();
+        for (field, value) in edges.as_object().unwrap() {
+            assert_eq!(&after[field], value, "{field} after refused updates");
+        }
+        assert!(edge_update.is_ok(), "{edge_update:?}");
+        assert_eq!(
+            old_loads.expect("an old gate loads").0.max_high_issues,
+            Some(-5)
+        );
+        assert!(old_edited.is_ok(), "unrelated edit: {old_edited:?}");
+        assert!(old_sent_back.is_ok(), "unchanged limit: {old_sent_back:?}");
+        assert!(
+            matches!(old_worse, Err(AppError::Validation(_))),
+            "{old_worse:?}"
+        );
+        assert_eq!(old_fixed.expect("a valid limit").0.max_high_issues, Some(3));
+        assert!(old_deleted.is_ok(), "{old_deleted:?}");
     }
 
     // -----------------------------------------------------------------------
@@ -3120,6 +3271,73 @@ mod tests {
         );
 
         tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// #7708: all three reads of a check say how many of its issues are
+    /// suppressed now, and its own counts stay the result of the check.
+    #[tokio::test]
+    async fn test_check_reads_count_suppressed_issues_7708_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, _gate, issues) =
+            seed_issues_and_gate(&pool, repo_id, &["medium", "low", "low"]).await;
+        // Another check of the same repository: its issues are not counted here.
+        let (_, _, other_issues) = seed_issues_and_gate(&pool, repo_id, &["high"]).await;
+        let check: Uuid =
+            sqlx::query_scalar("SELECT check_result_id FROM quality_check_issues WHERE id = $1")
+                .bind(issues[0])
+                .fetch_one(&pool)
+                .await
+                .expect("check of the issue");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let auth = || tdh::admin_auth(user_id, &username);
+        let svc = QualityCheckService::new(pool.clone());
+
+        // (suppressed, issues, medium, low) of the check in each read.
+        let counts = || async {
+            let (_, one) = json_body(
+                quality_app(state.clone(), auth()),
+                &format!("/checks/{check}"),
+            )
+            .await;
+            let (_, listed) = json_body(
+                quality_app(state.clone(), auth()),
+                &format!("/checks?artifact_id={art}"),
+            )
+            .await;
+            let (_, admin) = json_body(
+                admin_checks_app(state.clone(), auth()),
+                &format!("/?artifact_id={art}"),
+            )
+            .await;
+            [&one, &listed[0], &admin["items"][0]].map(|c| {
+                [
+                    "suppressed_count",
+                    "issues_count",
+                    "medium_count",
+                    "low_count",
+                ]
+                .map(|field| c[field].as_i64())
+            })
+        };
+        let before = counts().await;
+        for issue in [issues[0], issues[1], other_issues[0]] {
+            svc.suppress_issue(issue, user_id, "accepted")
+                .await
+                .expect("suppress");
+        }
+        let suppressed = counts().await;
+        svc.unsuppress_issue(issues[0]).await.expect("unsuppress");
+        let after = counts().await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        let expected = |n: i64| [[Some(n), Some(3), Some(1), Some(2)]; 3];
+        assert_eq!(before, expected(0));
+        assert_eq!(suppressed, expected(2));
+        assert_eq!(after, expected(1));
     }
 
     /// #7411: a minimum on a component the artifact has no score for is a

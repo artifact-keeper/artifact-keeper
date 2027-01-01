@@ -23,25 +23,29 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Extension;
 use axum::Router;
-use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::UploadBody;
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::middleware::download_telemetry::DownloadContext;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 
 const REGISTRY_FILE: &str = "bazel_registry.json";
+
+/// Largest `source.json` accepted. It names an archive, its hash and the
+/// module's patches and overlay files, a few KiB in the central registry.
+const SOURCE_JSON_MAX_BYTES: u64 = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -575,7 +579,8 @@ fn validate_upload(file: &str, body: &[u8]) -> Result<(), Response> {
     if body.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Empty file").into_response());
     }
-    if file == "source.json" && serde_json::from_slice::<serde_json::Value>(body).is_err() {
+    // Only the syntax is checked, so the document is not built in memory.
+    if file == "source.json" && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() {
         return Err((StatusCode::BAD_REQUEST, "source.json is not valid JSON").into_response());
     }
     Ok(())
@@ -586,7 +591,7 @@ async fn put_file(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, path)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let user_id = require_auth_basic_scope(auth, "bazel", "write:artifacts")?.user_id;
     let repo = resolve_bazel_repo(&state.db, &repo_key).await?;
@@ -606,6 +611,12 @@ async fn put_file(
         )
             .into_response());
     };
+    let max_bytes = if file == "source.json" {
+        SOURCE_JSON_MAX_BYTES
+    } else {
+        state.config.max_upload_size_bytes
+    };
+    let body = UploadBody::receive(req, max_bytes).await?;
     validate_upload(&file, &body)?;
 
     let artifact_path = format!("modules/{}/{}/{}", name, version, file);
@@ -717,6 +728,7 @@ async fn put_file(
 mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+    use bytes::Bytes;
 
     fn module_file(name: &str, version: &str, file: &str) -> Option<BazelRequest> {
         Some(BazelRequest::ModuleFile {
@@ -922,6 +934,10 @@ mod tests {
         assert!(validate_upload("source.json", b"{not json").is_err());
         assert!(validate_upload("source.json", br#"{"url":"u"}"#).is_ok());
         assert!(validate_upload("patches/a.patch", b"--- a").is_ok());
+        // Syntax only: no value is built, so one no number type can hold
+        // passes, while trailing text does not.
+        assert!(validate_upload("source.json", br#"{"a":1e999}"#).is_ok());
+        assert!(validate_upload("source.json", b"{} x").is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1220,6 +1236,30 @@ mod tests {
             queued,
             vec!["modules/queuelib/1.0.0/MODULE.bazel".to_string()],
             "only the client publish queues a push task; the replicated one must not"
+        );
+    }
+
+    /// `source.json` has a limit of its own, checked while the body is
+    /// received; the module's other files keep `MAX_UPLOAD_SIZE`.
+    #[tokio::test]
+    async fn source_json_is_limited_and_other_files_are_not() {
+        let Some(f) = tdh::Fixture::setup("local", "bazel").await else {
+            return;
+        };
+        let spaces = |len: u64| Bytes::from(vec![b' '; len as usize]);
+        let mut answers = Vec::new();
+        for (file, body) in [
+            ("source.json", spaces(SOURCE_JSON_MAX_BYTES + 1)),
+            ("patches/big.patch", spaces(3 * SOURCE_JSON_MAX_BYTES)),
+        ] {
+            let app = f.router_with_auth(super::router());
+            let uri = format!("/{}/modules/limits/1.0.0/{file}", f.repo_key);
+            answers.push(tdh::send(app, tdh::put(uri, body)).await.0);
+        }
+        f.teardown().await;
+        assert_eq!(
+            answers,
+            [StatusCode::PAYLOAD_TOO_LARGE, StatusCode::CREATED]
         );
     }
 

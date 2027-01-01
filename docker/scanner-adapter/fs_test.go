@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -113,6 +114,108 @@ func TestUntarWorkspaceSkipsSymlinks(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dst, "escape")); err == nil {
 		t.Fatal("symlink must not be materialized")
+	}
+}
+
+// fixTarChecksum recomputes the checksum of a patched 512-byte tar header.
+func fixTarChecksum(hdr []byte) {
+	copy(hdr[148:156], "        ")
+	sum := 0
+	for _, b := range hdr {
+		sum += int(b)
+	}
+	copy(hdr[148:156], fmt.Sprintf("%06o\x00 ", sum))
+}
+
+// gnuSparseTar builds a tar with one GNU sparse entry: a hole, then data, for
+// a file of logicalSize bytes. archive/tar cannot write these, so the header
+// of a regular entry is patched.
+func gnuSparseTar(t *testing.T, name string, logicalSize int64, data string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: name, Mode: 0o600, Size: int64(len(data)), Typeflag: tar.TypeReg, Format: tar.FormatGNU,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.Bytes()
+	hdr := out[:512]
+	hdr[156] = tar.TypeGNUSparse
+	copy(hdr[386:398], fmt.Sprintf("%011o\x00", logicalSize-int64(len(data)))) // data offset
+	copy(hdr[398:410], fmt.Sprintf("%011o\x00", len(data)))                    // data length
+	copy(hdr[483:495], fmt.Sprintf("%011o\x00", logicalSize))
+	fixTarChecksum(hdr)
+	return out
+}
+
+// A backend that still sends files with holes as sparse entries gets them
+// scanned, not dropped.
+func TestUntarWorkspaceStoresSparseFiles(t *testing.T) {
+	const size = 1 << 20
+	dst := t.TempDir()
+	if err := untarWorkspace(bytes.NewReader(gnuSparseTar(t, "var/lib/rpm/Packages.db", size, "tail")), dst); err != nil {
+		t.Fatalf("untar: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "var/lib/rpm/Packages.db"))
+	if err != nil {
+		t.Fatalf("the sparse file was not extracted: %v", err)
+	}
+	want := append(make([]byte, size-4), "tail"...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("content differs: %d bytes, want %d with the data at the end", len(got), len(want))
+	}
+}
+
+// An entry that stands for file content the adapter cannot store fails the
+// upload: skipping it would make the scan look clean.
+func TestUntarWorkspaceRejectsUnsupportedEntryTypes(t *testing.T) {
+	for _, typ := range []byte{tar.TypeLink, tar.TypeCont, 'Z'} {
+		data := tarOf(t, map[string]string{"var/lib/dpkg/status": ""})
+		hdr := data[:512]
+		hdr[156] = typ
+		fixTarChecksum(hdr)
+
+		err := untarWorkspace(bytes.NewReader(data), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "var/lib/dpkg/status") {
+			t.Errorf("type %q: err = %v, want an error naming the entry", typ, err)
+		}
+	}
+}
+
+// Entries without file content are skipped and the rest is extracted.
+func TestUntarWorkspaceSkipsEntriesWithoutContent(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, hdr := range []*tar.Header{
+		{Name: "dev/null", Typeflag: tar.TypeChar, Mode: 0o600},
+		{Name: "dev/sda", Typeflag: tar.TypeBlock, Mode: 0o600},
+		{Name: "run/fifo", Typeflag: tar.TypeFifo, Mode: 0o600},
+		{Name: "go.sum", Typeflag: tar.TypeReg, Mode: 0o600},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tw.Close()
+
+	dst := t.TempDir()
+	if err := untarWorkspace(bytes.NewReader(buf.Bytes()), dst); err != nil {
+		t.Fatalf("untar: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "go.sum")); err != nil {
+		t.Errorf("the regular file must be extracted: %v", err)
+	}
+	for _, name := range []string{"dev/null", "dev/sda", "run/fifo"} {
+		if _, err := os.Lstat(filepath.Join(dst, name)); err == nil {
+			t.Errorf("%s must not be materialized", name)
+		}
 	}
 }
 

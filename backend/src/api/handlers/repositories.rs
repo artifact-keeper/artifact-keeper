@@ -2,7 +2,7 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Extension, Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -28,6 +28,7 @@ use crate::api::handlers::last_promotion::{
 };
 use crate::api::handlers::projects;
 use crate::api::handlers::proxy_helpers;
+use crate::api::handlers::upload_body::{form_read_error, UploadMultipart};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -1083,6 +1084,12 @@ pub fn download_router() -> Router<SharedState> {
     Router::new().route("/:key/download/*path", get(download_artifact))
 }
 
+/// Body limit of the two routes that take a list of up to 10,000 entries (the
+/// cache-seed manifest and the conda allowlist): about 400 bytes per entry,
+/// several times a long path or a package name with a version spec. Every
+/// other JSON route here keeps the control-route default.
+pub(crate) const LIST_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Create repository routes (excluding the download route, which has
 /// stricter per-IP rate limiting; see [`download_router`] and #1053).
 pub fn router() -> Router<SharedState> {
@@ -1134,7 +1141,10 @@ pub fn router() -> Router<SharedState> {
         // an already-evicted path still returns 200.
         .route("/:key/cache/invalidate", post(invalidate_cache))
         // Seed a Remote's proxy cache from a manifest, as a resumable job (#5284)
-        .route("/:key/cache/seed", post(cache_seed::start_cache_seed))
+        .route(
+            "/:key/cache/seed",
+            post(cache_seed::start_cache_seed).layer(DefaultBodyLimit::max(LIST_BODY_LIMIT_BYTES)),
+        )
         .route("/:key/cache/seed/:job_id", get(cache_seed::get_cache_seed))
         // PEP 708 tracks declarations for PyPI dependency-confusion control (#1600)
         .route("/:key/pypi-tracks", get(list_pypi_tracks))
@@ -1159,8 +1169,9 @@ pub fn router() -> Router<SharedState> {
         // Package allowlist on a virtual conda channel (#4576)
         .route(
             "/:key/allowlist",
-            get(get_conda_allowlist)
-                .put(set_conda_allowlist)
+            put(set_conda_allowlist)
+                .route_layer(DefaultBodyLimit::max(LIST_BODY_LIMIT_BYTES))
+                .get(get_conda_allowlist)
                 .delete(delete_conda_allowlist),
         )
         // Upstream auth management for remote repositories
@@ -4590,6 +4601,25 @@ pub async fn invalidate_cache(
     ) {
         if let Some(sibling) = crate::api::handlers::pypi::pep691_sibling_cache_path(&query.path) {
             proxy.invalidate_cache(&repo, &sibling).await?;
+        }
+    }
+
+    // #7657: a pulled manifest also has `oci_tags` and `artifacts` rows, which
+    // kept the tag in the listings after its cached copy was gone.
+    if crate::services::repository_service::format_handler_key(&repo.format) == "oci" {
+        for (image, reference) in crate::api::handlers::oci_v2::remote_manifest_names(
+            &query.path,
+            repo.upstream_url.as_deref(),
+        ) {
+            let path = format!("v2/{image}/manifests/{reference}");
+            if path != query.path {
+                proxy.invalidate_cache(&repo, &path).await?;
+            }
+            crate::api::handlers::oci_v2::forget_cached_manifest(
+                &state.db, repo.id, &image, &reference,
+            )
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         }
     }
 
@@ -8521,6 +8551,9 @@ pub struct ArtifactVersionResponse {
     /// (`null` when unknown, e.g. anonymous uploads) so the versions UI can
     /// rely on the key being present.
     pub uploaded_by: Option<Uuid>,
+    /// Username of [`uploaded_by`](Self::uploaded_by) (#7717), as on
+    /// [`ArtifactResponse`]. Always serialized; `null` when unknown.
+    pub uploaded_by_username: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -12404,6 +12437,13 @@ pub async fn list_artifact_versions(
         ));
     }
 
+    // #7717: one lookup for all revisions. The gate above is the one of
+    // `get_artifact_metadata`, which already names the uploader.
+    let uploaders: std::collections::HashSet<Uuid> =
+        versions.iter().filter_map(|v| v.uploaded_by).collect();
+    let uploaders: Vec<Uuid> = uploaders.into_iter().collect();
+    let usernames = fetch_uploader_usernames(&state.db, &uploaders).await;
+
     Ok(Json(ArtifactVersionListResponse {
         repository_key: key,
         path,
@@ -12416,6 +12456,7 @@ pub async fn list_artifact_versions(
                 checksum_sha256: v.checksum_sha256.trim().to_string(),
                 content_type: v.content_type,
                 uploaded_by: v.uploaded_by,
+                uploaded_by_username: v.uploaded_by.and_then(|id| usernames.get(&id)).cloned(),
                 created_at: v.created_at,
             })
             .collect(),
@@ -13990,7 +14031,7 @@ async fn upload_artifact_multipart_with_path(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((key, path)): Path<(String, String)>,
     headers: HeaderMap,
-    multipart: Multipart,
+    UploadMultipart(multipart): UploadMultipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
     auth.require_scope("write:artifacts")
@@ -14040,7 +14081,7 @@ async fn upload_artifact_multipart(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(key): Path<String>,
     headers: HeaderMap,
-    multipart: Multipart,
+    UploadMultipart(multipart): UploadMultipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
     auth.require_scope("write:artifacts")
@@ -14113,11 +14154,11 @@ async fn stage_multipart_file<'a>(
     ),
     Response,
 > {
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::Validation(format!("Invalid multipart data: {e}")).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        form_read_error(e, |e| {
+            AppError::Validation(format!("Invalid multipart data: {e}")).into_response()
+        })
+    })? {
         // Accept any field that has a filename (i.e. a file upload)
         if let Some(filename) = field.file_name().map(|s| s.to_string()) {
             let (staged, digests) =
@@ -14151,11 +14192,11 @@ async fn stage_multipart_file_and_path(
     let mut file = None;
     let mut custom_path: Option<String> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::Validation(format!("Invalid multipart data: {e}")).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        form_read_error(e, |e| {
+            AppError::Validation(format!("Invalid multipart data: {e}")).into_response()
+        })
+    })? {
         let filename = field.file_name().map(|s| s.to_string());
         let name = field.name().map(|s| s.to_string());
         if let Some(filename) = filename {
@@ -15812,6 +15853,32 @@ pub struct DeleteArtifactQuery {
     pub permanent: bool,
 }
 
+/// The refusal of a delete that names a Remote's cached copy (#7657).
+pub(crate) const CACHED_COPY_DELETE_REFUSED: &str =
+    "This is a cached copy in a remote repository and cannot be deleted. A repository \
+     administrator can remove it by invalidating the cache entry \
+     (POST /api/v1/repositories/{key}/cache/invalidate?path=...)";
+
+/// Whether the Remote `repo` holds a cached copy of `path`, under any shape the
+/// path is stored, listed or cached in (npm's `/-/` URL, Docker Hub's
+/// `library/` names).
+async fn remote_copy_is_cached(
+    db: &sqlx::PgPool,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Result<bool> {
+    let mut paths = lookup_path_candidates(path, &repo.format);
+    paths.push(cache_metadata_lookup_path(path, &repo.format));
+    if crate::services::repository_service::format_handler_key(&repo.format) == "oci" {
+        paths.extend(
+            crate::api::handlers::oci_v2::remote_manifest_names(path, repo.upstream_url.as_deref())
+                .iter()
+                .map(|(image, reference)| format!("v2/{image}/manifests/{reference}")),
+        );
+    }
+    crate::services::proxy_catalog::is_cached(db, repo.id, &paths).await
+}
+
 /// Delete artifact
 #[utoipa::path(
     delete,
@@ -15826,6 +15893,7 @@ pub struct DeleteArtifactQuery {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Artifact deleted"),
+        (status = 400, description = "The path is a cached copy in a remote repository; invalidate the cache entry instead"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "`permanent=true` requires an admin"),
         (status = 404, description = "Artifact not found"),
@@ -15878,6 +15946,20 @@ async fn delete_artifact_if(
     // cannot delete from): MCP versions are deleted through the namespace-
     // gated MCP route only.
     mcp_generic_mutation_refusal(&repo.format, &auth, &headers, MCP_GENERIC_DELETE_REFUSED)?;
+    // #7657: a cached copy is not an artifact to delete. Evicting it is cache
+    // invalidation, which needs repository admin rather than `delete`. A peer
+    // gets the answers for "no such artifact here", which it takes as done.
+    // An `artifacts` row without a cached copy is still deleted below.
+    let is_replication = is_replication_request(&headers);
+    if repo.repo_type == RepositoryType::Remote
+        && remote_copy_is_cached(&state.db, &repo, &path).await?
+    {
+        return match expected {
+            Some(_) => Ok(false),
+            None if is_replication => Err(AppError::NotFound("Artifact not found".to_string())),
+            None => Err(AppError::Validation(CACHED_COPY_DELETE_REFUSED.to_string())),
+        };
+    }
     // Refused before the soft delete so a request never ends half done, and
     // after the access gates so it says nothing about a repository the caller
     // cannot write to.
@@ -15927,7 +16009,6 @@ async fn delete_artifact_if(
     // header grants nothing here (#5455): a service account sending it is an
     // ordinary writer. The raw `is_replication` marker is used below purely
     // for sync-loop suppression.
-    let is_replication = is_replication_request(&headers);
     if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin) {
         return Err(AppError::Conflict(
             "Cannot delete an immutable/released artifact".to_string(),
@@ -16311,6 +16392,10 @@ pub struct VirtualMembersListResponse {
     pub members: Vec<VirtualMemberResponse>,
 }
 
+/// How often a member update reads the membership before it answers 409. Each
+/// attempt but the last needs another update to have added a member meanwhile.
+const MEMBER_UPDATE_ATTEMPTS: u32 = 10;
+
 // Row type for virtual member queries
 #[derive(sqlx::FromRow)]
 struct VirtualMemberRow {
@@ -16371,6 +16456,23 @@ pub(crate) async fn visible_virtual_members(
     auth: &AuthExtension,
     key: &str,
 ) -> Result<(Vec<VirtualMemberResponse>, bool)> {
+    let (repo_id, members, _) = split_virtual_members(state, auth, key).await?;
+    // #4690: an empty member list for a caller who holds read on the virtual
+    // itself says why. Keyed on the readable set being empty, never on how
+    // many members were dropped, so it is the same for a virtual with no
+    // members at all (#3452).
+    let notice = members.is_empty() && holds_virtual_read_grant(state, auth, repo_id).await?;
+    Ok((members, notice))
+}
+
+/// The id of virtual repository `key`, its members that `auth` may see, in
+/// priority order, and the ids of its other members. Both halves come from one
+/// read of the membership.
+async fn split_virtual_members(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key: &str,
+) -> Result<(Uuid, Vec<VirtualMemberResponse>, Vec<Uuid>)> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(key).await?;
 
@@ -16461,18 +16563,14 @@ pub(crate) async fn visible_virtual_members(
         })
         .map(|row| row.member_repo_id)
         .collect();
-    let members = members
+    let (members, hidden): (Vec<_>, Vec<_>) = members
         .into_iter()
-        .filter(|row| visible.contains(&row.member_repo_id))
-        .map(map_member_row)
-        .collect();
-
-    // #4690: an empty member list for a caller who holds read on the virtual
-    // itself says why. Keyed on the readable set being empty, never on how
-    // many members were dropped, so it is the same for a virtual with no
-    // members at all (#3452).
-    let notice = visible.is_empty() && holds_virtual_read_grant(state, auth, repo.id).await?;
-    Ok((members, notice))
+        .partition(|row| visible.contains(&row.member_repo_id));
+    Ok((
+        repo.id,
+        members.into_iter().map(map_member_row).collect(),
+        hidden.iter().map(|row| row.member_repo_id).collect(),
+    ))
 }
 
 /// Add a member to a virtual repository
@@ -16739,13 +16837,12 @@ pub async fn update_virtual_members(
     }
 
     // #7693: a member hidden from the caller cannot be left out on purpose, so
-    // the service keeps every member that is not in this list.
-    let visible: Vec<Uuid> = visible_virtual_members(&state, &auth, &key)
-        .await?
-        .0
-        .iter()
-        .map(|member| member.member_repo_id)
-        .collect();
+    // the service keeps those.
+    let (_, members, mut hidden) = split_virtual_members(&state, &auth, &key).await?;
+    let ids = |members: &[VirtualMemberResponse]| -> Vec<Uuid> {
+        members.iter().map(|m| m.member_repo_id).collect()
+    };
+    let mut visible = ids(&members);
 
     // Resolve every member_repo lookup up front. Reads do not need
     // transactional protection and resolving first means a bad key fails fast
@@ -16817,9 +16914,32 @@ pub async fn update_virtual_members(
     // transaction (remove absent, insert new, refresh priorities). The service
     // takes the process-wide member-graph advisory lock so this never contends
     // with a concurrent add/remove/reorder.
-    service
-        .set_virtual_members(virtual_repo.id, &desired, &visible, &not_attachable)
-        .await?;
+    //
+    // Another update can add a member after the read above. The service then
+    // changes nothing, and the membership is read again: whether the caller
+    // sees that member decides whether leaving it out removes it.
+    let mut attempts = 1;
+    while !service
+        .set_virtual_members(
+            virtual_repo.id,
+            &desired,
+            &visible,
+            &hidden,
+            &not_attachable,
+        )
+        .await?
+    {
+        if attempts == MEMBER_UPDATE_ATTEMPTS {
+            return Err(AppError::Conflict(
+                "The member list keeps changing while it is being updated. Retry shortly"
+                    .to_string(),
+            ));
+        }
+        attempts += 1;
+        let (_, members, now_hidden) = split_virtual_members(&state, &auth, &key).await?;
+        visible = ids(&members);
+        hidden = now_hidden;
+    }
 
     // Return updated list. Pass the same auth context so the listing is
     // filtered to caller-visible members consistently.
@@ -23248,6 +23368,7 @@ mod tests {
             checksum_sha256: "abc123".to_string(),
             content_type: "application/octet-stream".to_string(),
             uploaded_by: Some(uploader),
+            uploaded_by_username: Some("alice".to_string()),
             created_at: chrono::Utc::now(),
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -23267,11 +23388,91 @@ mod tests {
             checksum_sha256: "def456".to_string(),
             content_type: "application/octet-stream".to_string(),
             uploaded_by: None,
+            uploaded_by_username: None,
             created_at: chrono::Utc::now(),
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"uploaded_by\":null"));
         assert!(!json.contains("version_label"));
+    }
+
+    /// #7717: the versions route names each revision's uploader for every
+    /// reader the artifact itself names one to, and for nobody else.
+    #[tokio::test]
+    async fn version_history_names_the_uploader_7717() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        const PATH: &str = "docs/manual.bin";
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'manual', 1, repeat('a', 64), 'application/octet-stream', $2, $3)",
+        )
+        .bind(fx.repo_id)
+        .bind(PATH)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert artifact");
+        for (revision, uploader) in [(1, Some(fx.user_id)), (2, None), (3, Some(fx.user_id))] {
+            sqlx::query(
+                "INSERT INTO artifact_versions (repository_id, path, revision, name, size_bytes, \
+                                                checksum_sha256, content_type, storage_key, \
+                                                uploaded_by) \
+                 VALUES ($1, $2, $3, 'manual', 1, repeat('a', 64), \
+                         'application/octet-stream', $2, $4)",
+            )
+            .bind(fx.repo_id)
+            .bind(PATH)
+            .bind(revision)
+            .bind(uploader)
+            .execute(&fx.pool)
+            .await
+            .expect("insert revision");
+        }
+        let get = |app: axum::Router, route: &str| {
+            let uri = format!("/{}/{route}/{PATH}", fx.repo_key);
+            async move {
+                let (status, body) = tdh::send(app, tdh::get(uri)).await;
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        let by_reader = get(fx.router_with_auth(super::router()), "versions").await;
+        let hidden = get(fx.router_anon(super::router()), "versions").await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let public = get(fx.router_anon(super::router()), "versions").await;
+        let public_artifact = get(fx.router_anon(super::router()), "artifacts").await;
+        fx.teardown().await;
+
+        for (who, (status, json)) in [("reader", &by_reader), ("anonymous", &public)] {
+            assert_eq!(*status, StatusCode::OK, "{who}: {json}");
+            let uploaders: Vec<_> = json["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| (&i["uploaded_by"], &i["uploaded_by_username"]))
+                .collect();
+            let id = serde_json::json!(fx.user_id);
+            let name = serde_json::json!(fx.username);
+            let null = serde_json::Value::Null;
+            assert_eq!(
+                uploaders,
+                [(&id, &name), (&null, &null), (&id, &name)],
+                "{who}: {json}"
+            );
+        }
+        assert_eq!(
+            public_artifact.1["uploaded_by_username"],
+            fx.username.as_str(),
+            "the same reader sees the name on the artifact: {}",
+            public_artifact.1
+        );
+        assert!(!hidden.0.is_success(), "a private repository: {}", hidden.0);
+        assert!(!hidden.1.to_string().contains(&fx.username));
     }
 
     #[test]
@@ -27566,7 +27767,7 @@ mod tests {
                 Extension(Some(admin.clone())),
                 Path(key.clone()),
                 HeaderMap::new(),
-                multipart_from_body("XB", form).await,
+                UploadMultipart(multipart_from_body("XB", form).await),
             )
             .await;
             let with_path = upload_artifact_multipart_with_path(
@@ -27574,7 +27775,7 @@ mod tests {
                 Extension(Some(admin.clone())),
                 Path((key.clone(), "pkg/1.0.0/mp.bin".to_string())),
                 HeaderMap::new(),
-                multipart_from_body("XB", form).await,
+                UploadMultipart(multipart_from_body("XB", form).await),
             )
             .await;
             let stored: i64 =
@@ -36731,7 +36932,7 @@ mod tests {
             Extension(auth.clone()),
             Path("generic-repo".to_string()),
             HeaderMap::new(),
-            mp,
+            UploadMultipart(mp),
         )
         .await
         .expect_err("multipart upload must be rejected");
@@ -36743,7 +36944,7 @@ mod tests {
             Extension(auth),
             Path(("generic-repo".to_string(), "a/b.bin".to_string())),
             HeaderMap::new(),
-            mp,
+            UploadMultipart(mp),
         )
         .await
         .expect_err("multipart upload with path must be rejected");
@@ -45667,6 +45868,85 @@ mod virtual_member_visibility_tests {
         }
     }
 
+    /// An update replaces the members another update committed after this one
+    /// read the membership: the result is one of the two lists, not both. The
+    /// lock is held here until the request waits for it, so the other update
+    /// falls exactly in between.
+    #[tokio::test]
+    async fn update_members_replaces_members_added_meanwhile_7693() {
+        use crate::services::repository_service::VIRTUAL_MEMBER_GRAPH_LOCK_KEY as LOCK;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        let (added_id, _, added_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/{}/members", fx.virt_key))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "members": [{ "member_key": fx.public_key, "priority": 1 }]
+                })
+                .to_string(),
+            ))
+            .expect("build request");
+        let router = tdh::router_with_auth(super::router(), fx.state.clone(), fx.admin_session());
+
+        let mut other = pool.begin().await.expect("begin the other update");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(LOCK)
+            .execute(&mut *other)
+            .await
+            .expect("take the member lock");
+        let update = tokio::spawn(tdh::send(router, request));
+        let mut waiting = false;
+        for _ in 0..200 {
+            waiting = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND ((classid::bigint << 32) | objid::bigint) = $1)",
+            )
+            .bind(LOCK)
+            .fetch_one(&pool)
+            .await
+            .expect("read the locks");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 9)",
+        )
+        .bind(fx.virt_id)
+        .bind(added_id)
+        .execute(&mut *other)
+        .await
+        .expect("add a member");
+        other.commit().await.expect("commit the other update");
+        let (status, body) = update.await.expect("the update finishes");
+        let stored: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1",
+        )
+        .bind(fx.virt_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read membership");
+
+        let public_id = fx.public_id;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(added_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&added_dir);
+        fx.cleanup().await;
+
+        assert!(waiting, "the update never waited for the lock");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(stored, [public_id]);
+    }
+
     /// #7693: a caller who edits the member list of a virtual repository does
     /// not remove a member hidden from them, nor learn of it. A caller who sees
     /// every member still replaces the full set.
@@ -45830,6 +46110,7 @@ mod virtual_member_visibility_tests {
                 fx.virt_id,
                 &[(internal_id, 1)],
                 &[internal_id],
+                &[],
                 &[internal_id],
             )
             .await;
@@ -48682,7 +48963,7 @@ mod replication_peer_identity_5455_tests {
             Extension(Some(rig.service_account.clone())),
             Path((rig.key.clone(), squat)),
             replication_headers(),
-            multipart().await,
+            UploadMultipart(multipart().await),
         )
         .await;
         let without_path = upload_artifact_multipart(
@@ -48690,7 +48971,7 @@ mod replication_peer_identity_5455_tests {
             Extension(Some(rig.service_account.clone())),
             Path(rig.key.clone()),
             replication_headers(),
-            multipart().await,
+            UploadMultipart(multipart().await),
         )
         .await;
         let rows: i64 =

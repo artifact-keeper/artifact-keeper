@@ -292,7 +292,9 @@ pub struct TriggerScanResponse {
     /// Scan result IDs created (one per active scanner) when triggering an
     /// artifact-level scan. Empty for repository-level scans (where the
     /// per-artifact rows are created inside the spawned worker) and for
-    /// artifact-level triggers when no scanners are configured.
+    /// artifact-level triggers when no scanners are configured. When a scan of
+    /// the artifact is already running, `artifacts_queued` is 0 and these are
+    /// the running scan's rows.
     ///
     /// Clients (and the release-gate test in artifact-keeper-test#58) should
     /// poll `GET /api/v1/security/scans/{id}` against these IDs rather than
@@ -1591,37 +1593,28 @@ pub(crate) async fn list_scan_configs(
 // Scan operations
 // ---------------------------------------------------------------------------
 
-/// Queue a hosted scan whose placeholders are committed, so the work survives
-/// this pod. The response message says when a running job already owns the
-/// artifact: its worker took its own placeholders at claim time, and the ones
-/// just allocated stay for the stuck-scan janitor.
-async fn enqueue_hosted_scan(
-    state: &SharedState,
+/// Queue a hosted scan, so the work survives this pod. When a scan of the
+/// artifact is already running, nothing is queued: the answer says so, counts 0
+/// and names the running scan's rows.
+async fn queue_hosted_scan(
+    scanner: &crate::services::scanner_service::ScannerService,
     artifact_id: Uuid,
-    prepared_map: &std::collections::HashMap<String, Uuid>,
     bypass_dedup: bool,
-) -> Result<String> {
-    let prepared = serde_json::to_value(prepared_map)
-        .map_err(|e| AppError::Internal(format!("could not encode the prepared scan map: {e}")))?;
-    let owns_the_job = crate::services::scan_queue::ScanQueue::new(state.db.clone())
-        .enqueue_hosted_artifact(
-            artifact_id,
-            &prepared,
-            bypass_dedup,
-            crate::services::scan_queue::PRIORITY_HOSTED,
-        )
+) -> Result<TriggerScanResponse> {
+    let (queued, rows) = scanner
+        .queue_artifact_scan(artifact_id, bypass_dedup)
         .await?;
-    if owns_the_job {
-        return Ok(crate::services::scanner_service::build_artifact_scan_message(artifact_id));
-    }
-    tracing::warn!(
-        artifact_id = %artifact_id,
-        "a scan of this artifact is already running; the placeholders just \
-         allocated for this request will not be finalized by it"
-    );
-    Ok(format!(
-        "A scan of artifact {artifact_id} is already running; this request did not start a new one"
-    ))
+    Ok(TriggerScanResponse {
+        message: if queued {
+            crate::services::scanner_service::build_artifact_scan_message(artifact_id)
+        } else {
+            format!(
+                "A scan of artifact {artifact_id} is already running; this request did not start a new one"
+            )
+        },
+        artifacts_queued: u32::from(queued),
+        scan_result_ids: crate::services::scanner_service::extract_scan_result_ids(&rows),
+    })
 }
 
 #[utoipa::path(
@@ -1698,6 +1691,12 @@ pub(crate) async fn trigger_scan(
             ));
         }
 
+        if state.config.scan_queue_enabled {
+            return queue_hosted_scan(&scanner, artifact_id, bypass_dedup)
+                .await
+                .map(Json);
+        }
+
         // Pre-allocate one scan_result row per configured scanner so the IDs
         // can be returned in this response. The actual scan work is still
         // fire-and-forget (tokio::spawn) but uses these pre-committed IDs
@@ -1715,15 +1714,6 @@ pub(crate) async fn trigger_scan(
         let scan_result_ids = crate::services::scanner_service::extract_scan_result_ids(&prepared);
         let prepared_map = crate::services::scanner_service::prepared_pairs_to_map(prepared);
 
-        if state.config.scan_queue_enabled {
-            let message =
-                enqueue_hosted_scan(&state, artifact_id, &prepared_map, bypass_dedup).await?;
-            return Ok(Json(TriggerScanResponse {
-                message,
-                artifacts_queued: 1,
-                scan_result_ids,
-            }));
-        }
         let scanner_for_spawn = scanner.clone();
         tokio::spawn(async move {
             if let Err(e) = scanner_for_spawn
@@ -12951,34 +12941,12 @@ echo '{"matches":[{"vulnerability":{"id":"CVE-2020-0001","severity":"High"},"art
         fx.teardown().await;
     }
 
-    /// With the scan queue on, a repository rescan queues one job per artifact
-    /// for the workers and scans nothing in this process, so an API pod without
-    /// grype never runs one.
-    #[tokio::test]
-    async fn repository_rescan_goes_to_the_scan_queue_queued() {
-        use crate::api::handlers::test_db_helpers as tdh;
+    /// The fixture's state with a scanner service and the scan queue on, no
+    /// worker draining it, and an unrestricted administrator.
+    fn queued_scan_state(
+        fx: &crate::api::handlers::test_db_helpers::Fixture,
+    ) -> (SharedState, AuthExtension) {
         use std::sync::Arc;
-
-        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
-            return;
-        };
-        let mut ids = Vec::new();
-        for n in 0..2 {
-            let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
-                 checksum_sha256, content_type, storage_key) \
-                 VALUES ($1, $2, $3, $3, 1, $4, 'application/octet-stream', $3)",
-            )
-            .bind(id)
-            .bind(fx.repo_id)
-            .bind(format!("rescan/{n}.bin"))
-            .bind(format!("{:0>64}", n))
-            .execute(&fx.pool)
-            .await
-            .expect("seed artifact");
-            ids.push(id);
-        }
 
         let scanner = Arc::new(crate::services::scanner_service::ScannerService::new(
             fx.pool.clone(),
@@ -13025,6 +12993,284 @@ echo '{"matches":[{"vulnerability":{"id":"CVE-2020-0001","severity":"High"},"art
             allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
             iat_ms: None,
         };
+        (state, admin)
+    }
+
+    /// Ask for a scan of one artifact as `POST /security/scan` does.
+    async fn request_scan(
+        state: &SharedState,
+        admin: &AuthExtension,
+        artifact_id: Uuid,
+        bypass_dedup: bool,
+    ) -> TriggerScanResponse {
+        trigger_scan(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(TriggerScanRequest {
+                artifact_id: Some(artifact_id),
+                repository_id: None,
+                bypass_dedup: Some(bypass_dedup),
+            }),
+        )
+        .await
+        .expect("trigger scan")
+        .0
+    }
+
+    /// An artifact to scan, in a repository whose policy refuses a failed scan.
+    async fn seed_scan_request_artifact(
+        fx: &crate::api::handlers::test_db_helpers::Fixture,
+        policy: bool,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
+             checksum_sha256, content_type, storage_key) \
+             VALUES ($1, $2, $3, $3, 1, $4, 'application/octet-stream', $3)",
+        )
+        .bind(id)
+        .bind(fx.repo_id)
+        .bind(format!("scan-7663/{id}.bin"))
+        .bind(format!("{:0>64}", id.simple()))
+        .execute(&fx.pool)
+        .await
+        .expect("seed artifact");
+        if policy {
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'critical', false, true, true)",
+            )
+            .bind(format!("scan-7663-{}", fx.repo_id))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert policy");
+        }
+        id
+    }
+
+    /// Every scan row of the artifact as `(id, status)`, in id order.
+    async fn scan_rows(pool: &sqlx::PgPool, artifact_id: Uuid) -> Vec<(Uuid, String)> {
+        sqlx::query_as("SELECT id, status FROM scan_results WHERE artifact_id = $1 ORDER BY id")
+            .bind(artifact_id)
+            .fetch_all(pool)
+            .await
+            .expect("scan rows")
+    }
+
+    async fn policy_allows(
+        fx: &crate::api::handlers::test_db_helpers::Fixture,
+        artifact_id: Uuid,
+    ) -> bool {
+        crate::services::policy_service::PolicyService::new(fx.pool.clone())
+            .evaluate_artifact(artifact_id, fx.repo_id)
+            .await
+            .expect("evaluate policy")
+            .allowed
+    }
+
+    async fn cleanup_scan_requests(fx: &crate::api::handlers::test_db_helpers::Fixture) {
+        for sql in [
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM scan_queue WHERE artifact_id IN \
+             (SELECT id FROM artifacts WHERE repository_id = $1)",
+            "DELETE FROM scan_results WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+    }
+
+    /// #7663: a request made while a scan of the artifact runs inserts no scan
+    /// row, forced or not. It used to leave one per scanner (forced) or one per
+    /// scanner that had ended without a verdict, which nothing finished: the
+    /// stuck-scan janitor then failed them, and `block_on_fail` refused the
+    /// artifact although its scan had passed.
+    #[tokio::test]
+    async fn second_scan_request_during_a_scan_inserts_no_rows_7663_queued() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        for bypass in [false, true] {
+            let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+                return;
+            };
+            let (state, admin) = queued_scan_state(&fx);
+            let id = seed_scan_request_artifact(&fx, true).await;
+
+            let first = request_scan(&state, &admin, id, false).await;
+            assert_eq!(first.artifacts_queued, 1);
+            assert!(first.scan_result_ids.len() > 1, "a row per scanner");
+            // A worker claims the job and settles its first scanner.
+            sqlx::query(
+                "UPDATE scan_queue SET state = 'running', claimed_by = 'w', \
+                 claim_token = gen_random_uuid(), claim_expires_at = NOW() + interval '1 hour' \
+                 WHERE artifact_id = $1",
+            )
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("claim");
+            ScanResultService::new(fx.pool.clone())
+                .mark_not_applicable(
+                    first.scan_result_ids[0],
+                    "Scanner does not apply to this artifact format",
+                    chrono::Utc::now(),
+                )
+                .await
+                .expect("settle the first scanner");
+            let before = scan_rows(&fx.pool, id).await;
+
+            let second = request_scan(&state, &admin, id, bypass).await;
+            assert_eq!(
+                second.artifacts_queued, 0,
+                "bypass={bypass}: nothing queued"
+            );
+            assert!(second.message.contains("already running"));
+            let (mut theirs, mut ours) = (first.scan_result_ids.clone(), second.scan_result_ids);
+            theirs.sort();
+            ours.sort();
+            assert_eq!(ours, theirs, "the running scan's rows are named");
+            assert_eq!(
+                scan_rows(&fx.pool, id).await,
+                before,
+                "bypass={bypass}: no row added, changed or removed"
+            );
+
+            // The worker finishes, then the janitor fails whatever still runs.
+            for sql in [
+                "UPDATE scan_results SET status = 'completed', completed_at = NOW() \
+                 WHERE artifact_id = $1 AND id = ANY($2) AND status = 'running'",
+                "UPDATE scan_results SET status = 'failed', completed_at = NOW() \
+                 WHERE artifact_id = $1 AND NOT id = ANY($2) AND status = 'running'",
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(id)
+                    .bind(&first.scan_result_ids)
+                    .execute(&fx.pool)
+                    .await
+                    .expect("settle rows");
+            }
+            assert!(
+                policy_allows(&fx, id).await,
+                "bypass={bypass}: a clean artifact stays allowed"
+            );
+            cleanup_scan_requests(&fx).await;
+        }
+    }
+
+    /// #7663: a request that joins a job still waiting keeps that job's rows,
+    /// so none is left behind and the first caller's ids stay valid. A plain
+    /// request does not undo a forced one. A scanner whose attempt failed gets
+    /// a fresh row, and the failed row stays and keeps refusing the artifact.
+    #[tokio::test]
+    async fn second_scan_request_joins_a_waiting_scan_7663_queued() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (state, admin) = queued_scan_state(&fx);
+        let id = seed_scan_request_artifact(&fx, true).await;
+
+        let mut first = request_scan(&state, &admin, id, true).await.scan_result_ids;
+        first.sort();
+        for bypass in [false, true] {
+            let again = request_scan(&state, &admin, id, bypass).await;
+            assert_eq!(again.artifacts_queued, 1);
+            let mut ids = again.scan_result_ids;
+            ids.sort();
+            assert_eq!(ids, first, "bypass={bypass}: the waiting rows are kept");
+            assert_eq!(scan_rows(&fx.pool, id).await.len(), first.len());
+        }
+        let forced: bool =
+            sqlx::query_scalar("SELECT bypass_dedup FROM scan_queue WHERE artifact_id = $1")
+                .bind(id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("job");
+        assert!(forced, "a plain request keeps the forced scan forced");
+
+        ScanResultService::new(fx.pool.clone())
+            .fail_scan_if_running(first[0], "scanner crashed")
+            .await
+            .expect("fail one scanner")
+            .expect("it was running");
+        assert!(!policy_allows(&fx, id).await, "control: a failure refuses");
+        let mut retried = request_scan(&state, &admin, id, true).await.scan_result_ids;
+        retried.sort();
+        let rows = scan_rows(&fx.pool, id).await;
+        assert!(rows.contains(&(first[0], "failed".to_string())));
+        let running: Vec<Uuid> = rows
+            .iter()
+            .filter(|(_, status)| status == "running")
+            .map(|(row, _)| *row)
+            .collect();
+        assert_eq!(running, retried, "every waiting row belongs to the job");
+        assert_eq!(rows.len(), first.len() + 1);
+        assert!(
+            !policy_allows(&fx, id).await,
+            "the recorded failure still refuses until a scan replaces it"
+        );
+        cleanup_scan_requests(&fx).await;
+    }
+
+    /// #7663: requests arriving together, as on several replicas, share one job
+    /// and one row per scanner.
+    #[tokio::test]
+    async fn concurrent_scan_requests_share_their_rows_7663_queued() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (state, admin) = queued_scan_state(&fx);
+        let id = seed_scan_request_artifact(&fx, false).await;
+
+        let requests = (0..6).map(|n| request_scan(&state, &admin, id, n % 2 == 0));
+        let answers = futures::future::join_all(requests).await;
+        let rows: Vec<Uuid> = scan_rows(&fx.pool, id)
+            .await
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect();
+        for answer in answers {
+            let mut ids = answer.scan_result_ids;
+            ids.sort();
+            assert_eq!(ids, rows, "every request names the one set of rows");
+        }
+        cleanup_scan_requests(&fx).await;
+    }
+
+    /// With the scan queue on, a repository rescan queues one job per artifact
+    /// for the workers and scans nothing in this process, so an API pod without
+    /// grype never runs one.
+    #[tokio::test]
+    async fn repository_rescan_goes_to_the_scan_queue_queued() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for n in 0..2 {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, $3, $3, 1, $4, 'application/octet-stream', $3)",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .bind(format!("rescan/{n}.bin"))
+            .bind(format!("{:0>64}", n))
+            .execute(&fx.pool)
+            .await
+            .expect("seed artifact");
+            ids.push(id);
+        }
+
+        let (state, admin) = queued_scan_state(&fx);
         let response = trigger_scan(
             State(state.clone()),
             Extension(admin.clone()),

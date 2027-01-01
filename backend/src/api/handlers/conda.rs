@@ -36,13 +36,13 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{
     ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
@@ -741,7 +741,9 @@ pub fn router() -> Router<SharedState> {
         // CEP-27 attestation endpoints
         .route(
             "/:repo_key/:subdir/:filename/attestation",
-            get(get_attestation).put(put_attestation),
+            put(put_attestation)
+                .route_layer(DefaultBodyLimit::max(ATTESTATION_MAX_BODY_SIZE))
+                .get(get_attestation),
         )
         .layer(axum::middleware::from_fn(private_cache_when_authenticated))
 }
@@ -897,7 +899,9 @@ fn token_routes(conda: &str) -> Router<SharedState> {
         )
         .route(
             &format!("/:token{conda}/:repo_key/:subdir/:filename/attestation"),
-            get(get_attestation_with_token).put(put_attestation_with_token),
+            put(put_attestation_with_token)
+                .route_layer(DefaultBodyLimit::max(ATTESTATION_MAX_BODY_SIZE))
+                .get(get_attestation_with_token),
         )
         // Token URLs embed secrets in the path. Prevent leakage via Referer
         // headers and ensure proxies don't cache token-authenticated responses.
@@ -9508,8 +9512,9 @@ fn collect_conda_install_scripts(content: &[u8], filename: &str) -> CondaScriptH
 // CEP-27 Attestation endpoints
 // ---------------------------------------------------------------------------
 
-/// Maximum body size for attestation uploads (1 MB). Attestations are small
-/// JSON documents; anything larger is suspicious.
+/// Maximum body size for attestation uploads (1 MiB), set on the two PUT
+/// routes. Attestations are small JSON documents; anything larger is
+/// suspicious.
 const ATTESTATION_MAX_BODY_SIZE: usize = 1024 * 1024;
 
 /// The `ak_conda_attestation_total` outcome of one attestation PUT (#4711):
@@ -9557,15 +9562,6 @@ async fn store_attestation(
     // An attestation is release content like the package it vouches for;
     // promotion copies it along with the package.
     repo.reject_if_promotion_only(false)?;
-
-    // Enforce attestation-specific body size limit (H3)
-    if body.len() > ATTESTATION_MAX_BODY_SIZE {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Attestation body exceeds 1 MB limit",
-        )
-            .into_response());
-    }
 
     // Look up the target package
     reject_segment_separators(&[subdir, filename])?;
@@ -28695,7 +28691,12 @@ mod package_conditional_tests {
         let etag = format!("\"{sha}\"");
         for uri in layouts(key) {
             let (status, body, headers) = get(state, &uri, &[]).await;
-            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
             assert_eq!(&body[..], bytes, "{uri}");
             assert_eq!(headers[ETAG], etag.as_str(), "{uri}");
             let last_modified = headers

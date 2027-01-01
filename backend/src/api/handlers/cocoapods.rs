@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::UploadBody;
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::cocoapods::{self, CocoaPodsHandler};
@@ -591,7 +592,7 @@ async fn push_pod(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    UploadBody(body): UploadBody,
 ) -> Result<Response, Response> {
     let user_id = require_auth_basic_scope(auth, "cocoapods", "write:artifacts")?.user_id;
     let repo = resolve_cocoapods_repo(&state.db, &repo_key).await?;

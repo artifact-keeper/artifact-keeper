@@ -795,7 +795,9 @@ impl QualityCheckService {
             .map(Some)
     }
 
-    /// The enabled gate of the repository, or the global one.
+    /// The enabled gate of the repository, or the global one. Of several on the
+    /// same level the one created last applies, as with license policies
+    /// (#7685); an edit does not change which one that is.
     async fn applicable_gate(&self, repository_id: Uuid) -> Result<QualityGate> {
         sqlx::query_as(
             r#"
@@ -806,7 +808,7 @@ impl QualityCheckService {
                    action, is_enabled, accepted_grade_status, created_at, updated_at
             FROM quality_gates
             WHERE is_enabled = true AND (repository_id = $1 OR repository_id IS NULL)
-            ORDER BY repository_id NULLS LAST
+            ORDER BY repository_id NULLS LAST, created_at DESC, id
             LIMIT 1
             "#,
         )
@@ -1288,6 +1290,9 @@ impl QualityCheckService {
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
                    critical_count, high_count, medium_count, low_count, info_count,
+                   (SELECT COUNT(*) FROM quality_check_issues i
+                    WHERE i.check_result_id = quality_check_results.id
+                      AND i.is_suppressed)::int4 AS suppressed_count,
                    checker_version, error_message, started_at, completed_at, created_at
             FROM quality_check_results
             WHERE artifact_id = $1
@@ -1317,19 +1322,28 @@ impl QualityCheckService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<QualityCheckResult>, i64)> {
+        // The page is cut first, so suppressed issues are counted for its rows
+        // only and not for those the offset skips.
         let rows = sqlx::query_as::<_, QualityCheckResult>(
             r#"
-            SELECT id, artifact_id, repository_id, check_type, status,
-                   score, passed, details, issues_count,
-                   critical_count, high_count, medium_count, low_count, info_count,
-                   checker_version, error_message, started_at, completed_at, created_at
-            FROM quality_check_results
-            WHERE ($1::uuid IS NULL OR repository_id = $1)
-              AND ($2::uuid IS NULL OR artifact_id = $2)
-              AND ($3::text IS NULL OR status = $3)
-            ORDER BY created_at DESC
-            OFFSET $4
-            LIMIT $5
+            SELECT page.*,
+                   (SELECT COUNT(*) FROM quality_check_issues i
+                    WHERE i.check_result_id = page.id
+                      AND i.is_suppressed)::int4 AS suppressed_count
+            FROM (
+                SELECT id, artifact_id, repository_id, check_type, status,
+                       score, passed, details, issues_count,
+                       critical_count, high_count, medium_count, low_count, info_count,
+                       checker_version, error_message, started_at, completed_at, created_at
+                FROM quality_check_results
+                WHERE ($1::uuid IS NULL OR repository_id = $1)
+                  AND ($2::uuid IS NULL OR artifact_id = $2)
+                  AND ($3::text IS NULL OR status = $3)
+                ORDER BY created_at DESC
+                OFFSET $4
+                LIMIT $5
+            ) page
+            ORDER BY page.created_at DESC
             "#,
         )
         .bind(repository_id)
@@ -1367,6 +1381,9 @@ impl QualityCheckService {
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
                    critical_count, high_count, medium_count, low_count, info_count,
+                   (SELECT COUNT(*) FROM quality_check_issues i
+                    WHERE i.check_result_id = quality_check_results.id
+                      AND i.is_suppressed)::int4 AS suppressed_count,
                    checker_version, error_message, started_at, completed_at, created_at
             FROM quality_check_results
             WHERE id = $1
@@ -1528,6 +1545,19 @@ impl QualityCheckService {
 
     /// Create a new quality gate.
     pub async fn create_gate(&self, gate: CreateQualityGateInput) -> Result<QualityGate> {
+        validate_gate_limits(
+            [
+                ("min_health_score", gate.min_health_score),
+                ("min_security_score", gate.min_security_score),
+                ("min_quality_score", gate.min_quality_score),
+                ("min_metadata_score", gate.min_metadata_score),
+            ],
+            [
+                ("max_critical_issues", gate.max_critical_issues),
+                ("max_high_issues", gate.max_high_issues),
+                ("max_medium_issues", gate.max_medium_issues),
+            ],
+        )?;
         sqlx::query_as(
             r#"
             INSERT INTO quality_gates (
@@ -1572,6 +1602,47 @@ impl QualityCheckService {
     ) -> Result<QualityGate> {
         // Fetch existing gate first
         let existing = self.get_gate(gate_id).await?;
+
+        // Only what this update changes: a gate stored with a negative limit
+        // before limits were checked (#7705) can still be edited, also by a
+        // client that sends every field back.
+        let changed = |sent: Option<Option<i32>>, stored: Option<i32>| {
+            sent.flatten().filter(|value| Some(*value) != stored)
+        };
+        validate_gate_limits(
+            [
+                (
+                    "min_health_score",
+                    changed(input.min_health_score, existing.min_health_score),
+                ),
+                (
+                    "min_security_score",
+                    changed(input.min_security_score, existing.min_security_score),
+                ),
+                (
+                    "min_quality_score",
+                    changed(input.min_quality_score, existing.min_quality_score),
+                ),
+                (
+                    "min_metadata_score",
+                    changed(input.min_metadata_score, existing.min_metadata_score),
+                ),
+            ],
+            [
+                (
+                    "max_critical_issues",
+                    changed(input.max_critical_issues, existing.max_critical_issues),
+                ),
+                (
+                    "max_high_issues",
+                    changed(input.max_high_issues, existing.max_high_issues),
+                ),
+                (
+                    "max_medium_issues",
+                    changed(input.max_medium_issues, existing.max_medium_issues),
+                ),
+            ],
+        )?;
 
         let name = input.name.unwrap_or(existing.name);
         let description = input.description.unwrap_or(existing.description);
@@ -1752,6 +1823,27 @@ async fn lock_artifact_health(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+    Ok(())
+}
+
+/// Refuse gate limits outside their range (#7705): a minimum score outside 0
+/// to 100, or a negative issue limit, which no artifact can meet.
+fn validate_gate_limits(
+    min_scores: [(&str, Option<i32>); 4],
+    max_issues: [(&str, Option<i32>); 3],
+) -> Result<()> {
+    for (field, value) in min_scores {
+        if value.is_some_and(|score| !(0..=100).contains(&score)) {
+            return Err(AppError::Validation(format!(
+                "{field} must be between 0 and 100"
+            )));
+        }
+    }
+    for (field, value) in max_issues {
+        if value.is_some_and(|limit| limit < 0) {
+            return Err(AppError::Validation(format!("{field} must be 0 or more")));
+        }
+    }
     Ok(())
 }
 
@@ -2493,6 +2585,93 @@ mod tests {
         assert!(refresh.is_ok(), "refresh: {refresh:?}");
         assert!(suppress.is_ok(), "suppress: {suppress:?}");
         assert!(unsuppress.is_ok(), "unsuppress: {unsuppress:?}");
+    }
+
+    /// #7685: of several enabled gates on one level the newest applies, before
+    /// and after an edit of any of them, and a repository gate still goes
+    /// before a newer global one. In its own database, because an enabled
+    /// global gate applies to the repositories of every other test.
+    #[tokio::test]
+    async fn test_the_newest_enabled_gate_applies_7685() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(db) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let (own, _, own_dir) = tdh::create_repo(&db.pool, "local", "maven").await;
+        let (other, _, other_dir) = tdh::create_repo(&db.pool, "local", "maven").await;
+        let svc = QualityCheckService::new(db.pool.clone());
+
+        // (level, name, age in hours): the newest is neither first nor last.
+        let mut gates = std::collections::HashMap::new();
+        for (level, name, age) in [
+            (Some(own), "repo-old", 9),
+            (Some(own), "repo-new", 7),
+            (Some(own), "repo-mid", 8),
+            (None, "global-old", 3),
+            (None, "global-new", 1),
+            (None, "global-mid", 2),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO quality_gates (repository_id, name, action, is_enabled, created_at) \
+                 VALUES ($1, $2, 'block', true, NOW() - make_interval(hours => $3)) RETURNING id",
+            )
+            .bind(level)
+            .bind(name)
+            .bind(age)
+            .fetch_one(&db.pool)
+            .await
+            .expect("insert gate");
+            gates.insert(name, id);
+        }
+
+        let mut picked = Vec::new();
+        for edited in [
+            None,
+            Some("repo-new"),
+            Some("repo-old"),
+            Some("global-new"),
+            Some("global-old"),
+        ] {
+            if let Some(name) = edited {
+                sqlx::query(
+                    "UPDATE quality_gates SET description = 'edited', updated_at = NOW() \
+                     WHERE id = $1",
+                )
+                .bind(gates[name])
+                .execute(&db.pool)
+                .await
+                .expect("edit gate");
+            }
+            let with_own = svc.applicable_gate(own).await.expect("repository gate");
+            let without = svc.applicable_gate(other).await.expect("global gate");
+            picked.push((edited, with_own.name, without.name));
+        }
+
+        // Created at the same moment: the smaller id, whatever was edited.
+        sqlx::query("UPDATE quality_gates SET created_at = NOW()")
+            .execute(&db.pool)
+            .await
+            .expect("same creation time");
+        let smallest = ["repo-old", "repo-new", "repo-mid"]
+            .into_iter()
+            .min_by_key(|name| gates[name])
+            .expect("three gates");
+        let tie = svc.applicable_gate(own).await.expect("tie").name;
+        sqlx::query("UPDATE quality_gates SET description = 'again' WHERE id = $1")
+            .bind(gates[smallest])
+            .execute(&db.pool)
+            .await
+            .expect("edit gate");
+        let tie_after_edit = svc.applicable_gate(own).await.expect("tie").name;
+        let _ = std::fs::remove_dir_all(&own_dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+
+        for (edited, with_own, without) in picked {
+            assert_eq!(with_own, "repo-new", "repository level, edited {edited:?}");
+            assert_eq!(without, "global-new", "global level, edited {edited:?}");
+        }
+        assert_eq!(tie, smallest);
+        assert_eq!(tie_after_edit, smallest);
     }
 
     /// A rescan's result reaches a health row that exists.

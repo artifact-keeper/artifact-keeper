@@ -14,7 +14,7 @@
 
 use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
     VARY,
@@ -26,6 +26,7 @@ use axum::Extension;
 use axum::Router;
 use base64::Engine;
 use bytes::Bytes;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::borrow::Cow;
@@ -68,11 +69,12 @@ pub fn router() -> Router<SharedState> {
         // below so axum matches them first. See issue #1400.
         .route(
             "/:repo_key/-/npm/v1/security/advisories/bulk",
-            post(security_advisories_bulk),
+            post(security_advisories_bulk)
+                .layer(DefaultBodyLimit::max(MAX_AUDIT_REQUEST_BODY_BYTES)),
         )
         .route(
             "/:repo_key/-/npm/v1/security/audits/quick",
-            post(security_audits_quick),
+            post(security_audits_quick).layer(DefaultBodyLimit::max(MAX_AUDIT_REQUEST_BODY_BYTES)),
         )
         // dist-tags (npm dist-tag ls/add/rm + `npm install pkg@<tag>` resolution).
         // npm percent-encodes scoped names here (`@scope%2Fname`), so a single
@@ -1999,8 +2001,8 @@ async fn resolve_npm_write_target(
 // npm security advisories (npm audit) -- issue #1400
 // ---------------------------------------------------------------------------
 
-/// Maximum number of bytes accepted from a *decompressed* npm audit request
-/// body.
+/// Maximum number of bytes accepted for an npm audit request body: as sent
+/// (the limit of both routes) and again after decompression.
 ///
 /// A gzip body small enough to pass the router's request-size limit can still
 /// expand to far more, so the decoded size needs its own ceiling: without one a
@@ -2139,21 +2141,52 @@ fn empty_audits_quick_response() -> Response {
 // byte-identical (allow-all) and never touch this code path.
 // ---------------------------------------------------------------------------
 
-/// Filter a JSON object whose keys are npm package names, keeping only entries
-/// the policy allows. Returns the filtered map and whether any entry survived.
-/// Shared by the bulk-advisories request/response (`{name: [...]}`) and the
-/// quick-audit `requires` / `dependencies` sub-maps.
-fn filter_pkg_name_map(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    policy: &NpmScopePolicy,
-) -> (serde_json::Map<String, serde_json::Value>, bool) {
-    let filtered: serde_json::Map<String, serde_json::Value> = obj
-        .iter()
-        .filter(|(name, _)| policy.allows(name))
-        .map(|(name, val)| (name.clone(), val.clone()))
-        .collect();
-    let kept = !filtered.is_empty();
-    (filtered, kept)
+/// Members of a JSON object, each value still the text it was sent as.
+type RawMembers<'a> = BTreeMap<String, &'a RawValue>;
+
+/// The members of the JSON object `json` whose key `wanted` accepts. A
+/// repeated key keeps its last value, as in a `serde_json::Value`.
+///
+/// Values are borrowed and the other members are skipped while reading, so
+/// memory follows what is kept, not the shape of the document: a
+/// `serde_json::Value` of it can take many times the bytes received.
+fn pick_raw_members<'a>(
+    json: &'a [u8],
+    wanted: impl Fn(&str) -> bool,
+) -> serde_json::Result<RawMembers<'a>> {
+    use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
+
+    struct Pick<F>(F);
+
+    impl<'de, F: Fn(&str) -> bool> Visitor<'de> for Pick<F> {
+        type Value = RawMembers<'de>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut members = RawMembers::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if (self.0)(&key) {
+                    members.insert(key, map.next_value::<&'de RawValue>()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(members)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    let members = deserializer.deserialize_map(Pick(wanted))?;
+    deserializer.end()?;
+    Ok(members)
+}
+
+/// Whether `value` is a JSON object (its text starts at the first token).
+fn is_raw_object(value: &RawValue) -> bool {
+    value.get().starts_with('{')
 }
 
 /// Filter the bulk-advisories request body (`{name: [versions]}`) against the
@@ -2161,11 +2194,9 @@ fn filter_pkg_name_map(
 /// remained. `None` when the body is not the expected object shape — the caller
 /// fails closed (empty response) under an active policy.
 fn filter_bulk_advisory_request(body: &[u8], policy: &NpmScopePolicy) -> Option<(Bytes, bool)> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let obj = value.as_object()?;
-    let (filtered, kept) = filter_pkg_name_map(obj, policy);
-    let bytes = serde_json::to_vec(&serde_json::Value::Object(filtered)).ok()?;
-    Some((Bytes::from(bytes), kept))
+    let allowed = pick_raw_members(body, |name| policy.allows(name)).ok()?;
+    let bytes = serde_json::to_vec(&allowed).ok()?;
+    Some((Bytes::from(bytes), !allowed.is_empty()))
 }
 
 /// Filter a bulk-advisories response (`{name: [advisories]}`) against the
@@ -2174,9 +2205,9 @@ fn filter_bulk_advisory_request(body: &[u8], policy: &NpmScopePolicy) -> Option<
 /// the audit as failed rather than as clean (#5631).
 fn filter_bulk_advisory_response(bytes: &[u8], policy: &NpmScopePolicy) -> Option<String> {
     match serde_json::from_slice::<serde_json::Value>(bytes) {
-        Ok(serde_json::Value::Object(obj)) => {
-            let (filtered, _) = filter_pkg_name_map(&obj, policy);
-            Some(serde_json::Value::Object(filtered).to_string())
+        Ok(serde_json::Value::Object(mut obj)) => {
+            obj.retain(|name, _| policy.allows(name));
+            Some(serde_json::Value::Object(obj).to_string())
         }
         _ => None,
     }
@@ -2187,21 +2218,22 @@ fn filter_bulk_advisory_response(bytes: &[u8], policy: &NpmScopePolicy) -> Optio
 /// Returns the re-serialised body and whether any in-scope dependency remained.
 /// `None` when the body is not an object (caller fails closed).
 fn filter_quick_audit_request(body: &[u8], policy: &NpmScopePolicy) -> Option<(Bytes, bool)> {
-    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let obj = value.as_object_mut()?;
+    // Declared before `members`, which borrows from it below.
+    let mut filtered: Vec<(&str, Box<RawValue>)> = Vec::new();
+    let mut members = pick_raw_members(body, |_| true).ok()?;
     let mut kept = false;
     for key in ["requires", "dependencies"] {
-        // Compute the filtered sub-map first (borrow ends before the insert).
-        let filtered = obj
-            .get(key)
-            .and_then(|v| v.as_object())
-            .map(|sub| filter_pkg_name_map(sub, policy));
-        if let Some((fmap, k)) = filtered {
-            kept = kept || k;
-            obj.insert(key.to_string(), serde_json::Value::Object(fmap));
-        }
+        let Some(sub) = members.get(key).filter(|v| is_raw_object(v)) else {
+            continue;
+        };
+        let allowed = pick_raw_members(sub.get().as_bytes(), |name| policy.allows(name)).ok()?;
+        kept = kept || !allowed.is_empty();
+        filtered.push((key, serde_json::value::to_raw_value(&allowed).ok()?));
     }
-    let bytes = serde_json::to_vec(&value).ok()?;
+    for (key, value) in &filtered {
+        members.insert(key.to_string(), &**value);
+    }
+    let bytes = serde_json::to_vec(&members).ok()?;
     Some((Bytes::from(bytes), kept))
 }
 
@@ -2210,27 +2242,18 @@ fn filter_quick_audit_request(body: &[u8], policy: &NpmScopePolicy) -> Option<(B
 /// not an object (the caller reports the audit as failed, #5631).
 fn filter_quick_audit_response(bytes: &[u8], policy: &NpmScopePolicy) -> Option<String> {
     let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let obj = value.as_object_mut()?;
-    // Compute the filtered advisories map first so the immutable borrow of
-    // `obj` ends before the mutable `insert`.
-    let filtered = obj
-        .get("advisories")
-        .and_then(|v| v.as_object())
-        .map(|adv| {
-            adv.iter()
-                .filter(|(_, entry)| {
-                    entry
-                        .get("module_name")
-                        .and_then(|m| m.as_str())
-                        .map(|name| policy.allows(name))
-                        // An advisory with no module_name cannot be scoped: drop it.
-                        .unwrap_or(false)
-                })
-                .map(|(id, entry)| (id.clone(), entry.clone()))
-                .collect::<serde_json::Map<String, serde_json::Value>>()
+    let advisories = value
+        .as_object_mut()?
+        .get_mut("advisories")
+        .and_then(|v| v.as_object_mut());
+    if let Some(advisories) = advisories {
+        advisories.retain(|_, entry| {
+            entry
+                .get("module_name")
+                .and_then(|m| m.as_str())
+                // An advisory with no module_name cannot be scoped: drop it.
+                .is_some_and(|name| policy.allows(name))
         });
-    if let Some(fmap) = filtered {
-        obj.insert("advisories".to_string(), serde_json::Value::Object(fmap));
     }
     Some(value.to_string())
 }
@@ -7522,21 +7545,36 @@ struct NpmVersionToPublish {
     sha1: String,
 }
 
+/// Most bytes of `versions` and `dist-tags` in one publish body, everything
+/// that is not a tarball. `npm publish` sends one version: its package.json,
+/// often with the readme, which is a few KiB and rarely over a few hundred.
+/// The document is parsed into memory and stored as metadata.
+const MAX_PUBLISH_METADATA_BYTES: usize = 4 * 1024 * 1024;
+
 /// Parse and validate the raw npm publish JSON body into structured data.
 /// Returns an error response if the payload is malformed.
+///
+/// Only the version metadata and the dist-tags become JSON values; the
+/// attachments are read in place.
 #[allow(clippy::result_large_err)]
 fn parse_npm_publish_payload(
     body: &Bytes,
     package_name: &str,
 ) -> Result<ParsedNpmPublish, Response> {
-    let payload: serde_json::Value = serde_json::from_slice(body).map_err(|e| {
+    type Object = serde_json::Map<String, serde_json::Value>;
+    let invalid = |e: serde_json::Error| {
         AppError::Validation(format!("Invalid JSON payload: {}", e)).into_response()
-    })?;
+    };
+    let payload = pick_raw_members(body, |key| {
+        matches!(key, "name" | "versions" | "_attachments" | "dist-tags")
+    })
+    .map_err(invalid)?;
+    let object = |key: &str| payload.get(key).copied().filter(|v| is_raw_object(v));
 
     let name = payload
         .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(package_name);
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok());
+    let name = name.as_deref().unwrap_or(package_name);
 
     if name != package_name {
         return Err(AppError::Validation(format!(
@@ -7546,41 +7584,61 @@ fn parse_npm_publish_payload(
         .into_response());
     }
 
-    let versions_obj = payload
-        .get("versions")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| {
-            AppError::Validation("Missing 'versions' in payload".to_string()).into_response()
-        })?;
+    let raw_versions = object("versions").ok_or_else(|| {
+        AppError::Validation("Missing 'versions' in payload".to_string()).into_response()
+    })?;
+    let raw_attachments = object("_attachments").ok_or_else(|| {
+        AppError::Validation("Missing '_attachments' in payload".to_string()).into_response()
+    })?;
+    let raw_dist_tags = object("dist-tags");
 
-    let attachments_obj = payload
-        .get("_attachments")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| {
-            AppError::Validation("Missing '_attachments' in payload".to_string()).into_response()
-        })?;
+    let metadata_bytes = raw_versions.get().len() + raw_dist_tags.map_or(0, |v| v.get().len());
+    if metadata_bytes > MAX_PUBLISH_METADATA_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "The package metadata is {metadata_bytes} bytes; at most \
+             {MAX_PUBLISH_METADATA_BYTES} bytes are accepted besides the tarball"
+        ))
+        .into_response());
+    }
+
+    let versions_obj: Object = serde_json::from_str(raw_versions.get()).map_err(invalid)?;
+    let tarball_keys: std::collections::HashSet<String> = versions_obj
+        .keys()
+        .flat_map(|version| {
+            [
+                npm_tarball_attachment_key(package_name, version),
+                build_npm_tarball_filename(package_name, version),
+            ]
+        })
+        .collect();
+    let attachments = pick_raw_members(raw_attachments.get().as_bytes(), |key| {
+        tarball_keys.contains(key)
+    })
+    .map_err(invalid)?;
 
     let mut versions = Vec::new();
     for (version, version_data) in versions_obj {
-        if json_contains_nul(version_data) {
+        if json_contains_nul(&version_data) {
             return Err(AppError::Validation(format!(
                 "Metadata for version {} contains a NUL character",
                 version
             ))
             .into_response());
         }
-        let parsed =
-            extract_version_tarball(package_name, version, version_data.clone(), attachments_obj)?;
-        versions.push(parsed);
+        versions.push(extract_version_tarball(
+            package_name,
+            &version,
+            version_data,
+            &attachments,
+        )?);
     }
 
     // npm sends the tag being published in `dist-tags` (default `latest`, or the
     // value of `--tag <tag>`). Capture it so it can be persisted (issue #1543).
-    let dist_tags = payload
-        .get("dist-tags")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
+    let dist_tags: Object = match raw_dist_tags {
+        Some(tags) => serde_json::from_str(tags.get()).map_err(invalid)?,
+        None => Object::new(),
+    };
 
     Ok(ParsedNpmPublish {
         versions,
@@ -7599,6 +7657,12 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+/// The `_attachments` key npm clients give the tarball of
+/// `package_name@version`.
+fn npm_tarball_attachment_key(package_name: &str, version: &str) -> String {
+    format!("{}-{}.tgz", package_name, version)
+}
+
 /// The `_attachments` entry that holds the tarball of `package_name@version`.
 ///
 /// Matched by name only (#7389). npm clients key the tarball by the FULL
@@ -7612,12 +7676,13 @@ fn find_npm_tarball_attachment<'a>(
     package_name: &str,
     version: &str,
     tarball_filename: &str,
-    attachments_obj: &'a serde_json::Map<String, serde_json::Value>,
-) -> Result<&'a serde_json::Value, Response> {
-    let full_name_key = format!("{}-{}.tgz", package_name, version);
+    attachments_obj: &RawMembers<'a>,
+) -> Result<&'a RawValue, Response> {
+    let full_name_key = npm_tarball_attachment_key(package_name, version);
     attachments_obj
         .get(&full_name_key)
         .or_else(|| attachments_obj.get(tarball_filename))
+        .copied()
         .ok_or_else(|| {
             AppError::Validation(format!(
                 "No tarball attachment found for version {}: expected '{}' in '_attachments'",
@@ -7668,21 +7733,26 @@ fn extract_version_tarball(
     package_name: &str,
     version: &str,
     version_data: serde_json::Value,
-    attachments_obj: &serde_json::Map<String, serde_json::Value>,
+    attachments_obj: &RawMembers<'_>,
 ) -> Result<NpmVersionToPublish, Response> {
     let tarball_filename = build_npm_tarball_filename(package_name, version);
     let attachment_data =
         find_npm_tarball_attachment(package_name, version, &tarball_filename, attachments_obj)?;
 
-    let base64_data = attachment_data
-        .get("data")
-        .and_then(|v| v.as_str())
+    // Borrowed from the request body unless the string holds an escape, which
+    // base64 does only from encoders that write `/` as `\/`.
+    #[derive(serde::Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+    let base64_data = pick_raw_members(attachment_data.get().as_bytes(), |key| key == "data")
+        .ok()
+        .and_then(|members| members.get("data").copied())
+        .and_then(|data| serde_json::from_str::<Text<'_>>(data.get()).ok())
         .ok_or_else(|| {
             AppError::Validation("Missing 'data' in attachment".to_string()).into_response()
         })?;
 
     let tarball_bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_data)
+        .decode(base64_data.0.as_bytes())
         .map_err(|e| AppError::Validation(format!("Invalid base64 data: {}", e)).into_response())?;
 
     let mut hasher = Sha256::new();
@@ -8204,13 +8274,10 @@ async fn dist_tags_put(
     }
 
     // Body is a bare JSON string, e.g. "1.2.3".
-    let version = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .ok_or_else(|| {
-            AppError::Validation("dist-tag body must be a JSON version string".to_string())
-                .into_response()
-        })?;
+    let version = serde_json::from_slice::<String>(&body).map_err(|_| {
+        AppError::Validation("dist-tag body must be a JSON version string".to_string())
+            .into_response()
+    })?;
 
     // The target version must exist in this repo for this package.
     let existing: i64 = sqlx::query_scalar::<_, i64>(
@@ -8451,25 +8518,34 @@ fn check_npm_unpublish_rev(
     .into_response())
 }
 
-/// The versions a `PUT /{pkg}/-rev/{rev}` packument keeps.
+/// Largest packument accepted by `PUT /{pkg}/-rev/{rev}`. The client sends the
+/// whole packument back with one version removed, so this has to hold every
+/// version's metadata: at 10 KiB each, more than 6,000 versions.
+const MAX_UNPUBLISH_PACKUMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The versions a `PUT /{pkg}/-rev/{rev}` packument keeps. Only the name and
+/// the version keys are read; the rest of the packument is skipped.
 #[allow(clippy::result_large_err)]
 fn parse_unpublish_packument(
     body: &[u8],
     package: &str,
 ) -> Result<std::collections::HashSet<String>, Response> {
     let invalid = |msg: &str| AppError::Validation(msg.to_string()).into_response();
-    let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| invalid("packument body must be JSON"))?;
-    if let Some(name) = value.get("name") {
-        if name.as_str() != Some(package) {
+    let not_json = |_| invalid("packument body must be JSON");
+    let packument =
+        pick_raw_members(body, |key| matches!(key, "name" | "versions")).map_err(not_json)?;
+    if let Some(name) = packument.get("name") {
+        if serde_json::from_str::<String>(name.get()).ok().as_deref() != Some(package) {
             return Err(invalid("packument name does not match the package"));
         }
     }
-    let versions = value
+    let versions = packument
         .get("versions")
-        .and_then(|v| v.as_object())
+        .filter(|v| is_raw_object(v))
         .ok_or_else(|| invalid("packument must carry a versions object"))?;
-    Ok(versions.keys().cloned().collect())
+    let versions: std::collections::HashMap<String, serde::de::IgnoredAny> =
+        serde_json::from_str(versions.get()).map_err(not_json)?;
+    Ok(versions.into_keys().collect())
 }
 
 /// Rows whose version is absent from the kept set. Rows without a version are
@@ -8605,10 +8681,14 @@ async fn unpublish_versions_for(
     repo_key: &str,
     package: &str,
     rev: &str,
-    body: &[u8],
+    req: Request,
 ) -> Result<Response, Response> {
     let repo = resolve_npm_unpublish_target(state, auth, repo_key).await?;
-    let kept = parse_unpublish_packument(body, package)?;
+    // Received only once the caller is authorized, and charged to the upload
+    // memory budget like a publish.
+    let body = UploadBody::receive(req, MAX_UNPUBLISH_PACKUMENT_BYTES).await?;
+    let kept = parse_unpublish_packument(&body, package)?;
+    drop(body);
     let rows = fetch_npm_package_rows(&state.db, repo.id, package).await?;
     if rows.is_empty() {
         return Err(npm_package_not_found(package));
@@ -8765,30 +8845,30 @@ async fn unpublish_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, package, rev)): Path<(String, String, String)>,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let package = unscoped_unpublish_name(&package)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, req).await
 }
 
 async fn unpublish_scoped_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, scope, package, rev)): Path<(String, String, String, String)>,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let package = scoped_unpublish_name(&scope, &package)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, req).await
 }
 
 async fn unpublish_encoded_scoped_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, scope, rev_segment, rev)): Path<(String, String, String, String)>,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let package = encoded_scoped_unpublish_name(&scope, &rev_segment)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, req).await
 }
 
 async fn unpublish_package(
@@ -9413,6 +9493,38 @@ mod tests {
         let body = br#"{"express":["4.16.0"],"react":["18.0.0"]}"#;
         let (_filtered, kept) = filter_bulk_advisory_request(body, &p).expect("parses");
         assert!(!kept);
+    }
+
+    /// The forwarded audit bodies are what re-serialising a parsed document
+    /// gives (sorted names, last duplicate wins), and members that are not
+    /// forwarded are skipped, not parsed into values: `1e999` fits no number
+    /// type, so a value could not hold it.
+    #[test]
+    fn audit_requests_forward_the_allowed_entries_as_sent() {
+        let p = policy_with_patterns(&["@types"], Some(false), &["lodash*"]);
+        let bulk: &[u8] =
+            br#"{"lodash":["1"],"@types/node":["18.0.0","20.1.0"],"lodash":["4.17.4"],"x":[1e999]}"#;
+        let (filtered, kept) = filter_bulk_advisory_request(bulk, &p).expect("parses");
+        assert!(kept);
+        assert_eq!(
+            &filtered[..],
+            br#"{"@types/node":["18.0.0","20.1.0"],"lodash":["4.17.4"]}"#
+        );
+
+        let quick: &[u8] = br#"{"version":"1.0.0","name":"app","requires":{"x":"1","lodash":"^4"},"dependencies":{"x":{"a":1e999},"lodash":{"version":"4.17.4","dev":true}}}"#;
+        let (filtered, kept) = filter_quick_audit_request(quick, &p).expect("parses");
+        assert!(kept);
+        assert_eq!(
+            &filtered[..],
+            br#"{"dependencies":{"lodash":{"version":"4.17.4","dev":true}},"name":"app","requires":{"lodash":"^4"},"version":"1.0.0"}"#
+        );
+
+        // Not an object, trailing text, or a sub-map that is not one.
+        assert!(filter_bulk_advisory_request(b"[]", &p).is_none());
+        assert!(filter_bulk_advisory_request(b"{} x", &p).is_none());
+        let (filtered, kept) =
+            filter_quick_audit_request(br#"{"requires":true}"#, &p).expect("parses");
+        assert_eq!((&filtered[..], kept), (&br#"{"requires":true}"#[..], false));
     }
 
     #[test]
@@ -13544,6 +13656,53 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    /// Everything in a publish body that is neither the tarball of a
+    /// published version, version metadata nor a dist-tag is skipped, not
+    /// parsed into values (`1e999` fits no number type). Escaped slashes in
+    /// the base64 text decode as before.
+    #[test]
+    fn publish_reads_only_the_members_it_stores() {
+        let tarball = [0xffu8; 6];
+        let data = base64::engine::general_purpose::STANDARD
+            .encode(tarball)
+            .replace('/', "\\/");
+        assert!(data.contains("\\/"));
+        let body = Bytes::from(format!(
+            r#"{{"_id":"pkg","extra":[1e999],"dist-tags":{{"next":"1.0.0"}},
+                "versions":{{"1.0.0":{{"version":"1.0.0","n":1}}}},
+                "_attachments":{{"pkg-1.0.0.sigstore":{{"data":1e999}},
+                "pkg-1.0.0.tgz":{{"length":1e999,"data":"{data}"}}}}}}"#
+        ));
+        let parsed = parse_npm_publish_payload(&body, "pkg").expect("publish parses");
+        assert_eq!(parsed.versions.len(), 1);
+        assert_eq!(parsed.versions[0].tarball_bytes, tarball);
+        assert_eq!(
+            parsed.versions[0].version_data,
+            serde_json::json!({ "version": "1.0.0", "n": 1 })
+        );
+        assert_eq!(parsed.dist_tags["next"], "1.0.0");
+    }
+
+    /// The version metadata has a limit of its own; the tarball next to it
+    /// does not count towards it.
+    #[test]
+    fn publish_metadata_is_limited_apart_from_the_tarball() {
+        let publish = |readme: usize, tarball: usize| {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; tarball]);
+            let body = json_to_bytes(&serde_json::json!({
+                "name": "pkg",
+                "versions": { "1.0.0": { "readme": "r".repeat(readme) } },
+                "_attachments": { "pkg-1.0.0.tgz": { "data": b64 } }
+            }));
+            parse_npm_publish_payload(&body, "pkg").map_err(|refused| refused.status())
+        };
+        assert!(publish(1024, MAX_PUBLISH_METADATA_BYTES + 1).is_ok());
+        assert_eq!(
+            publish(MAX_PUBLISH_METADATA_BYTES, 16).err(),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+    }
+
     #[test]
     fn test_parse_npm_publish_preserves_version_data() {
         let body = make_valid_publish_body("mylib", "2.0.0");
@@ -13562,6 +13721,19 @@ mod tests {
         let mut m = serde_json::Map::new();
         m.insert(filename.to_string(), serde_json::json!({ "data": b64 }));
         m
+    }
+
+    /// [`super::extract_version_tarball`] over an `_attachments` value.
+    #[allow(clippy::result_large_err)]
+    fn extract_version_tarball(
+        package_name: &str,
+        version: &str,
+        version_data: serde_json::Value,
+        attachments: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<NpmVersionToPublish, Response> {
+        let json = serde_json::to_vec(attachments).unwrap();
+        let members = pick_raw_members(&json, |_| true).unwrap();
+        super::extract_version_tarball(package_name, version, version_data, &members)
     }
 
     #[test]
@@ -26170,11 +26342,20 @@ mod unpublish_4025_tests {
         .unwrap();
         assert_eq!(kept.len(), 2);
         assert!(kept.contains("1.0.0") && kept.contains("2.0.0"));
+        // Only the version keys are read: no number type holds `1e999`.
+        let kept = super::parse_unpublish_packument(
+            br#"{"readme":[1e999],"versions":{"1.0.0":{"n":1e999}}}"#,
+            "a",
+        )
+        .unwrap();
+        assert!(kept.len() == 1 && kept.contains("1.0.0"));
         // A body without a name is accepted; one naming another package is not.
         assert!(super::parse_unpublish_packument(br#"{"versions":{}}"#, "a").is_ok());
         for bad in [
             &br#"{"name":"b","versions":{}}"#[..],
             br#"{"name":"a"}"#,
+            br#"{"name":"a","versions":[]}"#,
+            br#"{"name":1,"versions":{}}"#,
             b"not json",
         ] {
             let err = super::parse_unpublish_packument(bad, "a").unwrap_err();

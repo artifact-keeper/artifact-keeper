@@ -14,7 +14,7 @@
 //!   POST /pypi/{repo_key}/pypi                          - XML-RPC `browse` / `list_packages`
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, VARY,
 };
@@ -40,6 +40,7 @@ use crate::api::handlers::cache_headers::{
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::AgeGateOutcome;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::{form_read_error, UploadMultipart};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
@@ -8534,7 +8535,7 @@ async fn upload(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    UploadMultipart(mut multipart): UploadMultipart,
 ) -> Result<Response, Response> {
     // Authenticate
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
@@ -8558,11 +8559,11 @@ async fn upload(
     let mut summary: Option<String> = None;
     let mut metadata_fields: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::Validation(format!("Invalid multipart: {}", e)).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        form_read_error(e, |e| {
+            AppError::Validation(format!("Invalid multipart: {}", e)).into_response()
+        })
+    })? {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             ":action" => {

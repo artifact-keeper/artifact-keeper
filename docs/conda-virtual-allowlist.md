@@ -72,7 +72,7 @@ An enabled empty list admits nothing from the members in scope;
 `enabled: false` keeps the entries and turns filtering off.
 
 Limits: 10,000 entries, names up to 128 bytes, version specs up to 256 bytes,
-32 subdirs per entry.
+32 subdirs per entry, and 4 MiB for the whole request body.
 
 ## Hosted packages and name ownership
 

@@ -1603,9 +1603,9 @@ mod tests {
 
     /// Finding 5, the approval routes. Approving executes the promotion and
     /// rejecting decides it, so a reviewer bound to the source alone has no
-    /// standing in a public target: approving is refused, rejecting answers
-    /// like an approval that does not exist, and with a grant on the target
-    /// both go through.
+    /// standing in a public target: approving and rejecting are refused alike,
+    /// since the reviewer can read the request (#7714), and with a grant on the
+    /// target both go through.
     #[tokio::test]
     async fn reviewing_an_approval_into_a_public_target_takes_a_grant() {
         let Some(rig) = rig().await else {
@@ -1694,8 +1694,8 @@ mod tests {
         assert_eq!(reject_missing.0, StatusCode::NOT_FOUND);
         assert_eq!(
             (reject_refused.0, text(&reject_refused.1)),
-            (reject_missing.0, text(&reject_missing.1)),
-            "reject with no grant on the public target answers like a missing approval"
+            (approve_refused.0, text(&approve_refused.1)),
+            "reject with no grant on the public target answers like approve"
         );
         assert_eq!(pending, 2, "a refused review decides nothing");
         assert_eq!(in_target, 1, "a refused approval copies nothing");

@@ -20,11 +20,14 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use crate::formats::pypi::PypiHandler;
-use crate::services::curation_service::CurationService;
+use chrono::{DateTime, Utc};
+
+use crate::formats::pypi::{Pep440Key, PypiHandler};
+use crate::services::curation_service::{version_compare, CurationService};
 use crate::services::package_version_order::{
     bare_rpm_version, compare_debian, compare_maven_to_bound, compare_nuget, compare_rpm_to_bound,
 };
+use crate::services::version_order::compare_digit_runs;
 
 /// The ordering a repository format's version constraints are evaluated with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +173,277 @@ fn parse_semver(raw: &str) -> Option<semver::Version> {
     semver::Version::parse(&padded).ok()
 }
 
+/// Words that mark a prerelease in formats without a grammar for one.
+const PRERELEASE_WORDS: &[&str] = &[
+    "alpha",
+    "beta",
+    "rc",
+    "cr",
+    "pre",
+    "preview",
+    "prerelease",
+    "dev",
+    "snapshot",
+    "nightly",
+    "canary",
+    "milestone",
+    "eap",
+];
+
+/// Whether a run of letters in `version` is one of [`PRERELEASE_WORDS`]
+/// (`2.0-rc1`, `1.0.0.Beta2`, `1.0-SNAPSHOT`). Every word has a letter that is
+/// no hex digit, so a commit hash never matches.
+///
+/// Maven's `M1` and conda's `0a1` / `0b2` are too short to look for in other
+/// formats. The digit after the letter is required: `1.1.1a` is a release.
+fn names_a_prerelease(semantics: VersionSemantics, version: &str) -> bool {
+    let bytes = version.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let word = &bytes[start..i];
+        let numbered = bytes.get(i).is_some_and(u8::is_ascii_digit);
+        let short_label = match semantics {
+            VersionSemantics::Maven => word.eq_ignore_ascii_case(b"m"),
+            VersionSemantics::Conda => {
+                start > 0
+                    && bytes[start - 1].is_ascii_digit()
+                    && (word.eq_ignore_ascii_case(b"a") || word.eq_ignore_ascii_case(b"b"))
+            }
+            _ => false,
+        };
+        if (short_label && numbered)
+            || PRERELEASE_WORDS
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w.as_bytes()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The numbers and the suffix of a container tag that looks like a version, or
+/// `None` for any other tag (#7676). Tags are free text, so the rule is strict:
+///
+/// * an optional `v`, then one to four numbers separated by dots;
+/// * the first number has at most four digits and no leading zero;
+/// * a number on its own has at most three digits and no suffix: `1` and `v12`
+///   are versions; `2024`, `20240101`, `1234567` (a commit hash can be all
+///   digits), `16-alpine` and `2024-01-01` are not;
+/// * two or more numbers may have a suffix after `-` or `_`: `2.1.0-alpine`,
+///   `2.1.0-rc1`;
+/// * three numbers that are a full date, `2024.01.31` or `31.12.2024`, are
+///   not a version. A calendar version such as `2024.1` or `24.04` is.
+///
+/// So `latest`, `r7`, `sha-abc`, `main` and `pr-12` are no versions.
+fn parse_version_tag(tag: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    let rest = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    let (core, suffix) = match rest.find(['-', '_']) {
+        Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+        None => (rest, None),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    let all_numbers = numbers
+        .iter()
+        .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let first = numbers[0];
+    if !all_numbers
+        || numbers.len() > 4
+        || first.len() > 4
+        || (first.len() > 1 && first.starts_with('0'))
+        || suffix == Some("")
+    {
+        return None;
+    }
+    let lengths: Vec<usize> = numbers.iter().map(|n| n.len()).collect();
+    let is_version = match lengths[..] {
+        [digits] => digits <= 3 && suffix.is_none(),
+        [4, 2, 2] | [2, 2, 4] => false,
+        _ => true,
+    };
+    is_version.then_some((numbers, suffix))
+}
+
+/// How two [`parse_version_tag`] tags order: by their numbers, a missing one
+/// counting as 0, then a tag without a suffix above its variants, then the
+/// more specific spelling (`3.1.0` above `3.1`).
+fn compare_version_tags(a: &str, b: &str) -> Ordering {
+    let (Some((a, a_suffix)), Some((b, b_suffix))) = (parse_version_tag(a), parse_version_tag(b))
+    else {
+        return Ordering::Equal;
+    };
+    (0..4)
+        .map(|i| compare_digit_runs(a.get(i).unwrap_or(&"0"), b.get(i).unwrap_or(&"0")))
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| a_suffix.is_none().cmp(&b_suffix.is_none()))
+        .then_with(|| a.len().cmp(&b.len()))
+}
+
+/// A version in the order the package catalog uses to choose a package's
+/// Latest and to list its versions (#7660). The greatest one is Latest.
+///
+/// A release ranks above every prerelease, also above one of a higher version
+/// (`1.10.0` above `2.0.0-beta.1`), which is what a package manager installs
+/// by default. Within each group the format's own ordering decides where it
+/// has a total one, then the generic [`version_compare`]. A string that is no
+/// version of such a format ranks below all that are.
+///
+/// Maven, RPM and conda use the generic comparator within a group: the Maven
+/// and RPM functions compare with a rule's bound and are not transitive, and
+/// this order has to sort.
+///
+/// In a container repository the versions are tags (#7676). One that looks like
+/// a version ([`parse_version_tag`]) ranks above every other tag, and a release
+/// above a prerelease as elsewhere. Tags that are no versions have no order of
+/// their own: the one pushed last is the newest ([`Self::pushed_at`]).
+///
+/// Curation rules do not use this order. Build it once per version when
+/// sorting, since it parses the version.
+pub(crate) struct CatalogVersion {
+    version: String,
+    release: bool,
+    parsed: ParsedVersion,
+    pushed_at: Option<DateTime<Utc>>,
+}
+
+enum ParsedVersion {
+    Pep440(Pep440Key),
+    SemVer(semver::Version),
+    Nuget,
+    Debian,
+    /// A container tag that looks like a version.
+    Tag,
+    /// Any other container tag, ordered by its last push.
+    FloatingTag,
+    /// Not a version of the format, or a format ordered by the generic
+    /// comparator.
+    Text,
+}
+
+impl CatalogVersion {
+    pub(crate) fn new(format: &str, version: &str) -> Self {
+        if matches!(
+            format,
+            "docker" | "podman" | "buildx" | "oras" | "wasm_oci" | "helm_oci"
+        ) {
+            let is_version = parse_version_tag(version).is_some();
+            return Self {
+                version: version.to_string(),
+                release: !is_version || !names_a_prerelease(VersionSemantics::Generic, version),
+                parsed: if is_version {
+                    ParsedVersion::Tag
+                } else {
+                    ParsedVersion::FloatingTag
+                },
+                pushed_at: None,
+            };
+        }
+        let semantics = match format {
+            // SemVer ecosystems that [`VersionSemantics::for_format`] leaves
+            // to the generic comparator for curation rules.
+            "go" | "helm" | "hex" | "pub" | "swift" | "terraform" | "opentofu" => {
+                VersionSemantics::SemVer
+            }
+            _ => VersionSemantics::for_format(format),
+        };
+        let parsed = match semantics {
+            VersionSemantics::Pep440 => {
+                PypiHandler::pep440_sort_key(version).map(ParsedVersion::Pep440)
+            }
+            VersionSemantics::SemVer => parse_semver(version).map(ParsedVersion::SemVer),
+            VersionSemantics::Nuget => {
+                compare_nuget(version, version).map(|_| ParsedVersion::Nuget)
+            }
+            VersionSemantics::Debian => {
+                compare_debian(version, version).map(|_| ParsedVersion::Debian)
+            }
+            VersionSemantics::Generic
+            | VersionSemantics::Conda
+            | VersionSemantics::Maven
+            | VersionSemantics::Rpm => None,
+        }
+        .unwrap_or(ParsedVersion::Text);
+        let prerelease = match &parsed {
+            ParsedVersion::Pep440(_) => PypiHandler::is_prerelease(version).unwrap_or(false),
+            ParsedVersion::SemVer(v) => !v.pre.is_empty(),
+            ParsedVersion::Nuget => version
+                .split('+')
+                .next()
+                .is_some_and(|core| core.contains('-')),
+            ParsedVersion::Debian
+            | ParsedVersion::Tag
+            | ParsedVersion::FloatingTag
+            | ParsedVersion::Text => names_a_prerelease(semantics, version),
+        };
+        Self {
+            version: version.to_string(),
+            release: !prerelease,
+            parsed,
+            pushed_at: None,
+        }
+    }
+
+    /// When the container tag was last pushed. Only tags that are no versions
+    /// are ordered by it. `None` in a Remote repository, where a tag arrives
+    /// when somebody pulls it and the time says nothing about its age; the
+    /// generic comparator decides there.
+    pub(crate) fn pushed_at(mut self, at: Option<DateTime<Utc>>) -> Self {
+        self.pushed_at = at;
+        self
+    }
+}
+
+impl Ord for CatalogVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let is_version =
+            |v: &Self| !matches!(v.parsed, ParsedVersion::Text | ParsedVersion::FloatingTag);
+        is_version(self)
+            .cmp(&is_version(other))
+            .then(self.release.cmp(&other.release))
+            .then_with(|| match (&self.parsed, &other.parsed) {
+                (ParsedVersion::Pep440(a), ParsedVersion::Pep440(b)) => a.cmp(b),
+                (ParsedVersion::SemVer(a), ParsedVersion::SemVer(b)) => a.cmp_precedence(b),
+                (ParsedVersion::Nuget, ParsedVersion::Nuget) => {
+                    compare_nuget(&self.version, &other.version).unwrap_or(Ordering::Equal)
+                }
+                (ParsedVersion::Debian, ParsedVersion::Debian) => {
+                    compare_debian(&self.version, &other.version).unwrap_or(Ordering::Equal)
+                }
+                (ParsedVersion::Tag, ParsedVersion::Tag) => {
+                    compare_version_tags(&self.version, &other.version)
+                }
+                (ParsedVersion::FloatingTag, ParsedVersion::FloatingTag) => {
+                    self.pushed_at.cmp(&other.pushed_at)
+                }
+                _ => Ordering::Equal,
+            })
+            .then_with(|| version_compare(&self.version, &other.version).cmp(&0))
+    }
+}
+
+impl PartialOrd for CatalogVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for CatalogVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for CatalogVersion {}
+
 /// Split a curation constraint into its operator and target version. A bare
 /// version is exact equality.
 fn split_constraint(constraint: &str) -> (&'static str, &str) {
@@ -185,6 +459,229 @@ fn split_constraint(constraint: &str) -> (&'static str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7660: `versions` is in ascending catalog order, each pair of it.
+    fn assert_catalog_order(format: &str, versions: &[&str]) {
+        for (i, low) in versions.iter().enumerate() {
+            for high in &versions[i + 1..] {
+                let (a, b) = (
+                    CatalogVersion::new(format, low),
+                    CatalogVersion::new(format, high),
+                );
+                assert!(a < b, "{format}: {low} must rank below {high}");
+                assert!(b > a, "{format}: {high} must rank above {low}");
+            }
+        }
+    }
+
+    /// #7660: a release ranks above every prerelease in the catalog, and
+    /// prereleases keep their own order.
+    #[test]
+    fn catalog_ranks_releases_above_prereleases_7660() {
+        for (format, versions) in [
+            (
+                "npm",
+                &[
+                    "1.0.0-rc.1",
+                    "2.0.0-beta.2",
+                    "2.0.0-beta.10",
+                    "1.0.0",
+                    "1.10.0",
+                ][..],
+            ),
+            ("cargo", &["0.9.0-alpha", "0.8.9", "0.10.0"]),
+            (
+                "pypi",
+                &[
+                    "1.0.dev1",
+                    "1.0a1",
+                    "1.0rc1",
+                    "2.0b1",
+                    "1.0",
+                    "1.0.post1",
+                    "1.1",
+                ],
+            ),
+            ("nuget", &["2.0.0-BETA", "2.0.0-rc", "1.9", "1.10.0.1"]),
+            ("maven", &["2.0-beta1", "2.0-rc1", "1.0", "2.0", "2.0.1"]),
+            ("gradle", &["3.0.0-M1", "3.0.0-SNAPSHOT", "2.9.0.Final"]),
+            ("helm", &["3.0.0-rc.1", "2.0.0", "v2.1.0"]),
+            (
+                "go",
+                &["v0.0.0-20240101000000-abcdef123456", "v1.0.0", "v1.1.0"],
+            ),
+            ("conda", &["2.0.0a1", "2.0.0rc1", "1.1.1a", "1.2.0"]),
+            ("rubygems", &["2.0.0.beta1", "1.9.0", "1.10.0"]),
+            ("generic", &["3.0-rc1", "2.0", "2.1"]),
+        ] {
+            assert_catalog_order(format, versions);
+        }
+    }
+
+    /// #7660: distribution revisions are no prereleases, and a commit hash is
+    /// not taken for one.
+    #[test]
+    fn catalog_keeps_revisions_above_their_version_7660() {
+        assert_catalog_order(
+            "debian",
+            &["1.0~rc1-1", "1.0", "1.0-1", "1.0-1ubuntu1", "1:0.5-1"],
+        );
+        assert_catalog_order("rpm", &["1.0~rc1-1", "1.0", "1.0-1", "1.0-2", "1.1-1"]);
+        assert_catalog_order("alpine", &["1.3.0_rc1-r0", "1.2.3-r0", "1.2.3-r1"]);
+        for hash in ["deadbeef", "b1946ac92492d2347c6235b4d2611184", "a1b2c3d"] {
+            for semantics in [VersionSemantics::Generic, VersionSemantics::Maven] {
+                assert!(!names_a_prerelease(semantics, hash), "{hash}");
+            }
+        }
+    }
+
+    /// #7676: which container tags count as versions.
+    #[test]
+    fn version_like_tags_7676() {
+        for tag in [
+            "1",
+            "v2",
+            "12",
+            "347",
+            "2.1",
+            "v2.1",
+            "V2.1",
+            "2.1.0",
+            "0.9",
+            "10.0.19041.1",
+            "24.04",
+            "2024.1",
+            "2024.1.3",
+            "2.1.0-alpine",
+            "2.1.0-rc1",
+            "1.2.3_build4",
+            "3.12-slim-bookworm",
+        ] {
+            assert!(parse_version_tag(tag).is_some(), "{tag} is a version");
+        }
+        for tag in [
+            "",
+            "v",
+            "latest",
+            "main",
+            "r7",
+            "sha-abc",
+            "pr-12",
+            "stable",
+            "2024",
+            "20240101",
+            "20240101.1",
+            "2024-01-01",
+            "2024.01.31",
+            "31.12.2024",
+            "2024.01.31-1",
+            "1234567",
+            "1234567890123456789012345678901234567890",
+            "16-alpine",
+            "01.2",
+            "1.2.3.4.5",
+            "1.x",
+            "1..2",
+            "2.1.",
+            "2.1-",
+            "2.1.0rc1",
+            "release-2.1.0",
+            "vv2.1",
+            "1a2b3c4",
+        ] {
+            assert!(parse_version_tag(tag).is_none(), "{tag} is no version");
+        }
+    }
+
+    /// #7676: version tags by number above all others, whatever was pushed
+    /// last; the other tags by push time, or by text where there is none.
+    #[test]
+    fn catalog_orders_container_tags_7676() {
+        for format in ["docker", "podman", "buildx", "oras", "wasm_oci", "helm_oci"] {
+            assert_catalog_order(
+                format,
+                &[
+                    "20240101",
+                    "latest",
+                    "sha-abc",
+                    "4.0.0-rc1",
+                    "1",
+                    "v2.1",
+                    "2.1.1-alpine",
+                    "2.1.1",
+                    "2.9.9",
+                    "3",
+                    "3.0.0",
+                    "3.1-alpine",
+                    "3.1",
+                    "3.1.0",
+                ],
+            );
+        }
+        let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0);
+        let tag = |t: &str, secs| CatalogVersion::new("docker", t).pushed_at(at(secs));
+        assert!(tag("latest", 2) > tag("sha-abc", 1));
+        assert!(tag("sha-abc", 2) > tag("latest", 1));
+        assert!(tag("2.1.0", 1) > tag("latest", 2));
+        assert!(tag("3.0.0", 1) > tag("2.9.9", 2));
+        // No other format goes by the time of the push.
+        for format in ["generic", "maven", "rpm", "conda", "npm"] {
+            let old = CatalogVersion::new(format, "1.0.0").pushed_at(at(2));
+            assert!(old < CatalogVersion::new(format, "2.0.0"), "{format}");
+        }
+    }
+
+    /// The version list is sorted with this order, so it must be total: the
+    /// standard sort may panic otherwise.
+    #[test]
+    fn catalog_order_is_total_7660() {
+        let corpus = [
+            "1",
+            "1.0",
+            "1.0.0",
+            "v1.0.0",
+            "1.0.0-rc.1",
+            "1.0.0-1",
+            "1.0rc1",
+            "1.0-SNAPSHOT",
+            "1.0.0+b1",
+            "1.0.0+b2",
+            "1:1.0-1",
+            "1.0~rc1",
+            "1.0-1",
+            "2024d",
+            "latest",
+            "main",
+            "",
+            "1.0.0.Final",
+            "2.0.0-M1",
+            "10.0",
+        ];
+        for format in [
+            "npm", "pypi", "nuget", "debian", "rpm", "maven", "conda", "go", "generic", "docker",
+        ] {
+            let v: Vec<CatalogVersion> = corpus
+                .iter()
+                .map(|c| CatalogVersion::new(format, c))
+                .collect();
+            for a in &v {
+                for b in &v {
+                    assert_eq!(a.cmp(b), b.cmp(a).reverse());
+                    for c in &v {
+                        if a <= b && b <= c {
+                            assert!(
+                                a <= c,
+                                "{format}: {} <= {} <= {}",
+                                a.version,
+                                b.version,
+                                c.version
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// A rule target written short (`< 2.0`, `< 2`, `< v2.0.0`) is still
     /// compared by SemVer precedence: a pre-release of 2.0.0 is below it.

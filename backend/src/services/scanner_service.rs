@@ -1451,6 +1451,13 @@ pub(crate) fn resolve_prepared_action(prepared_id: Option<Uuid>) -> PreparedScan
     }
 }
 
+/// What a placeholder `scan_results` row records about its artifact.
+struct PlaceholderTarget {
+    repository_id: Uuid,
+    checksum_sha256: String,
+    oci_identity: Option<&'static str>,
+}
+
 /// Truncate a hex checksum string to its first 8 characters (or fewer if
 /// the input is shorter) for use in human-readable log messages.
 ///
@@ -11197,45 +11204,9 @@ impl ScannerService {
         force: bool,
         bypass_dedup: bool,
     ) -> Result<Vec<(String, Uuid)>> {
-        let artifact = sqlx::query!(
-            r#"
-            SELECT repository_id, checksum_sha256
-            FROM artifacts
-            WHERE id = $1 AND is_deleted = false
-            "#,
-            artifact_id,
-        )
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let Some(artifact) = artifact else {
+        let Some(target) = self.placeholder_target(artifact_id, force).await? else {
             return Ok(vec![]);
         };
-
-        if !force
-            && !self
-                .scan_config_service
-                .is_scan_enabled(artifact.repository_id)
-                .await?
-        {
-            return Ok(vec![]);
-        }
-
-        // Without the body: an archive this takes for an image only gets a row
-        // of its own, which the scan then settles.
-        let row: Option<(String, String, String, String)> = sqlx::query_as(
-            "SELECT a.path, a.content_type, a.storage_key, r.format::text \
-                 FROM artifacts a JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
-        )
-        .bind(artifact_id)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-        let Some((path, content_type, storage_key, format)) = row else {
-            return Ok(vec![]);
-        };
-        let oci_identity = oci_scan_identity(&path, &content_type, &storage_key, &format, None);
 
         // #1373: short-circuit when this artifact already has a completed
         // scan for the same bytes + scan_type. Without this check, every
@@ -11261,9 +11232,9 @@ impl ScannerService {
                     .scan_result_service
                     .create_scan_result_with_checksum(
                         artifact_id,
-                        artifact.repository_id,
+                        target.repository_id,
                         scanner.scan_type(),
-                        Some(&artifact.checksum_sha256),
+                        Some(&target.checksum_sha256),
                     )
                     .await?;
                 prepared.push((scanner.scan_type().to_string(), row.id));
@@ -11282,18 +11253,166 @@ impl ScannerService {
                 .scan_result_service
                 .prepare_scan_placeholder(
                     artifact_id,
-                    artifact.repository_id,
-                    &artifact.checksum_sha256,
+                    target.repository_id,
+                    &target.checksum_sha256,
                     scanner.scan_type(),
                     DEDUP_TTL_DAYS,
                     ZERO_FINDINGS_DEDUP_TTL_DAYS,
-                    oci_identity,
+                    target.oci_identity,
                 )
                 .await?;
             prepared.push((scanner.scan_type().to_string(), id));
         }
 
         Ok(prepared)
+    }
+
+    /// What a placeholder row for `artifact_id` records. `None` when the
+    /// artifact is missing or deleted, or when scanning is disabled for its
+    /// repository and `force` is false.
+    async fn placeholder_target(
+        &self,
+        artifact_id: Uuid,
+        force: bool,
+    ) -> Result<Option<PlaceholderTarget>> {
+        let artifact = sqlx::query!(
+            r#"
+            SELECT repository_id, checksum_sha256
+            FROM artifacts
+            WHERE id = $1 AND is_deleted = false
+            "#,
+            artifact_id,
+        )
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        let Some(artifact) = artifact else {
+            return Ok(None);
+        };
+
+        if !force
+            && !self
+                .scan_config_service
+                .is_scan_enabled(artifact.repository_id)
+                .await?
+        {
+            return Ok(None);
+        }
+
+        // Without the body: an archive this takes for an image only gets a row
+        // of its own, which the scan then settles.
+        let row: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT a.path, a.content_type, a.storage_key, r.format::text \
+                 FROM artifacts a JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let Some((path, content_type, storage_key, format)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(PlaceholderTarget {
+            repository_id: artifact.repository_id,
+            checksum_sha256: artifact.checksum_sha256,
+            oci_identity: oci_scan_identity(&path, &content_type, &storage_key, &format, None),
+        }))
+    }
+
+    /// Queue a scan of one artifact that was asked for by hand, together with
+    /// its placeholder rows, and return `(queued, rows)`.
+    ///
+    /// The job and its rows commit in one transaction that holds the job row
+    /// (#7663), so every row inserted here is named by a job that will settle
+    /// it, whichever replica the requests reach and wherever one is cut off:
+    ///
+    /// - a job for the artifact is running: nothing is inserted, `queued` is
+    ///   false and `rows` are the running job's;
+    /// - a job is pending: this request joins it. Its rows that still wait for
+    ///   their scan stay, so the ids handed to the first caller stay valid and
+    ///   none is dropped from the job. A request that forces a scan makes the
+    ///   job forced;
+    /// - otherwise a job is queued with a row per scanner, as
+    ///   [`Self::prepare_artifact_scan`] chooses them.
+    ///
+    /// No scan row is ever deleted or replaced, so a recorded failure or
+    /// finding keeps counting for the policies until a scan supersedes it.
+    pub async fn queue_artifact_scan(
+        &self,
+        artifact_id: Uuid,
+        bypass_dedup: bool,
+    ) -> Result<(bool, Vec<(String, Uuid)>)> {
+        use crate::services::scan_queue::{enqueue_signal, ScanQueue, PRIORITY_HOSTED};
+
+        let Some(target) = self.placeholder_target(artifact_id, true).await? else {
+            return Err(AppError::NotFound("Artifact not found".to_string()));
+        };
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let Some(job) =
+            ScanQueue::open_hosted_artifact(&mut tx, artifact_id, bypass_dedup, PRIORITY_HOSTED)
+                .await?
+        else {
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            let running = ScanQueue::new(self.db.clone())
+                .hosted_prepared(artifact_id)
+                .await?;
+            return Ok((false, running.into_iter().collect()));
+        };
+
+        let named: Vec<Uuid> = job.prepared.into_values().collect();
+        let mut prepared = if named.is_empty() {
+            Vec::new()
+        } else {
+            ScanResultService::waiting_placeholders_on(&mut tx, artifact_id, &named).await?
+        };
+        for scanner in &self.scanners {
+            let scan_type = scanner.scan_type();
+            if prepared.iter().any(|(t, _)| t == scan_type) {
+                continue;
+            }
+            let id = if job.bypass_dedup {
+                ScanResultService::insert_scan_placeholder_on(
+                    &mut tx,
+                    artifact_id,
+                    target.repository_id,
+                    &target.checksum_sha256,
+                    scan_type,
+                )
+                .await?
+            } else {
+                ScanResultService::prepare_scan_placeholder_on(
+                    &mut tx,
+                    artifact_id,
+                    target.repository_id,
+                    &target.checksum_sha256,
+                    scan_type,
+                    DEDUP_TTL_DAYS,
+                    ZERO_FINDINGS_DEDUP_TTL_DAYS,
+                    target.oci_identity,
+                )
+                .await?
+                .0
+            };
+            prepared.push((scan_type.to_string(), id));
+        }
+
+        let map = serde_json::to_value(prepared_pairs_to_map(prepared.clone())).map_err(|e| {
+            AppError::Internal(format!("could not encode the prepared scan map: {e}"))
+        })?;
+        ScanQueue::set_hosted_prepared(&mut tx, job.id, &map).await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        // Wake an in-process worker now rather than at its next tick.
+        enqueue_signal().notify_one();
+        Ok((true, prepared))
     }
 
     /// Scan a single artifact using pre-allocated scan_result row IDs.

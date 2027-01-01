@@ -84,6 +84,9 @@ pub struct RepositoryStorageBreakdown {
     pub repository_key: String,
     pub repository_name: String,
     pub format: String,
+    /// Stored artifacts without the proxy cache. The manifests a Remote
+    /// container repository caches also have `artifacts` rows; they count in
+    /// `proxy_artifact_count` only (#7697).
     pub artifact_count: i64,
     /// Stored bytes without the proxy cache: `hosted_bytes + oci_bytes` of
     /// `repository_usage_ledger`, so that this and `proxy_storage_bytes` add up
@@ -142,6 +145,8 @@ pub struct StaleArtifact {
 /// a measurement correction, not real growth.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct GrowthSummary {
+    /// Start of the requested range, or the date of the oldest snapshot in it
+    /// when none is older: growth is then measured from that one (#7703).
     pub period_start: NaiveDate,
     pub period_end: NaiveDate,
     pub storage_bytes_start: i64,
@@ -243,7 +248,9 @@ impl AnalyticsService {
                  WHERE a2.repository_id = r.id)
             FROM repositories r
             LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
+            -- Without a Remote's cached manifests: see `get_storage_breakdown`.
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
+                AND NOT (r.repo_type = 'remote' AND a.storage_key LIKE 'oci-manifests/%')
             GROUP BY r.id, l.hosted_bytes, l.oci_bytes
             ON CONFLICT (repository_id, snapshot_date) DO UPDATE SET
                 artifact_count = EXCLUDED.artifact_count,
@@ -368,9 +375,12 @@ impl AnalyticsService {
             -- and the layers are in `oci_blobs` (#4483, #7602).
             LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
             -- Legacy backfilled `proxy-cache/%` rows describe objects the
-            -- proxy catalog above already counts (#1280).
+            -- proxy catalog above already counts (#1280). So do the
+            -- `oci-manifests/%` rows of a Remote, two per pulled tag; nobody
+            -- uploaded them (#7697).
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
                 AND a.storage_key NOT LIKE 'proxy-cache/%'
+                AND NOT (r.repo_type = 'remote' AND a.storage_key LIKE 'oci-manifests/%')
             GROUP BY r.id, r.key, r.name, r.format, pc.artifact_count, pc.storage_bytes,
                 l.hosted_bytes, l.oci_bytes
             -- Order by the total the UI shows: a remote repository holds all of
@@ -386,6 +396,16 @@ impl AnalyticsService {
     }
 
     /// Get stale artifacts that haven't been downloaded in N days.
+    ///
+    /// In a Remote repository the pulls through the proxy count as well
+    /// (#7671): they are recorded only in `proxy_download_statistics`, by
+    /// digest, or by the upstream path alone when the serve was not cached.
+    /// The path rule is the one of the `no_downloads_days` lifecycle policy
+    /// (#7673). Each lookup is indexed, and other repositories skip both.
+    ///
+    /// Every artifact larger than the last one listed is looked at, so that
+    /// step reads only its newest pulls, and skips the lookup by path when a
+    /// pull by digest already is recent. Only the listed ones are counted.
     pub async fn get_stale_artifacts(
         &self,
         days_threshold: i32,
@@ -400,28 +420,71 @@ impl AnalyticsService {
                 a.path,
                 a.size_bytes,
                 a.created_at,
-                ds_last.last_download as last_downloaded_at,
+                dl.last_download as last_downloaded_at,
                 COALESCE(
-                    EXTRACT(DAY FROM NOW() - ds_last.last_download)::BIGINT,
+                    EXTRACT(DAY FROM NOW() - dl.last_download)::BIGINT,
                     EXTRACT(DAY FROM NOW() - a.created_at)::BIGINT
                 ) as days_since_download,
-                COALESCE(ds_count.cnt, 0)::BIGINT as download_count
+                dl_count.cnt as download_count
             FROM artifacts a
             JOIN repositories r ON r.id = a.repository_id
             LEFT JOIN LATERAL (
-                SELECT MAX(ds.downloaded_at) as last_download
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds_last ON true
+                SELECT MAX(u.downloaded_at) as last_download
+                FROM (
+                    (SELECT ds.downloaded_at
+                     FROM download_statistics ds
+                     WHERE ds.artifact_id = a.id
+                     ORDER BY ds.downloaded_at DESC
+                     LIMIT 1)
+                    UNION ALL
+                    (SELECT pd.downloaded_at
+                     FROM proxy_download_statistics pd
+                     WHERE r.repo_type = 'remote'
+                       AND pd.repository_id = r.id
+                       AND pd.checksum_sha256 = a.checksum_sha256::TEXT
+                     ORDER BY pd.downloaded_at DESC
+                     LIMIT 1)
+                    UNION ALL
+                    SELECT pd.downloaded_at
+                    FROM proxy_download_statistics pd
+                    WHERE r.repo_type = 'remote'
+                      AND pd.repository_id = r.id
+                      AND pd.checksum_sha256 IS NULL
+                      AND pd.path IN (a.path, 'v2/library/' || substr(a.path, 4))
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM proxy_download_statistics recent
+                          WHERE recent.repository_id = r.id
+                            AND recent.checksum_sha256 = a.checksum_sha256::TEXT
+                            AND recent.downloaded_at >= NOW() - make_interval(days => $1)
+                      )
+                ) u
+            ) dl ON true
             LEFT JOIN LATERAL (
                 SELECT COUNT(*) as cnt
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds_count ON true
+                FROM (
+                    SELECT 1
+                    FROM download_statistics ds
+                    WHERE ds.artifact_id = a.id
+                    UNION ALL
+                    SELECT 1
+                    FROM proxy_download_statistics pd
+                    WHERE r.repo_type = 'remote'
+                      AND pd.repository_id = r.id
+                      AND pd.checksum_sha256 = a.checksum_sha256::TEXT
+                    UNION ALL
+                    SELECT 1
+                    FROM proxy_download_statistics pd
+                    WHERE r.repo_type = 'remote'
+                      AND pd.repository_id = r.id
+                      AND pd.checksum_sha256 IS NULL
+                      AND pd.path IN (a.path, 'v2/library/' || substr(a.path, 4))
+                ) u
+            ) dl_count ON true
             WHERE a.is_deleted = false
               AND (
-                  ds_last.last_download IS NULL AND a.created_at < NOW() - make_interval(days => $1)
-                  OR ds_last.last_download < NOW() - make_interval(days => $1)
+                  dl.last_download IS NULL AND a.created_at < NOW() - make_interval(days => $1)
+                  OR dl.last_download < NOW() - make_interval(days => $1)
               )
             ORDER BY a.size_bytes DESC
             LIMIT $2
@@ -458,6 +521,32 @@ impl AnalyticsService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // #7703: an installation younger than the range has no snapshot that
+        // old. A missing measurement is not zero bytes, so compare with the
+        // oldest snapshot there is and report its date.
+        let (start, period_start) = match start {
+            Some(start) => (Some(start), from),
+            None => {
+                let oldest = sqlx::query_as::<_, StorageSnapshot>(
+                    r#"
+                    SELECT snapshot_date, total_repositories, total_artifacts,
+                           total_storage_bytes, total_downloads, total_users,
+                           proxy_artifact_count, proxy_storage_bytes, proxy_download_count
+                    FROM storage_metrics
+                    WHERE snapshot_date <= $1
+                    ORDER BY snapshot_date ASC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(to)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+                let date = oldest.as_ref().map_or(from, |s| s.snapshot_date);
+                (oldest, date)
+            }
+        };
+
         let end = sqlx::query_as::<_, StorageSnapshot>(
             r#"
             SELECT snapshot_date, total_repositories, total_artifacts,
@@ -493,7 +582,7 @@ impl AnalyticsService {
         };
 
         Ok(GrowthSummary {
-            period_start: from,
+            period_start,
             period_end: to,
             storage_bytes_start: start_bytes,
             storage_bytes_end: end_bytes,
@@ -1349,7 +1438,7 @@ mod tests {
             (b.artifact_count, b.storage_bytes, b.proxy_storage_bytes)
         };
         assert_eq!(row(hosted), (2, LAYERS, 0), "two tags of one image");
-        assert_eq!(row(remote), (1, 0, CACHED), "cached layers only");
+        assert_eq!(row(remote), (0, 0, CACHED), "cached objects only");
         assert_eq!(row(plain), (1, PLAIN, 0), "other formats are unchanged");
         let order: Vec<Uuid> = breakdown.iter().map(|b| b.repository_id).collect();
         assert_eq!(order[..3], [plain, hosted, remote], "largest first");
@@ -1371,7 +1460,7 @@ mod tests {
             (s.artifact_count, s.storage_bytes)
         };
         assert_eq!(snapshot(hosted), (2, LAYERS));
-        assert_eq!(snapshot(remote), (1, 0));
+        assert_eq!(snapshot(remote), (0, 0), "no cached manifests (#7697)");
         assert_eq!(snapshot(plain), (1, PLAIN));
     }
 
@@ -1787,5 +1876,196 @@ mod tests {
             .bind(repo_id)
             .execute(&pool)
             .await;
+    }
+    /// #7671: pulls through a Remote are recorded in the proxy history only.
+    /// They keep an image off the stale list, and give its count and age once
+    /// it is stale. A hosted repository is judged by its own history alone.
+    #[tokio::test]
+    async fn stale_artifacts_count_pulls_through_a_remote_7671() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "docker").await;
+        let (hosted, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        for (repo, image, digit) in [
+            (remote, "today", "a"),
+            (remote, "old", "b"),
+            (remote, "uncached", "c"),
+            (remote, "never", "d"),
+            (hosted, "hosted", "e"),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                        content_type, storage_key, created_at) \
+                 VALUES ($1, 'v2/' || $2 || '/manifests/latest', $2, 1, repeat($3, 64), \
+                         'application/octet-stream', 'oci-manifests/sha256:' || repeat($3, 64), \
+                         NOW() - INTERVAL '400 days')",
+            )
+            .bind(repo)
+            .bind(image)
+            .bind(digit)
+            .execute(&pool)
+            .await
+            .expect("insert manifest row");
+        }
+        for (repo, image, digit, days_ago) in [
+            (remote, "today", Some("a"), 0),
+            (remote, "old", Some("b"), 200),
+            (remote, "old", Some("b"), 300),
+            // A serve that was never cached has no digest: matched by path.
+            (remote, "uncached", None, 1),
+            (hosted, "hosted", Some("e"), 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO proxy_download_statistics \
+                 (repository_id, path, checksum_sha256, downloaded_at) \
+                 VALUES ($1, 'v2/library/' || $2 || '/manifests/latest', repeat($3, 64), \
+                         NOW() - make_interval(days => $4::INT))",
+            )
+            .bind(repo)
+            .bind(image)
+            .bind(digit)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("insert proxy pull");
+        }
+
+        let mut stale: Vec<_> = AnalyticsService::new(pool.clone())
+            .get_stale_artifacts(90, 100)
+            .await
+            .expect("stale artifacts")
+            .into_iter()
+            .map(|a| (a.name, a.download_count, a.days_since_download))
+            .collect();
+        stale.sort();
+        assert_eq!(
+            stale,
+            [
+                ("hosted".to_string(), 0, 400),
+                ("never".to_string(), 0, 400),
+                ("old".to_string(), 2, 200),
+            ]
+        );
+    }
+    /// #7697: a tag pulled through a Remote has two `artifacts` rows (tag and
+    /// digest) besides its cache entries. It is cached, not uploaded: it
+    /// counts in the proxy column only and sets no last upload.
+    #[tokio::test]
+    async fn breakdown_counts_a_cached_manifest_once_7697() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "docker").await;
+        let (hosted, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        for repo in [remote, hosted] {
+            for reference in ["latest", "sha256:7697"] {
+                sqlx::query(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                                            checksum_sha256, content_type, storage_key) \
+                     VALUES ($1, 'v2/app/manifests/' || $2, 'app:' || $2, 10, repeat('a', 64), \
+                             'application/octet-stream', 'oci-manifests/sha256:7697')",
+                )
+                .bind(repo)
+                .bind(reference)
+                .execute(&pool)
+                .await
+                .expect("insert manifest row");
+            }
+        }
+        for object in ["manifests/latest", "manifests/sha256:1", "blobs/sha256:2"] {
+            sqlx::query(
+                "INSERT INTO proxy_cache_artifacts \
+                 (repository_id, path, storage_key, metadata_key, size_bytes) \
+                 VALUES ($1, 'v2/app/' || $2, \
+                         'proxy-cache/' || $1::TEXT || '/' || $2 || '/__content__', \
+                         'proxy-cache/' || $1::TEXT || '/' || $2 || '/__meta__', 10)",
+            )
+            .bind(remote)
+            .bind(object)
+            .execute(&pool)
+            .await
+            .expect("insert cached object");
+        }
+
+        let breakdown = AnalyticsService::new(pool.clone())
+            .get_storage_breakdown()
+            .await
+            .expect("breakdown");
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![remote, hosted])
+            .execute(&pool)
+            .await;
+        let row = |id: Uuid| {
+            let b = breakdown.iter().find(|b| b.repository_id == id).unwrap();
+            (
+                b.artifact_count,
+                b.proxy_artifact_count,
+                b.last_upload_at.is_some(),
+            )
+        };
+        assert_eq!(row(remote), (0, 3, false), "cached only, never uploaded");
+        assert_eq!(row(hosted), (2, 0, true), "pushed manifests still count");
+    }
+    /// #7703: without a snapshot as old as the range, growth is measured from
+    /// the oldest one in it, not from zero.
+    #[tokio::test]
+    async fn growth_is_measured_from_the_oldest_snapshot_7703() {
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        let service = AnalyticsService::new(pool.clone());
+        let to = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
+        let day = |days_ago: i64| to - chrono::Duration::days(days_ago);
+        let from = day(30);
+        let seed = |days_ago: i64, bytes: i64, artifacts: i64| {
+            let (pool, date) = (pool.clone(), day(days_ago));
+            async move {
+                sqlx::query(
+                    "INSERT INTO storage_metrics \
+                     (snapshot_date, total_storage_bytes, total_artifacts, total_downloads) \
+                     VALUES ($1, $2, $3, $3)",
+                )
+                .bind(date)
+                .bind(bytes)
+                .bind(artifacts)
+                .execute(&pool)
+                .await
+                .expect("seed snapshot");
+            }
+        };
+        let growth = || async {
+            let g = service.get_growth_summary(from, to).await.expect("growth");
+            assert_eq!(g.period_end, to);
+            assert_eq!(g.downloads_in_period, g.artifacts_added);
+            (
+                g.period_start,
+                g.storage_growth_bytes,
+                g.storage_growth_percent,
+                g.artifacts_added,
+            )
+        };
+        sqlx::query("DELETE FROM storage_metrics")
+            .execute(&pool)
+            .await
+            .expect("start without snapshots");
+
+        assert_eq!(growth().await, (from, 0, 0.0, 0), "no snapshot");
+        seed(0, 300, 30).await;
+        assert_eq!(growth().await, (to, 0, 0.0, 0), "one snapshot");
+        seed(5, 200, 20).await;
+        assert_eq!(growth().await, (day(5), 100, 50.0, 10), "a young instance");
+        seed(40, 100, 10).await;
+        assert_eq!(growth().await, (from, 200, 200.0, 20), "an old baseline");
+        sqlx::query("UPDATE storage_metrics SET total_storage_bytes = 0 WHERE snapshot_date = $1")
+            .bind(day(40))
+            .execute(&pool)
+            .await
+            .expect("empty baseline");
+        assert_eq!(growth().await, (from, 300, 100.0, 20), "a real zero");
     }
 }

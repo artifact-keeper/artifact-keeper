@@ -82,6 +82,14 @@ enum PaginationEnd {
 // error pages or stack traces.
 const DT_ERROR_BODY_PREVIEW_LEN: usize = 500;
 
+/// Parse a project id before it goes into a request path. Anything but a UUID
+/// (`../`, `?`) could name another path of the Dependency-Track API, and the
+/// request carries the server's API key.
+fn parse_project_uuid(project_uuid: &str) -> Result<uuid::Uuid> {
+    uuid::Uuid::parse_str(project_uuid)
+        .map_err(|_| AppError::Validation(format!("Invalid project UUID: {}", project_uuid)))
+}
+
 /// Classify a `reqwest` transport-layer failure (connect refused, TLS handshake,
 /// DNS resolution, timeout) as `ServiceUnavailable`. These errors mean the DT
 /// instance is unreachable, distinct from "DT replied with non-2xx" which is a
@@ -1233,6 +1241,7 @@ impl DependencyTrackService {
 
     /// Get vulnerability findings for a project
     pub async fn get_findings(&self, project_uuid: &str) -> Result<Vec<DtFinding>> {
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let base_url = format!(
             "{}/api/v1/finding/project/{}",
             self.config.base_url, project_uuid
@@ -1250,6 +1259,7 @@ impl DependencyTrackService {
         &self,
         project_uuid: &str,
     ) -> Result<Vec<DtPolicyViolation>> {
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let base_url = format!(
             "{}/api/v1/violation/project/{}",
             self.config.base_url, project_uuid
@@ -1267,6 +1277,7 @@ impl DependencyTrackService {
 
     /// Delete a project
     pub async fn delete_project(&self, project_uuid: &str) -> Result<()> {
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let url = format!("{}/api/v1/project/{}", self.config.base_url, project_uuid);
 
         let response: reqwest::Response = self
@@ -1293,6 +1304,7 @@ impl DependencyTrackService {
 
     /// Get current metrics for a project
     pub async fn get_project_metrics(&self, project_uuid: &str) -> Result<DtProjectMetrics> {
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let url = format!(
             "{}/api/v1/metrics/project/{}/current",
             self.config.base_url, project_uuid
@@ -1331,9 +1343,7 @@ impl DependencyTrackService {
         project_uuid: &str,
         days: u32,
     ) -> Result<Vec<DtProjectMetrics>> {
-        // Validate project_uuid is a proper UUID to prevent SSRF via path manipulation
-        uuid::Uuid::parse_str(project_uuid)
-            .map_err(|_| AppError::Validation(format!("Invalid project UUID: {}", project_uuid)))?;
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let url = format!(
             "{}/api/v1/metrics/project/{}/days/{}",
             self.config.base_url, project_uuid, days
@@ -1399,6 +1409,7 @@ impl DependencyTrackService {
 
     /// Refresh metrics for a project (fire-and-forget)
     pub async fn refresh_project_metrics(&self, project_uuid: &str) -> Result<()> {
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let url = format!(
             "{}/api/v1/metrics/project/{}/refresh",
             self.config.base_url, project_uuid
@@ -1495,6 +1506,7 @@ impl DependencyTrackService {
 
     /// Get components for a project
     pub async fn get_components(&self, project_uuid: &str) -> Result<Vec<DtComponentFull>> {
+        let project_uuid = parse_project_uuid(project_uuid)?;
         let base_url = format!(
             "{}/api/v1/component/project/{}",
             self.config.base_url, project_uuid
@@ -2507,6 +2519,9 @@ mod tests {
 
     const TEST_PAGE_SIZE: u32 = 2;
 
+    /// Project id of the mock Dependency-Track routes below.
+    const TEST_PROJECT: &str = "a1b2c3d4-0000-4000-8000-000000000001";
+
     fn make_service(base_url: &str) -> DependencyTrackService {
         DependencyTrackService {
             client: Client::new(),
@@ -2572,7 +2587,9 @@ mod tests {
             }
 
             Mock::given(method("GET"))
-                .and(path("/api/v1/finding/project/abc-123"))
+                .and(path(
+                    "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+                ))
                 .and(query_param("pageNumber", "1"))
                 .and(query_param("pageSize", "500"))
                 .and(header("X-Api-Key", "test-key"))
@@ -2584,7 +2601,7 @@ mod tests {
             let mut svc = make_service(&server.uri());
             svc.page_size = DT_PAGE_SIZE;
             let findings = svc
-                .get_findings("abc-123")
+                .get_findings(TEST_PROJECT)
                 .await
                 .unwrap_or_else(|err| panic!("expected {count} findings: {err}"));
 
@@ -2609,9 +2626,12 @@ mod tests {
             std::net::TcpListener::bind((dtrack.address().ip(), 0)).expect("bind other origin");
         let other = MockServer::builder().listener(listener).start().await;
         for (from, to) in [
-            ("/api/v1/project/moved", format!("{}/collect", other.uri())),
             (
-                "/api/v1/project/renamed",
+                "/api/v1/project/a1b2c3d4-0000-4000-8000-000000000001",
+                format!("{}/collect", other.uri()),
+            ),
+            (
+                "/api/v1/project/a1b2c3d4-0000-4000-8000-000000000002",
                 "/api/v1/project/current".to_string(),
             ),
         ] {
@@ -2638,8 +2658,10 @@ mod tests {
         })
         .expect("service");
 
-        let moved = svc.delete_project("moved").await;
-        let renamed = svc.delete_project("renamed").await;
+        let moved = svc.delete_project(TEST_PROJECT).await;
+        let renamed = svc
+            .delete_project("a1b2c3d4-0000-4000-8000-000000000002")
+            .await;
 
         let at_other = other.received_requests().await.unwrap_or_default();
         assert!(
@@ -2664,7 +2686,9 @@ mod tests {
 
         // DT 5.x reports the exact total and sends only the requested page.
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .and(query_param("pageNumber", "1"))
             .and(query_param("pageSize", "2"))
             .and(header("X-Api-Key", "test-key"))
@@ -2683,7 +2707,9 @@ mod tests {
 
         // Page 2: 1 item (< DT_PAGE_SIZE, so early termination — no page 3)
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .and(query_param("pageNumber", "2"))
             .and(header("X-Api-Key", "test-key"))
             .and(query_param("pageSize", "2"))
@@ -2695,7 +2721,7 @@ mod tests {
             .await;
 
         let svc = make_service(&server.uri());
-        let findings = svc.get_findings("abc-123").await.unwrap();
+        let findings = svc.get_findings(TEST_PROJECT).await.unwrap();
 
         assert_eq!(findings.len(), 3);
         assert_eq!(findings[0].vulnerability.severity, "HIGH");
@@ -2718,7 +2744,9 @@ mod tests {
                 .map(|severity| make_finding(severity, false))
                 .collect();
             Mock::given(method("GET"))
-                .and(path("/api/v1/finding/project/abc-123"))
+                .and(path(
+                    "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+                ))
                 .and(query_param("pageNumber", page))
                 .and(query_param("pageSize", "2"))
                 .and(header("X-Api-Key", "test-key"))
@@ -2734,7 +2762,7 @@ mod tests {
         }
 
         let svc = make_service(&server.uri());
-        let findings = svc.get_findings("abc-123").await.unwrap();
+        let findings = svc.get_findings(TEST_PROJECT).await.unwrap();
         let severities: Vec<_> = findings
             .iter()
             .map(|finding| finding.vulnerability.severity.as_str())
@@ -2796,7 +2824,7 @@ mod tests {
         // The preview limit falls within the first non-ASCII character.
         let body = format!("{}é", "x".repeat(DT_ERROR_BODY_PREVIEW_LEN - 1));
         for status in [401, 403, 404, 429, 500] {
-            let project = format!("fixture-{status}");
+            let project = format!("a1b2c3d4-0000-4000-8000-000000000{status}");
             Mock::given(method("GET"))
                 .and(path(format!("/api/v1/finding/project/{project}")))
                 .and(header("X-Api-Key", "test-key"))
@@ -2869,7 +2897,9 @@ mod tests {
 
         // Page 1: returns full page (TEST_PAGE_SIZE=2 items) to trigger page 2
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .and(query_param("pageNumber", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(vec![
                 make_finding("HIGH", false),
@@ -2881,7 +2911,9 @@ mod tests {
 
         // Page 2 fails with 500
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .and(query_param("pageNumber", "2"))
             .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
             .expect(1)
@@ -2889,7 +2921,7 @@ mod tests {
             .await;
 
         let svc = make_service(&server.uri());
-        let result = svc.get_findings("abc-123").await;
+        let result = svc.get_findings(TEST_PROJECT).await;
 
         // Must return error, not partial data
         assert!(result.is_err());
@@ -2906,8 +2938,11 @@ mod tests {
         let malformed = format!("{}é", " ".repeat(DT_ERROR_BODY_PREVIEW_LEN - 1));
 
         for (project, body) in [
-            ("malformed", malformed.as_str()),
-            ("wrong-shape", r#"{"error": "unexpected format"}"#),
+            (TEST_PROJECT, malformed.as_str()),
+            (
+                "a1b2c3d4-0000-4000-8000-000000000002",
+                r#"{"error": "unexpected format"}"#,
+            ),
         ] {
             Mock::given(method("GET"))
                 .and(path(format!("/api/v1/finding/project/{project}")))
@@ -2932,7 +2967,9 @@ mod tests {
     async fn test_get_findings_request_timeout_is_service_unavailable() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
             .mount(&server)
             .await;
@@ -2942,8 +2979,35 @@ mod tests {
             .timeout(Duration::from_millis(100))
             .build()
             .unwrap();
-        let err = svc.get_findings("abc-123").await.unwrap_err();
+        let err = svc.get_findings(TEST_PROJECT).await.unwrap_err();
         assert_is_service_unavailable(&err);
+    }
+
+    /// A project id that is not a UUID never reaches the Dependency-Track
+    /// host, where `../` or `?` in it would select another path.
+    #[tokio::test]
+    async fn test_project_calls_refuse_an_id_that_is_not_a_uuid() {
+        let server = MockServer::start().await;
+        let svc = make_service(&server.uri());
+
+        for id in ["../../user", "x?y=z", "abc-123", ""] {
+            let errors = [
+                svc.get_findings(id).await.err(),
+                svc.get_policy_violations(id).await.err(),
+                svc.get_components(id).await.err(),
+                svc.get_project_metrics(id).await.err(),
+                svc.get_project_metrics_history(id, 30).await.err(),
+                svc.refresh_project_metrics(id).await.err(),
+                svc.delete_project(id).await.err(),
+            ];
+            for (call, err) in errors.iter().enumerate() {
+                assert!(
+                    matches!(err, Some(AppError::Validation(_))),
+                    "call {call} with {id:?}: {err:?}"
+                );
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2951,7 +3015,9 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path("/api/v1/violation/project/proj-1"))
+            .and(path(
+                "/api/v1/violation/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .and(query_param("pageNumber", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<DtPolicyViolation>::new()))
             .expect(1)
@@ -2959,7 +3025,7 @@ mod tests {
             .await;
 
         let svc = make_service(&server.uri());
-        let violations = svc.get_policy_violations("proj-1").await.unwrap();
+        let violations = svc.get_policy_violations(TEST_PROJECT).await.unwrap();
         assert!(violations.is_empty());
     }
 
@@ -2968,7 +3034,9 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path("/api/v1/component/project/proj-1"))
+            .and(path(
+                "/api/v1/component/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .and(query_param("pageNumber", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(Vec::<DtComponentFull>::new()))
             .expect(1)
@@ -2976,7 +3044,7 @@ mod tests {
             .await;
 
         let svc = make_service(&server.uri());
-        let components = svc.get_components("proj-1").await.unwrap();
+        let components = svc.get_components(TEST_PROJECT).await.unwrap();
         assert!(components.is_empty());
     }
 
@@ -3024,7 +3092,9 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .respond_with(
                 ResponseTemplate::new(401).set_body_string("The supplied credentials are invalid."),
             )
@@ -3032,7 +3102,7 @@ mod tests {
             .await;
 
         let svc = make_service(&server.uri());
-        let result = svc.get_findings("abc-123").await;
+        let result = svc.get_findings(TEST_PROJECT).await;
 
         let err = result.expect_err("DT 401 must produce an error, not Ok(empty)");
         assert_is_bad_gateway(&err);
@@ -3062,14 +3132,16 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path("/api/v1/component/project/abc-123"))
+            .and(path(
+                "/api/v1/component/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .respond_with(ResponseTemplate::new(403).set_body_string("Insufficient permissions"))
             .mount(&server)
             .await;
 
         let svc = make_service(&server.uri());
         let err = svc
-            .get_components("abc-123")
+            .get_components(TEST_PROJECT)
             .await
             .expect_err("DT 403 must produce an error");
         assert_is_bad_gateway(&err);
@@ -3269,7 +3341,7 @@ mod tests {
         let svc = make_service("http://127.0.0.1:1");
 
         let err = svc
-            .get_findings("any-uuid")
+            .get_findings(TEST_PROJECT)
             .await
             .expect_err("transport failure must produce an error");
         assert_is_service_unavailable(&err);
@@ -3292,7 +3364,9 @@ mod tests {
         let server = MockServer::start().await;
 
         Mock::given(method("GET"))
-            .and(path("/api/v1/finding/project/abc-123"))
+            .and(path(
+                "/api/v1/finding/project/a1b2c3d4-0000-4000-8000-000000000001",
+            ))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_string("<html><body>503 Backend Down</body></html>")
@@ -3303,7 +3377,7 @@ mod tests {
 
         let svc = make_service(&server.uri());
         let err = svc
-            .get_findings("abc-123")
+            .get_findings(TEST_PROJECT)
             .await
             .expect_err("unparseable upstream response must produce an error");
         assert_is_bad_gateway(&err);

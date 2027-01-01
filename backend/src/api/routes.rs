@@ -97,10 +97,6 @@ pub fn create_router(state: SharedState) -> Router {
 
     // All native-protocol format handlers share the repo visibility
     // middleware: anonymous users can only access public repositories.
-    //
-    // The upload body limit is read from config (MAX_UPLOAD_SIZE env var,
-    // default 10 GB). A value of 0 disables the limit entirely.
-    let upload_limit = state.config.max_upload_size_bytes;
 
     let wasm_proxy_routes = if state.config.plugins_enabled {
         Router::new().nest("/ext", handlers::wasm_proxy::router())
@@ -274,7 +270,7 @@ pub fn create_router(state: SharedState) -> Router {
         // The visibility middleware refuses an anonymous write before its
         // body is read, but a few protocol POSTs are anonymous reads of a
         // public repository (npm audit, the BSR read RPCs, the LFS batch,
-        // ...) and share the format routes' upload-sized limits. Inside the
+        // ...), some under a larger limit of their own. Inside the
         // visibility layer, which records the caller, a request without a
         // credential is held to the control limit (GHSA-4qv6-f2v2-mx56).
         .layer(middleware::from_fn_with_state(
@@ -293,10 +289,12 @@ pub fn create_router(state: SharedState) -> Router {
             repo_visibility_middleware,
         ));
 
-    // Apply the configurable upload body limit to all format handler routes.
-    // Handlers that need a different limit (e.g. OCI, incus, Git LFS,
-    // protobuf) keep their own per-router layer which takes precedence.
-    let format_routes = format_routes.layer(upload_body_limit(upload_limit));
+    // No upload-sized limit is layered here: the format routes also carry
+    // logins, locks, tags and other small documents. A handler that receives
+    // artifact bytes takes `UploadBody` or `UploadMultipart`, which apply
+    // `MAX_UPLOAD_SIZE` themselves, or streams `Body` under its own cap; a
+    // plain `Bytes`, `Json` or `Multipart` gets the control-route default
+    // below unless its route declares a limit.
 
     // Swagger UI and the OpenAPI document are unauthenticated and together
     // publish the whole API surface map, so they are strictly opt-in (#3489).
@@ -391,11 +389,11 @@ pub fn create_router(state: SharedState) -> Router {
     // unless the operator raises it. This used to be
     // `DefaultBodyLimit::disable()`, so any route that set no limit (the
     // unauthenticated `/api/v1/auth` routes among them) buffered a body of
-    // any size. The artifact transfer surfaces declare their own, larger
-    // limit on their routers (the format routes above, `/v2`, and the
-    // `/repositories`, `/uploads` and plugin-install nests in
-    // `api_v1_routes`); an inner `DefaultBodyLimit` overrides this one, so a
-    // new route gets the small default unless it asks for more.
+    // any size. Artifact bytes are received through extractors that apply
+    // `MAX_UPLOAD_SIZE` themselves (`handlers::upload_body`), or on a router
+    // with a larger limit of its own (`/v2`, `/uploads`, plugin install); an
+    // inner `DefaultBodyLimit` overrides this one, so a new route gets the
+    // small default unless it asks for more.
     router = router.layer(DefaultBodyLimit::max(control_body_limit_from_env()));
 
     // Quota refusals in the route's native envelope (OCI on `/v2`, npm's
@@ -921,8 +919,9 @@ pub(crate) const CONTROL_BODY_LIMIT_ENV: &str = "CONTROL_BODY_LIMIT_BYTES";
 
 /// Default request-body limit of every route that does not declare one of
 /// its own: the management API's JSON, form and small binary bodies.
-/// Artifact transfer surfaces (the format routes, `/v2`, the
-/// `/api/v1/repositories` artifact API, `/api/v1/uploads`, plugin install)
+/// Handlers that receive artifact bytes (`handlers::upload_body`'s
+/// `UploadBody` and `UploadMultipart`, and those that stream `Body`) apply
+/// `MAX_UPLOAD_SIZE` instead; `/v2`, `/api/v1/uploads` and plugin install
 /// declare their own larger limit.
 pub(crate) const DEFAULT_CONTROL_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
@@ -943,7 +942,7 @@ pub(crate) fn control_body_limit_bytes(raw: Option<&str>) -> usize {
 
 /// The body limit of an artifact transfer surface: `MAX_UPLOAD_SIZE`, where
 /// `0` means no limit.
-fn upload_body_limit(upload_limit: u64) -> DefaultBodyLimit {
+pub(crate) fn upload_body_limit(upload_limit: u64) -> DefaultBodyLimit {
     match usize::try_from(upload_limit) {
         Ok(0) | Err(_) => DefaultBodyLimit::disable(),
         Ok(limit) => DefaultBodyLimit::max(limit),
@@ -957,8 +956,8 @@ fn control_body_limit_from_env() -> usize {
 
 /// Cap the body of a request that carries no credential at `limit` bytes,
 /// whatever the route's own limit. Layered inside `optional_auth_middleware`
-/// on the `/api/v1/repositories` nest, whose routes share the artifact
-/// upload limit, on `/api/v1/builds`, whose artifact-list route takes more
+/// on the `/api/v1/repositories` nest, which holds the artifact upload
+/// routes, on `/api/v1/builds`, whose artifact-list route takes more
 /// than the default, and inside `repo_visibility_middleware` on the format
 /// routes: every write there needs a credential, so an anonymous caller has
 /// no use for a larger body (GHSA-4qv6-f2v2-mx56).
@@ -1617,10 +1616,11 @@ fn api_v1_routes(
                     upload_admission.clone(),
                     per_principal_upload_admission,
                 ))
-                .layer(upload_body_limit(upload_limit))
-                // The nest shares the upload limit above, and it is optional
-                // auth: a caller with no credential is held to the control
-                // limit instead (GHSA-4qv6-f2v2-mx56).
+                // No upload-sized limit on the nest: its JSON routes keep the
+                // control-route default, and the artifact uploads apply
+                // `MAX_UPLOAD_SIZE` in their extractor or while streaming.
+                // It is optional auth: a caller with no credential is held to
+                // the control limit on those too (GHSA-4qv6-f2v2-mx56).
                 .layer(middleware::from_fn_with_state(
                     control_body_limit,
                     limit_anonymous_body,
@@ -4010,9 +4010,8 @@ mod tests {
 
     /// The sign-in and token-exchange routes, which answer anonymous
     /// callers, stop reading an oversized body at their limit and answer
-    /// 413; so does an anonymous body on the `/api/v1/repositories` nest,
-    /// whose routes otherwise share the artifact upload limit. `/v2/token`
-    /// had its 8 KiB limit already and is the control.
+    /// 413; so does an anonymous body on the `/api/v1/repositories` nest.
+    /// `/v2/token` had its 8 KiB limit already and is the control.
     #[tokio::test]
     async fn unauthenticated_routes_refuse_oversized_bodies() {
         use super::{AUTH_BODY_LIMIT_BYTES, DEFAULT_CONTROL_BODY_LIMIT_BYTES};
@@ -4203,11 +4202,6 @@ mod tests {
     /// `/api/v1`, and every route a new change adds there, must stop at the
     /// default. `authenticated` is false for the anonymous pass.
     fn larger_body_allowed(authenticated: bool, path: &str) -> Option<&'static str> {
-        if authenticated
-            && (path == "/api/v1/repositories" || path.starts_with("/api/v1/repositories/"))
-        {
-            return Some("artifact API nest: MAX_UPLOAD_SIZE for signed-in callers");
-        }
         if path == "/api/v1/uploads" || path.starts_with("/api/v1/uploads/") {
             return Some("chunked upload sessions: 256 MiB per chunk");
         }
@@ -4215,6 +4209,19 @@ mod tests {
             return Some("remote-instance proxy: REMOTE_PROXY_BODY_LIMIT_BYTES");
         }
         match path {
+            // The artifact upload routes of this nest are not named: they
+            // refuse this caller, who may not write, before reading.
+            "/api/v1/repositories/:key/artifacts-missing" if authenticated => {
+                Some("presence check: PRESENCE_BODY_LIMIT")
+            }
+            "/api/v1/repositories/:key/environments" if authenticated => {
+                Some("lockfile upload: DEFAULT_MAX_LOCKFILE_BYTES")
+            }
+            "/api/v1/repositories/:key/cache/seed" | "/api/v1/repositories/:key/allowlist"
+                if authenticated =>
+            {
+                Some("list of up to 10,000 entries: LIST_BODY_LIMIT_BYTES")
+            }
             "/api/v1/builds/:id/artifacts" if authenticated => {
                 Some("build artifact list: BUILD_ARTIFACTS_BODY_LIMIT_BYTES")
             }
@@ -4478,18 +4485,102 @@ mod tests {
         format!("/{}", mapped.join("/"))
     }
 
+    /// The format routes that read more than the control-route default from a
+    /// caller who may write: the ones that receive artifact bytes, and the few
+    /// documents with a larger limit of their own.
+    const LARGER_FORMAT_ROUTES: &[&str] = &[
+        "PUT /agentplugins/:repo_key/:name/:version/:file",
+        "PUT /alpine/:repo_key/:branch/:repository/:arch/:filename",
+        "POST /alpine/:repo_key/upload",
+        "POST /ansible/:repo_key/api/v3/artifacts/collections/",
+        "PUT /api/cargo/:repo_key/api/v1/crates/new",
+        "POST /api/helm/:repo_key/charts",
+        "PUT /bazel/:repo_key/*path",
+        "PUT /cargo/:repo_key/api/v1/crates/new",
+        "POST /chef/:repo_key/api/v1/cookbooks",
+        "POST /cocoapods/:repo_key/pods",
+        "POST /composer/:repo_key/api/packages",
+        "PUT /composer/:repo_key/api/packages",
+        "PUT /conan/:repo_key/v2/conans/:name/:version/:user/:channel/revisions/:revision/files/*file_path",
+        "PUT /conan/:repo_key/v2/conans/:name/:version/:user/:channel/revisions/:revision/packages/:package_id/revisions/:pkg_revision/files/*file_path",
+        "PUT /conda/:repo_key/:subdir/:filename",
+        "POST /conda/:repo_key/upload",
+        "PUT /conda/t/:token/:repo_key/:subdir/:filename",
+        "POST /conda/t/:token/:repo_key/upload",
+        "PUT /cran/:repo_key/src/contrib/:filename",
+        "PUT /debian/:repo_key/pool/:component/*path",
+        "POST /debian/:repo_key/upload",
+        "POST /gems/:repo_key/api/v1/gems",
+        "PUT /go/:repo_key/*path",
+        "POST /helm/:repo_key/api/charts",
+        "POST /hex/:repo_key/publish",
+        "POST /huggingface/:repo_key/api/models/:model_id/upload/:revision",
+        "POST /huggingface/:repo_key/api/models/:namespace/:name/upload/:revision",
+        "PUT /incus/:repo_key/images/:product/:version/:filename",
+        "POST /incus/:repo_key/images/:product/:version/:filename/uploads",
+        "PATCH /incus/:repo_key/uploads/:uuid",
+        "PUT /incus/:repo_key/uploads/:uuid",
+        "PUT /ivy/:repo_key/*path",
+        "POST /jetbrains/:repo_key/plugin/uploadPlugin",
+        "PUT /lfs/:repo_key/objects/:oid",
+        "PUT /lxc/:repo_key/images/:product/:version/:filename",
+        "POST /lxc/:repo_key/images/:product/:version/:filename/uploads",
+        "PATCH /lxc/:repo_key/uploads/:uuid",
+        "PUT /lxc/:repo_key/uploads/:uuid",
+        "PUT /maven/:repo_key/*path",
+        "PUT /mcp/:repo_key/v0.1/servers/:ns/:name/versions/:version/bundles/:file",
+        "PUT /mcp/:repo_key/v0.1/servers/:ns/versions/:version/bundles/:file",
+        "PUT /mcp/:repo_key/v0/servers/:ns/:name/versions/:version/bundles/:file",
+        "PUT /mcp/:repo_key/v0/servers/:ns/versions/:version/bundles/:file",
+        // npm audit: MAX_AUDIT_REQUEST_BODY_BYTES.
+        "POST /npm/:repo_key/-/npm/v1/security/advisories/bulk",
+        "POST /npm/:repo_key/-/npm/v1/security/audits/quick",
+        "PUT /npm/:repo_key/:package",
+        "PUT /npm/:repo_key/@:scope/:package",
+        // npm unpublish: MAX_UNPUBLISH_PACKUMENT_BYTES.
+        "PUT /npm/:repo_key/:package/-rev/:rev",
+        "PUT /npm/:repo_key/@:scope/:package/-rev/:rev",
+        "PUT /npm/:repo_key/@:scope/:package/:version",
+        "PUT /nuget/:repo_key/api/v2/package",
+        "PUT /nuget/:repo_key/api/v2/package/",
+        "PUT /pacman/:repo_key/:filename",
+        "POST /pub/:repo_key/api/packages/versions/newUpload",
+        "POST /puppet/:repo_key/v3/releases",
+        "POST /pypi/:repo_key/",
+        "PUT /rpm/:repo_key/*upstream_path",
+        "PUT /rpm/:repo_key/packages/*path",
+        "POST /rpm/:repo_key/upload",
+        "PUT /swift/:repo_key/:scope/:name/*version_path",
+        "PUT /t/:token/conda/:repo_key/:subdir/:filename",
+        "POST /t/:token/conda/:repo_key/upload",
+        "PUT /terraform/:repo_key/v1/modules/:namespace/:name/:provider/:version",
+        "PUT /terraform/:repo_key/v1/providers/:namespace/:type_name/:version/:os/:arch",
+        "POST /vscode/:repo_key/api/extensions",
+    ];
+
+    /// Whether a caller who may write is allowed more than the control-route
+    /// default on this route: [`LARGER_FORMAT_ROUTES`], and three prefixes
+    /// with their own limits on every route (OCI, the Buf registry RPCs, the
+    /// format plugins).
+    fn larger_format_body_allowed(method: &Method, path: &str) -> bool {
+        ["/v2", "/proto/", "/ext/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+            || LARGER_FORMAT_ROUTES.contains(&format!("{method} {path}").as_str())
+    }
+
     /// Every route outside `/api/v1` (the format routes, `/v2`, the MCP and
-    /// device edges), enumerated from the built router, stops reading an
-    /// anonymous body at the control-route default when it targets an
-    /// existing public repository of the route's format. Anonymous writes
-    /// are refused by `repo_visibility_middleware` before the handler, but a
-    /// few protocol POSTs are anonymous reads on a public repository, and a
-    /// handler that reads its body before refusing an anonymous caller would
-    /// buffer it up to `MAX_UPLOAD_SIZE` (GHSA-4qv6-f2v2-mx56). Each route is
-    /// sent a JSON, an octet-stream and a multipart body, since an extractor
-    /// may refuse a content type before it reads.
+    /// device edges), enumerated from the built router, stops reading a body
+    /// at the control-route default when it targets an existing public
+    /// repository of the route's format: for an anonymous caller always, for
+    /// an owner of the repository unless [`larger_format_body_allowed`] says
+    /// otherwise. Anonymous writes are refused by
+    /// `repo_visibility_middleware` before the handler, but a few protocol
+    /// POSTs are anonymous reads on a public repository (GHSA-4qv6-f2v2-mx56).
+    /// Each route is sent a JSON, an octet-stream and a multipart body, since
+    /// an extractor may refuse a content type before it reads.
     #[tokio::test]
-    async fn every_format_route_stops_reading_anonymous_bodies() {
+    async fn every_format_route_stops_reading_at_the_control_body_limit() {
         use super::DEFAULT_CONTROL_BODY_LIMIT_BYTES as LIMIT;
         use crate::api::handlers::test_db_helpers as tdh;
 
@@ -4512,6 +4603,7 @@ mod tests {
             ("maven", "maven"),
             ("generic", "generic"),
         ];
+        let (owner_id, _) = tdh::create_user(&pool).await;
         let mut repos = std::collections::HashMap::new();
         let mut repo_ids = Vec::new();
         for (prefix, format) in formats {
@@ -4521,6 +4613,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("make repository public");
+            tdh::grant_repo_role(&pool, id, owner_id, "repository-owner").await;
             repos.insert(prefix, key);
             repo_ids.push(id);
         }
@@ -4535,6 +4628,7 @@ mod tests {
             c.guest_access_env_pinned = true;
             c.rate_limit_enabled = false;
         });
+        let owner = tdh::bearer_for(&state, owner_id).await;
         let app = super::create_router(state);
 
         let (routes, _) = crate::api::route_inventory::enumerate(&app);
@@ -4572,54 +4666,223 @@ mod tests {
         assert!(probes.len() > 300, "only {} probes", probes.len());
 
         let mut failures = Vec::new();
-        let mut statuses = std::collections::BTreeMap::<String, usize>::new();
-        let mut refused_413 = 0usize;
-        for (method, uri, path) in &probes {
-            for ctype in [
-                "application/json",
-                "application/octet-stream",
-                "multipart/form-data; boundary=sweep",
-            ] {
-                let (status, read) = send_counted(
-                    &app,
-                    method.clone(),
-                    uri,
-                    ctype,
-                    None,
-                    LIMIT + 4 * BODY_CHUNK,
-                )
-                .await;
-                if status == Some(StatusCode::PAYLOAD_TOO_LARGE) {
-                    refused_413 += 1;
+        let mut statuses = std::collections::BTreeMap::<(&str, String), usize>::new();
+        let mut refused_413 = std::collections::BTreeMap::<&str, usize>::new();
+        for (who, authorization) in [("anonymous", None), ("owner", Some(owner.as_str()))] {
+            for (method, uri, path) in &probes {
+                if authorization.is_some() && larger_format_body_allowed(method, path) {
+                    continue;
                 }
-                *statuses.entry(format!("{status:?}")).or_default() += 1;
-                if read > LIMIT + BODY_CHUNK {
-                    failures.push(format!(
-                        "{method} {uri} ({path}, {ctype}) -> {status:?} after reading {read} bytes"
-                    ));
+                for ctype in [
+                    "application/json",
+                    "application/octet-stream",
+                    "multipart/form-data; boundary=sweep",
+                ] {
+                    let (status, read) = send_counted(
+                        &app,
+                        method.clone(),
+                        uri,
+                        ctype,
+                        authorization,
+                        LIMIT + 4 * BODY_CHUNK,
+                    )
+                    .await;
+                    if status == Some(StatusCode::PAYLOAD_TOO_LARGE) {
+                        *refused_413.entry(who).or_default() += 1;
+                    }
+                    *statuses.entry((who, format!("{status:?}"))).or_default() += 1;
+                    if read > LIMIT + BODY_CHUNK {
+                        failures.push(format!(
+                            "{who}: {method} {uri} ({path}, {ctype}) -> {status:?} after \
+                             reading {read} bytes"
+                        ));
+                    }
                 }
             }
         }
         for id in repo_ids {
-            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await;
+            tdh::cleanup(&pool, id, owner_id).await;
         }
         eprintln!(
-            "{} probes; {refused_413} answered 413; statuses: {statuses:?}",
+            "{} probes; answered 413: {refused_413:?}; statuses: {statuses:?}",
             probes.len()
         );
         assert!(
             failures.is_empty(),
-            "{} anonymous request(s) read more than the {LIMIT}-byte control body limit:\n{}",
+            "{} request(s) read more than the {LIMIT}-byte control body limit. A route that \
+             receives artifact bytes takes `UploadBody` or `UploadMultipart` and is named in \
+             `LARGER_FORMAT_ROUTES`:\n{}",
             failures.len(),
             failures.join("\n")
         );
-        assert!(
-            refused_413 >= 40,
-            "only {refused_413} anonymous requests reached a body extractor and answered \
-             413; the sweep is not exercising the routes"
-        );
+        for (who, floor) in [("anonymous", 40), ("owner", 20)] {
+            let refused = refused_413.get(who).copied().unwrap_or(0);
+            assert!(
+                refused >= floor,
+                "only {refused} {who} requests reached a body extractor and answered 413; \
+                 the sweep is not exercising the routes"
+            );
+        }
+    }
+
+    /// Uploads are not held to the control-route default: for a caller who
+    /// may write, the artifact API and format routes of each extractor kind
+    /// (streamed `Body`, `UploadBody`, `UploadMultipart`) read a body several
+    /// times that size to its end. The body is spaces, so most of them then
+    /// refuse it as a package; what counts is that all of it was read.
+    /// The npm documents with limits of their own stop at those.
+    #[tokio::test]
+    async fn upload_routes_read_past_the_control_body_limit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, _) = tdh::create_user(&pool).await;
+        let mut repos = std::collections::HashMap::new();
+        let mut repo_ids = Vec::new();
+        for format in ["generic", "npm", "helm", "pypi"] {
+            let (id, key, _) = tdh::create_repo(&pool, "local", format).await;
+            tdh::grant_repo_role(&pool, id, owner_id, "repository-owner").await;
+            repos.insert(format, key);
+            repo_ids.push(id);
+        }
+        let state = tdh::build_state_with(pool.clone(), "/tmp/upload-body-limit", |c| {
+            c.rate_limit_enabled = false;
+        });
+        let owner = tdh::bearer_for(&state, owner_id).await;
+        let app = super::create_router(state);
+
+        const MIB: usize = 1024 * 1024;
+        let octets = "application/octet-stream";
+        let form = "multipart/form-data; boundary=sweep";
+        let (generic, npm) = (&repos["generic"], &repos["npm"]);
+        // (method, uri, content type, bytes sent, bytes read at most)
+        let cases: Vec<(Method, String, &str, usize, usize)> = vec![
+            (
+                Method::PUT,
+                format!("/api/v1/repositories/{generic}/artifacts/dir/big.bin"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/repositories/{generic}/artifacts"),
+                form,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/api/v1/repositories/{generic}/artifacts/dir/form.bin"),
+                form,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::PUT,
+                format!("/npm/{npm}/pkg"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/debian/{generic}/upload"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::PUT,
+                format!("/debian/{generic}/pool/main/a.deb"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/cocoapods/{generic}/pods"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::PUT,
+                format!("/alpine/{generic}/v3/main/x86_64/a.apk"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::PUT,
+                format!("/ivy/{generic}/org/mod/1.0/mod.jar"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/helm/{}/api/charts", repos["helm"]),
+                form,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/pypi/{}/", repos["pypi"]),
+                form,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::PUT,
+                format!("/npm/{npm}/pkg/-rev/1-a"),
+                octets,
+                4 * MIB,
+                4 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/npm/{npm}/-/npm/v1/security/advisories/bulk"),
+                octets,
+                20 * MIB,
+                16 * MIB,
+            ),
+            (
+                Method::POST,
+                format!("/npm/{npm}/-/npm/v1/security/audits/quick"),
+                octets,
+                20 * MIB,
+                16 * MIB,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (method, uri, ctype, total, limit) in &cases {
+            let (status, read) = send_counted(
+                &app,
+                method.clone(),
+                uri,
+                ctype,
+                Some(owner.as_str()),
+                *total,
+            )
+            .await;
+            eprintln!("{method} {uri} with {total} bytes -> {status:?}; read {read}");
+            let refused = status == Some(StatusCode::PAYLOAD_TOO_LARGE);
+            let ok = if total > limit {
+                refused && read <= limit + BODY_CHUNK
+            } else {
+                !refused && read == *total
+            };
+            if !ok {
+                failures.push(format!("{method} {uri} -> {status:?} after {read} bytes"));
+            }
+        }
+        for id in repo_ids {
+            tdh::cleanup(&pool, id, owner_id).await;
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

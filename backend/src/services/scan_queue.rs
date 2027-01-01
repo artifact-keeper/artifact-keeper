@@ -517,6 +517,20 @@ pub struct ScanQueueJobRow {
     pub claim_expires_at: Option<DateTime<Utc>>,
 }
 
+/// A `hosted_artifact` job held by [`ScanQueue::open_hosted_artifact`].
+pub struct OpenHostedJob {
+    pub id: Uuid,
+    /// The placeholder rows the job already named, by scan type.
+    pub prepared: std::collections::HashMap<String, Uuid>,
+    /// Set when this request or the one the job was queued for forces a scan.
+    pub bypass_dedup: bool,
+}
+
+/// A map that does not decode names no row; the worker refuses such a job.
+fn decode_prepared(prepared: serde_json::Value) -> std::collections::HashMap<String, Uuid> {
+    serde_json::from_value(prepared).unwrap_or_default()
+}
+
 /// Enqueue / claim / finalize over `scan_queue`.
 #[derive(Clone)]
 pub struct ScanQueue {
@@ -608,48 +622,103 @@ impl ScanQueue {
         Ok(inserted)
     }
 
-    /// Queue a hosted artifact whose `scan_results` placeholders exist. `prepared`
-    /// carries their ids so the worker finalizes them instead of orphaning them.
+    /// Queue a hosted artifact, or join its pending job, inside the caller's
+    /// transaction, and hold the job row until that transaction ends (#7663).
     ///
-    /// `false` means a RUNNING job owns an older `prepared` map, so the rows behind
-    /// this call will never be finalized and the caller must say so.
-    pub async fn enqueue_hosted_artifact(
+    /// While it is held no worker can claim or finish the job and no second
+    /// request can change it, so the caller can insert the job's `scan_results`
+    /// placeholders and name them with [`Self::set_hosted_prepared`] in one
+    /// transaction. The caller wakes a worker ([`enqueue_signal`]) once it has
+    /// committed.
+    ///
+    /// `None` means a RUNNING job owns the artifact: its worker took its
+    /// placeholders into memory at claim time, so a row inserted now would never
+    /// be finalized. The caller must not insert any.
+    pub async fn open_hosted_artifact(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+        bypass_dedup: bool,
+        priority: i16,
+    ) -> Result<Option<OpenHostedJob>> {
+        let row: Option<(Uuid, serde_json::Value, bool)> = sqlx::query_as(
+            r#"
+            INSERT INTO scan_queue (kind, priority, artifact_id, prepared, bypass_dedup)
+            VALUES ('hosted_artifact', $1, $2, '{}'::jsonb, $3)
+            ON CONFLICT (kind, artifact_id)
+                WHERE state IN ('pending', 'running') AND artifact_id IS NOT NULL
+            DO UPDATE SET
+                bypass_dedup = scan_queue.bypass_dedup OR EXCLUDED.bypass_dedup,
+                priority = GREATEST(scan_queue.priority, EXCLUDED.priority),
+                updated_at = NOW()
+            WHERE scan_queue.state = 'pending'
+            RETURNING id, prepared, bypass_dedup
+            "#,
+        )
+        .bind(priority)
+        .bind(artifact_id)
+        .bind(bypass_dedup)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(row.map(|(id, prepared, bypass_dedup)| OpenHostedJob {
+            id,
+            prepared: decode_prepared(prepared),
+            bypass_dedup,
+        }))
+    }
+
+    /// Record on a job held by [`Self::open_hosted_artifact`] the placeholder
+    /// rows its worker finalizes.
+    pub async fn set_hosted_prepared(
+        conn: &mut sqlx::PgConnection,
+        job_id: Uuid,
+        prepared: &serde_json::Value,
+    ) -> Result<()> {
+        sqlx::query("UPDATE scan_queue SET prepared = $2 WHERE id = $1")
+            .bind(job_id)
+            .bind(prepared)
+            .execute(conn)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// The placeholder rows of the artifact's live job by scan type, empty when
+    /// it has none (a repository rescan's worker inserts its own) or has ended.
+    pub async fn hosted_prepared(
+        &self,
+        artifact_id: Uuid,
+    ) -> Result<std::collections::HashMap<String, Uuid>> {
+        let prepared: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT prepared FROM scan_queue \
+             WHERE kind = 'hosted_artifact' AND artifact_id = $1 \
+               AND state IN ('pending', 'running')",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(prepared.map(decode_prepared).unwrap_or_default())
+    }
+
+    /// Queue a hosted artifact with a given `prepared` map, for the queue tests.
+    #[cfg(test)]
+    pub(crate) async fn enqueue_hosted_artifact(
         &self,
         artifact_id: Uuid,
         prepared: &serde_json::Value,
         bypass_dedup: bool,
         priority: i16,
     ) -> Result<bool> {
-        let claimed = sqlx::query(
-            r#"
-            INSERT INTO scan_queue (kind, priority, artifact_id, prepared, bypass_dedup)
-            VALUES ('hosted_artifact', $1, $2, $3, $4)
-            -- Pending only: a running worker already took the old map into memory,
-            -- so rewriting under it would promise rows it cannot finish.
-            ON CONFLICT (kind, artifact_id)
-                WHERE state IN ('pending', 'running') AND artifact_id IS NOT NULL
-            DO UPDATE SET
-                prepared = EXCLUDED.prepared,
-                bypass_dedup = EXCLUDED.bypass_dedup,
-                priority = GREATEST(scan_queue.priority, EXCLUDED.priority),
-                updated_at = NOW()
-            WHERE scan_queue.state = 'pending'
-            RETURNING id
-            "#,
-        )
-        .bind(priority)
-        .bind(artifact_id)
-        .bind(prepared)
-        .bind(bypass_dedup)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .is_some();
-        if claimed {
-            // Wake an in-process worker now rather than at its next tick.
-            enqueue_signal().notify_one();
-        }
-        Ok(claimed)
+        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        let job = Self::open_hosted_artifact(&mut tx, artifact_id, bypass_dedup, priority).await?;
+        let Some(job) = job else {
+            return Ok(false);
+        };
+        Self::set_hosted_prepared(&mut tx, job.id, prepared).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     /// Queue the `scan_on_upload` of one committed artifact row (#5946). Returns

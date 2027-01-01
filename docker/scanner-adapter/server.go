@@ -251,8 +251,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 
 // handleFsScan accepts a tarred scan workspace, untars it into a private temp
 // dir, and starts the filesystem scan asynchronously (#2363). The body is
-// capped at cfg.FsMaxUploadBytes; since the tar is uncompressed, the cap also
-// bounds the extracted tree.
+// capped at cfg.FsMaxUploadBytes, and so are the extracted files in total.
 //
 // The upload names no registry, so its client and band come from optional
 // headers (#5944): X-Scan-Client (normalized like a registry URL; the remote
@@ -277,9 +276,10 @@ func (s *Server) handleFsScan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to secure scan workspace", http.StatusInternalServerError)
 		return
 	}
-	if err := untarWorkspaceOpts(body, dir, s.cfg.CachePartitionMode == partitionModeRegistry); err != nil {
+	if err := untarWorkspaceOpts(body, dir, s.cfg.CachePartitionMode == partitionModeRegistry, s.cfg.FsMaxUploadBytes); err != nil {
 		_ = os.RemoveAll(dir)
-		// An over-cap body surfaces here as a read error from MaxBytesReader:
+		// An over-cap body surfaces here as a read error from MaxBytesReader,
+		// and an over-cap extracted tree as the same error type:
 		// answer it as such (413), not as a malformed tar (#5909).
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {

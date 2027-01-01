@@ -18,7 +18,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::services::health_monitor_service::{
-    AlertState, HealthMonitorService, MonitorConfig, ServiceHealthEntry,
+    monitored_services, AlertState, HealthMonitorService, MonitorConfig, ServiceHealthEntry,
 };
 
 #[derive(OpenApi)]
@@ -86,13 +86,18 @@ pub async fn get_health_log(
     context_path = "/api/v1/admin/monitoring",
     tag = "monitoring",
     responses(
-        (status = 200, description = "Current alert states", body = Vec<AlertState>),
+        (status = 200, description = "Current alert states of the services that are configured", body = Vec<AlertState>),
     ),
     security(("bearer_auth" = [])),
 )]
 pub async fn get_alert_states(State(state): State<SharedState>) -> Result<Json<Vec<AlertState>>> {
     let monitor = HealthMonitorService::new(state.db.clone(), MonitorConfig::default());
-    let states = monitor.get_alert_states().await?;
+    let mut states = monitor.get_alert_states().await?;
+    // #7704: nobody checks a service that is no longer configured, so its
+    // last status is not a current one. The row is kept, with its
+    // suppression, for when the service comes back.
+    let monitored = monitored_services(&state.config);
+    states.retain(|s| monitored.contains(&s.service_name.as_str()));
     Ok(Json(states))
 }
 
@@ -324,5 +329,50 @@ mod tests {
         assert_eq!(json["service_name"], "trivy");
         assert_eq!(json["consecutive_failures"], 5);
         assert!(json["suppressed_until"].is_null());
+    }
+    /// #7704: the last status of a service that was removed from the
+    /// configuration is not listed, and comes back with the service.
+    #[tokio::test]
+    async fn alerts_list_only_configured_services_7704() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        for service in ["database", "storage", "trivy", "dependency-track"] {
+            sqlx::query(
+                "INSERT INTO alert_state (service_name, current_status, consecutive_failures) \
+                 VALUES ($1, 'unhealthy', 4)",
+            )
+            .bind(service)
+            .execute(&pool)
+            .await
+            .expect("insert alert state");
+        }
+        let listed = |trivy_url: Option<&str>| {
+            let trivy_url = trivy_url.map(str::to_string);
+            let state = tdh::build_state_with(pool.clone(), "/tmp", |config| {
+                config.trivy_url = trivy_url;
+                // Disabled, although its URL is still set.
+                config.dependency_track_enabled = false;
+                config.dependency_track_url = Some("http://dtrack:8080".to_string());
+            });
+            let app = tdh::router_anon(router(), state);
+            async move {
+                let (status, body) = tdh::send(app, tdh::get("/alerts".to_string())).await;
+                assert_eq!(status, axum::http::StatusCode::OK);
+                let states: Vec<AlertState> = serde_json::from_slice(&body).expect("states");
+                states
+                    .into_iter()
+                    .map(|s| s.service_name)
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert_eq!(listed(None).await, ["database", "storage"]);
+        assert_eq!(
+            listed(Some("http://trivy:8080")).await,
+            ["database", "storage", "trivy"]
+        );
     }
 }

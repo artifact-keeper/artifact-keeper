@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,21 +43,28 @@ type FsScanResult struct {
 // The backend already hardens the workspace before tarring, but the adapter
 // stays defensive about the archive it executes trivy over:
 //   - entries whose cleaned path escapes dst (absolute or `..`) are rejected;
-//   - symlinks, hardlinks, and device nodes are skipped (trivy only needs the
-//     regular files carrying package DBs / lockfiles);
-//   - the stream is size-bounded upstream by http.MaxBytesReader, and since
-//     the tar is uncompressed the extracted tree cannot exceed the body cap.
+//   - regular and GNU sparse files are written whole, holes as zeros;
+//   - symlinks, device nodes and FIFOs are skipped: they carry no content, and
+//     `trivy filesystem` reads only regular files (a link's target is scanned
+//     at its own path);
+//   - any other entry type is an error. Skipping it would leave a file out of
+//     the scan, and the scan would look clean;
+//   - the file contents may not exceed maxBytes in total. The cap on the body
+//     does not bound them: a sparse entry of a few bytes can stand for a file
+//     of any size.
 //
 // It extracts everything, as before #5943; the handler calls
 // untarWorkspaceOpts so registry partition mode can drop a root .git.
 func untarWorkspace(r io.Reader, dst string) error {
-	return untarWorkspaceOpts(r, dst, false)
+	return untarWorkspaceOpts(r, dst, false, math.MaxInt64)
 }
 
 // untarWorkspaceOpts is untarWorkspace; with dropRootGit (registry partition
-// mode, #5943) a root .git is not extracted.
-func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
+// mode, #5943) a root .git is not extracted. More than maxBytes of file
+// content is an *http.MaxBytesError, as for a body over the cap.
+func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool, maxBytes int64) error {
 	tr := tar.NewReader(r)
+	remaining := maxBytes
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -87,7 +96,14 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				return fmt.Errorf("create dir %q: %w", name, err)
 			}
-		case tar.TypeReg:
+		// Backends before the whole-file upload send a file with holes as a GNU
+		// sparse entry; the reader fills the holes with zeros.
+		case tar.TypeReg, tar.TypeGNUSparse:
+			// hdr.Size counts the holes, and the reader returns no more than it.
+			if hdr.Size > remaining {
+				return fmt.Errorf("extract %q: %w", name, &http.MaxBytesError{Limit: maxBytes})
+			}
+			remaining -= hdr.Size
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return fmt.Errorf("create parent of %q: %w", name, err)
 			}
@@ -95,8 +111,6 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 			if err != nil {
 				return fmt.Errorf("create file %q: %w", name, err)
 			}
-			// The body reader is already capped by MaxBytesReader; no per-file
-			// LimitReader is needed on top of an uncompressed stream.
 			if _, err := io.Copy(f, tr); err != nil { //nolint:gosec
 				f.Close()
 				return fmt.Errorf("write file %q: %w", name, err)
@@ -104,9 +118,12 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 			if err := f.Close(); err != nil {
 				return fmt.Errorf("close file %q: %w", name, err)
 			}
-		default:
-			// Symlinks / hardlinks / devices: skipped, never materialized.
+		case tar.TypeSymlink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo, tar.TypeXGlobalHeader:
+			// No file content to scan; never materialized.
 			continue
+		default:
+			// Hard links included: the name stands for a file's content.
+			return fmt.Errorf("tar entry %q has unsupported type %q", hdr.Name, hdr.Typeflag)
 		}
 	}
 }
