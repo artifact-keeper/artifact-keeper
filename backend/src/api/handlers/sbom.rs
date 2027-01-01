@@ -862,7 +862,7 @@ async fn generate_sbom(
     // declared dependencies, and carry an honest completeness signal so an
     // unscanned or scanner-opaque artifact does not produce an authoritative
     // empty SBOM (#870).
-    let (deps, completeness) = extract_dependencies_for_artifact(&state, body.artifact_id).await?;
+    let (deps, completeness) = extract_dependencies_for_artifact(&state, &revision).await?;
 
     let doc = service
         .generate_for_revision(&revision, format, deps, completeness, body.force_regenerate)
@@ -1963,10 +1963,11 @@ fn build_dep(
 /// the scanner paths.
 async fn extract_dependencies_for_artifact(
     state: &SharedState,
-    artifact_id: Uuid,
+    revision: &ArtifactRevision,
 ) -> Result<(Vec<DependencyInfo>, Option<&'static str>)> {
     use crate::services::declared_dependencies as dd;
 
+    let artifact_id = revision.artifact_id;
     let db = &state.db;
 
     // --- Source 1: scanner full inventory (scan_packages). Row tuple
@@ -2033,14 +2034,23 @@ async fn extract_dependencies_for_artifact(
     }
 
     // --- Source 3: the artifact's own declared dependencies. ---
-    let (declared, declared_unresolved) = declared_deps_for_artifact(state, artifact_id).await;
+    let (declared, declared_unresolved) = if revision.format() == "maven" {
+        maven_declared_deps(
+            state,
+            artifact_id,
+            revision.metadata().unwrap_or(&serde_json::Value::Null),
+        )
+        .await
+    } else {
+        revision.declared_dependencies()
+    };
 
     // --- #4041: restate the artifact's own conda identity. Inventory rows
     // scanned before the qualified purl was persisted have `purl` NULL, and
     // the findings-only fallback never carried one; without this, the SBOM
     // for a conda artifact names every build of every subdir at once. ---
     if scanner_deps.iter().any(|d| d.purl.is_none()) {
-        fill_conda_artifact_purls(state, artifact_id, &mut scanner_deps).await;
+        revision.fill_conda_purls(&mut scanner_deps);
     }
 
     // --- #4043: restate vendored native components as candidate CPEs, so
@@ -2073,106 +2083,6 @@ async fn extract_dependencies_for_artifact(
         findings_only,
         declared_unresolved,
     ))
-}
-
-/// Stamp the qualified conda purl onto purl-less dependency rows that name
-/// the artifact itself (#4041).
-///
-/// Best-effort like the rest of this read path: a failed lookup degrades to
-/// the pre-#4041 behavior (purl-less rows) rather than failing SBOM
-/// generation. Non-conda artifacts return before touching the row set.
-async fn fill_conda_artifact_purls(
-    state: &SharedState,
-    artifact_id: Uuid,
-    deps: &mut [DependencyInfo],
-) {
-    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<serde_json::Value>)>(
-        "SELECT r.format::text, a.name, a.version, am.metadata
-         FROM artifacts a
-         JOIN repositories r ON r.id = a.repository_id
-         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-         WHERE a.id = $1 AND NOT a.is_deleted",
-    )
-    .bind(artifact_id)
-    .fetch_optional(&state.db)
-    .await;
-
-    let row = match row {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                artifact_id = %artifact_id,
-                error = %e,
-                "conda identity lookup failed; SBOM will omit the artifact's own purl"
-            );
-            return;
-        }
-    };
-    let Some((format, name, version, metadata)) = row else {
-        return;
-    };
-    crate::services::scanner_service::fill_conda_dependency_purls(
-        &format,
-        &name,
-        version.as_deref(),
-        metadata.as_ref(),
-        deps,
-    );
-}
-
-/// Load an artifact's declared (direct) dependencies from its stored manifest
-/// metadata, with a Maven-only fallback that reads the `.pom` from object
-/// storage when the stored metadata is missing or carries unresolved
-/// `${property}` versions.
-///
-/// Best-effort: any error (missing metadata, unreadable storage, unparseable
-/// manifest) yields an empty list rather than failing SBOM generation. Returns
-/// `(deps, any_version_unresolved)`.
-async fn declared_deps_for_artifact(
-    state: &SharedState,
-    artifact_id: Uuid,
-) -> (Vec<DependencyInfo>, bool) {
-    use crate::services::declared_dependencies as dd;
-
-    // Repository format + stored manifest metadata in one lookup.
-    let row = sqlx::query_as::<_, (String, Option<serde_json::Value>)>(
-        "SELECT r.format::text, am.metadata
-         FROM artifacts a
-         JOIN repositories r ON r.id = a.repository_id
-         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-         WHERE a.id = $1 AND NOT a.is_deleted",
-    )
-    .bind(artifact_id)
-    .fetch_optional(&state.db)
-    .await;
-
-    // Never swallow this silently: a decode/query failure here would drop the
-    // artifact's declared dependencies and produce an empty SBOM that looks
-    // authoritative (the #870 silent-success class). Log, then degrade.
-    let row = match row {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                artifact_id = %artifact_id,
-                error = %e,
-                "declared-dependency metadata lookup failed; SBOM will omit declared deps"
-            );
-            None
-        }
-    };
-
-    let (format, metadata) = match row {
-        Some((fmt, meta)) => (fmt.to_lowercase(), meta.unwrap_or(serde_json::Value::Null)),
-        None => return (Vec::new(), false),
-    };
-
-    // Maven gets a storage-backed POM fallback (for property resolution and
-    // pre-existing artifacts whose deps were never stored in metadata). Every
-    // other format is metadata-only via the shared dispatcher.
-    if format == "maven" {
-        return maven_declared_deps(state, artifact_id, &metadata).await;
-    }
-    dd::declared_deps_from_manifest(&format, &metadata)
 }
 
 /// Maven declared dependencies: prefer the list stored in
@@ -4737,6 +4647,40 @@ package:
     }
 
     #[tokio::test]
+    async fn sbom_generation_uses_one_manifest_snapshot_for_declared_dependencies() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        let revision = ArtifactRevision::load(&fx.pool, id, fx.repo_id)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1,'npm',$2)",
+        )
+        .bind(id)
+        .bind(serde_json::json!({"version_data":{"dependencies":{"temporary":"1.0.0"}}}))
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let current = ArtifactRevision::load(&fx.pool, id, fx.repo_id)
+            .await
+            .unwrap();
+        assert_eq!(current.declared_dependencies().0[0].name, "temporary");
+        let (deps, _) = extract_dependencies_for_artifact(&fx.state, &revision)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM artifact_metadata WHERE artifact_id=$1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        assert!(deps.is_empty());
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
     async fn sbom_generation_ignores_inventory_and_findings_for_replaced_bytes() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
@@ -4758,7 +4702,10 @@ package:
         .execute(&fx.pool)
         .await
         .unwrap();
-        let (before, completeness) = extract_dependencies_for_artifact(&fx.state, id)
+        let revision = ArtifactRevision::load(&fx.pool, id, fx.repo_id)
+            .await
+            .unwrap();
+        let (before, completeness) = extract_dependencies_for_artifact(&fx.state, &revision)
             .await
             .unwrap();
         assert_eq!(before[0].name, "old-package");

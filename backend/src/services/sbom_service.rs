@@ -969,7 +969,16 @@ impl SbomService {
         .bind(&revision.row_version)
         .fetch_optional(&mut *tx)
         .await?;
-        if current.is_none() {
+        // Metadata can be upserted without changing artifacts.xmin. Lock it
+        // after the parent: FOR UPDATE above also blocks the FK check for
+        // a new metadata row when the snapshot had none.
+        let metadata = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT metadata FROM artifact_metadata WHERE artifact_id = $1 FOR SHARE",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.is_none() || metadata.as_ref() != revision.metadata() {
             return Err(AppError::Conflict(
                 "Artifact changed during SBOM generation. Retry with the current revision.".into(),
             ));
@@ -3153,6 +3162,55 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].version.as_deref(), Some("2"));
         }
+        teardown(&pool, repo).await;
+    }
+
+    #[tokio::test]
+    async fn sbom_rejects_metadata_only_changes_before_replacement() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let repo = seed_repo(&pool).await;
+        sqlx::query("UPDATE repositories SET format = 'npm' WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let id = seed_artifact(&pool, repo).await;
+        let service = SbomService::new(pool.clone());
+        let format = SbomFormat::CycloneDX;
+        let original = service
+            .generate_sbom(id, repo, format, vec![])
+            .await
+            .unwrap();
+        for license in ["MIT", "Apache-2.0"] {
+            let snapshot = ArtifactRevision::load(&pool, id, repo).await.unwrap();
+            sqlx::query(
+                "INSERT INTO artifact_metadata (artifact_id, format, metadata)
+                 VALUES ($1, 'npm', $2)
+                 ON CONFLICT (artifact_id) DO UPDATE SET metadata = EXCLUDED.metadata",
+            )
+            .bind(id)
+            .bind(serde_json::json!({"version_data": {"license": license}}))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let raced = service
+                .generate_for_revision(&snapshot, format, vec![], None, true)
+                .await;
+            assert!(matches!(raced, Err(AppError::Conflict(_))));
+            assert!(service.get_sbom(original.id).await.unwrap().is_some());
+        }
+        let fresh = ArtifactRevision::load(&pool, id, repo).await.unwrap();
+        let replacement = service
+            .generate_for_revision(&fresh, format, vec![], None, true)
+            .await
+            .unwrap();
+        assert_ne!(replacement.id, original.id);
+        assert_eq!(
+            replacement.content["metadata"]["component"]["licenses"][0]["license"]["id"],
+            "Apache-2.0"
+        );
         teardown(&pool, repo).await;
     }
 

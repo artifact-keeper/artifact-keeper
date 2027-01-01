@@ -12916,40 +12916,6 @@ impl ScannerService {
         Ok(())
     }
 
-    /// Load an artifact's declared (direct) dependencies from its stored
-    /// manifest metadata for SBOM enrichment (#870).
-    ///
-    /// Metadata-only: no object-storage read, so a Maven POM whose
-    /// `${property}` versions were not resolved at upload stays unresolved
-    /// here. The on-demand `/sbom` endpoint performs the storage-backed POM
-    /// fallback for that case. Returns `(deps, any_version_unresolved)`.
-    async fn declared_deps_from_metadata(
-        &self,
-        artifact_id: Uuid,
-        format: Option<&str>,
-    ) -> (Vec<crate::services::sbom_service::DependencyInfo>, bool) {
-        use crate::services::declared_dependencies as dd;
-
-        let format = match format {
-            Some(f) => f.to_lowercase(),
-            None => return (Vec::new(), false),
-        };
-
-        let metadata: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata FROM artifact_metadata WHERE artifact_id = $1")
-                .bind(artifact_id)
-                .fetch_optional(&self.db)
-                .await
-                .ok()
-                .flatten();
-        let metadata = match metadata {
-            Some(m) => m,
-            None => return (Vec::new(), false),
-        };
-
-        dd::declared_deps_from_manifest(&format, &metadata)
-    }
-
     /// Generate a CycloneDX SBOM for the given artifact and submit it to
     /// Dependency-Track. Components come from the `scan_packages` inventory
     /// (latest scan per scan_type), falling back to `scan_findings` for
@@ -13073,9 +13039,7 @@ impl ScannerService {
         // enumerated packages, and carry an honest completeness signal.
         // Metadata-only here (no object-storage read); the on-demand /sbom
         // endpoint adds the POM storage fallback for older artifacts.
-        let (declared, declared_unresolved) = self
-            .declared_deps_from_metadata(artifact.id, repo_format.as_deref())
-            .await;
+        let (declared, declared_unresolved) = revision.declared_dependencies();
         let (deps, completeness) = crate::services::declared_dependencies::assemble_dependencies(
             deps,
             declared,

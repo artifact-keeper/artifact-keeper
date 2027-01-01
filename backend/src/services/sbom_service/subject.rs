@@ -34,7 +34,7 @@ pub(super) struct Subject {
 /// including A -> B -> A while the different evidence queries run.
 #[derive(sqlx::FromRow)]
 pub(crate) struct ArtifactRevision {
-    pub(super) artifact_id: Uuid,
+    pub(crate) artifact_id: Uuid,
     pub(super) repository_id: Uuid,
     pub(super) row_version: String,
     #[sqlx(flatten)]
@@ -55,6 +55,33 @@ impl ArtifactRevision {
         .fetch_optional(db)
         .await?
         .ok_or_else(|| AppError::NotFound("Artifact not found".into()))
+    }
+
+    // Use the same manifest for the subject, dependencies and conda
+    // identity even if a concurrent writer changes it and changes it back.
+    pub(crate) fn metadata(&self) -> Option<&Value> {
+        self.identity.metadata.as_ref()
+    }
+
+    pub(crate) fn format(&self) -> &'static str {
+        self.identity.format.as_key()
+    }
+
+    pub(crate) fn declared_dependencies(&self) -> (Vec<DependencyInfo>, bool) {
+        crate::services::declared_dependencies::declared_deps_from_manifest(
+            self.format(),
+            self.metadata().unwrap_or(&Value::Null),
+        )
+    }
+
+    pub(crate) fn fill_conda_purls(&self, deps: &mut [DependencyInfo]) {
+        crate::services::scanner_service::fill_conda_dependency_purls(
+            self.format(),
+            &self.identity.name,
+            self.identity.version.as_deref(),
+            self.metadata(),
+            deps,
+        );
     }
 
     pub(crate) fn matches_digest(&self, digest: &str) -> bool {
