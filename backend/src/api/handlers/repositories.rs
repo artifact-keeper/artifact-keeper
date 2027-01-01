@@ -4604,6 +4604,25 @@ pub async fn invalidate_cache(
         }
     }
 
+    // #7657: a pulled manifest also has `oci_tags` and `artifacts` rows, which
+    // kept the tag in the listings after its cached copy was gone.
+    if crate::services::repository_service::format_handler_key(&repo.format) == "oci" {
+        for (image, reference) in crate::api::handlers::oci_v2::remote_manifest_names(
+            &query.path,
+            repo.upstream_url.as_deref(),
+        ) {
+            let path = format!("v2/{image}/manifests/{reference}");
+            if path != query.path {
+                proxy.invalidate_cache(&repo, &path).await?;
+            }
+            crate::api::handlers::oci_v2::forget_cached_manifest(
+                &state.db, repo.id, &image, &reference,
+            )
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+    }
+
     Ok(Json(InvalidateCacheResponse {
         repository_key: key,
         path: query.path,
@@ -15823,6 +15842,32 @@ pub struct DeleteArtifactQuery {
     pub permanent: bool,
 }
 
+/// The refusal of a delete that names a Remote's cached copy (#7657).
+pub(crate) const CACHED_COPY_DELETE_REFUSED: &str =
+    "This is a cached copy in a remote repository and cannot be deleted. A repository \
+     administrator can remove it by invalidating the cache entry \
+     (POST /api/v1/repositories/{key}/cache/invalidate?path=...)";
+
+/// Whether the Remote `repo` holds a cached copy of `path`, under any shape the
+/// path is stored, listed or cached in (npm's `/-/` URL, Docker Hub's
+/// `library/` names).
+async fn remote_copy_is_cached(
+    db: &sqlx::PgPool,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Result<bool> {
+    let mut paths = lookup_path_candidates(path, &repo.format);
+    paths.push(cache_metadata_lookup_path(path, &repo.format));
+    if crate::services::repository_service::format_handler_key(&repo.format) == "oci" {
+        paths.extend(
+            crate::api::handlers::oci_v2::remote_manifest_names(path, repo.upstream_url.as_deref())
+                .iter()
+                .map(|(image, reference)| format!("v2/{image}/manifests/{reference}")),
+        );
+    }
+    crate::services::proxy_catalog::is_cached(db, repo.id, &paths).await
+}
+
 /// Delete artifact
 #[utoipa::path(
     delete,
@@ -15837,6 +15882,7 @@ pub struct DeleteArtifactQuery {
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Artifact deleted"),
+        (status = 400, description = "The path is a cached copy in a remote repository; invalidate the cache entry instead"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "`permanent=true` requires an admin"),
         (status = 404, description = "Artifact not found"),
@@ -15889,6 +15935,20 @@ async fn delete_artifact_if(
     // cannot delete from): MCP versions are deleted through the namespace-
     // gated MCP route only.
     mcp_generic_mutation_refusal(&repo.format, &auth, &headers, MCP_GENERIC_DELETE_REFUSED)?;
+    // #7657: a cached copy is not an artifact to delete. Evicting it is cache
+    // invalidation, which needs repository admin rather than `delete`. A peer
+    // gets the answers for "no such artifact here", which it takes as done.
+    // An `artifacts` row without a cached copy is still deleted below.
+    let is_replication = is_replication_request(&headers);
+    if repo.repo_type == RepositoryType::Remote
+        && remote_copy_is_cached(&state.db, &repo, &path).await?
+    {
+        return match expected {
+            Some(_) => Ok(false),
+            None if is_replication => Err(AppError::NotFound("Artifact not found".to_string())),
+            None => Err(AppError::Validation(CACHED_COPY_DELETE_REFUSED.to_string())),
+        };
+    }
     // Refused before the soft delete so a request never ends half done, and
     // after the access gates so it says nothing about a repository the caller
     // cannot write to.
@@ -15938,7 +15998,6 @@ async fn delete_artifact_if(
     // header grants nothing here (#5455): a service account sending it is an
     // ordinary writer. The raw `is_replication` marker is used below purely
     // for sync-loop suppression.
-    let is_replication = is_replication_request(&headers);
     if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin) {
         return Err(AppError::Conflict(
             "Cannot delete an immutable/released artifact".to_string(),
