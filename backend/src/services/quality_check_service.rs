@@ -1289,6 +1289,9 @@ impl QualityCheckService {
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
                    critical_count, high_count, medium_count, low_count, info_count,
+                   (SELECT COUNT(*) FROM quality_check_issues i
+                    WHERE i.check_result_id = quality_check_results.id
+                      AND i.is_suppressed)::int4 AS suppressed_count,
                    checker_version, error_message, started_at, completed_at, created_at
             FROM quality_check_results
             WHERE artifact_id = $1
@@ -1318,19 +1321,28 @@ impl QualityCheckService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<QualityCheckResult>, i64)> {
+        // The page is cut first, so suppressed issues are counted for its rows
+        // only and not for those the offset skips.
         let rows = sqlx::query_as::<_, QualityCheckResult>(
             r#"
-            SELECT id, artifact_id, repository_id, check_type, status,
-                   score, passed, details, issues_count,
-                   critical_count, high_count, medium_count, low_count, info_count,
-                   checker_version, error_message, started_at, completed_at, created_at
-            FROM quality_check_results
-            WHERE ($1::uuid IS NULL OR repository_id = $1)
-              AND ($2::uuid IS NULL OR artifact_id = $2)
-              AND ($3::text IS NULL OR status = $3)
-            ORDER BY created_at DESC
-            OFFSET $4
-            LIMIT $5
+            SELECT page.*,
+                   (SELECT COUNT(*) FROM quality_check_issues i
+                    WHERE i.check_result_id = page.id
+                      AND i.is_suppressed)::int4 AS suppressed_count
+            FROM (
+                SELECT id, artifact_id, repository_id, check_type, status,
+                       score, passed, details, issues_count,
+                       critical_count, high_count, medium_count, low_count, info_count,
+                       checker_version, error_message, started_at, completed_at, created_at
+                FROM quality_check_results
+                WHERE ($1::uuid IS NULL OR repository_id = $1)
+                  AND ($2::uuid IS NULL OR artifact_id = $2)
+                  AND ($3::text IS NULL OR status = $3)
+                ORDER BY created_at DESC
+                OFFSET $4
+                LIMIT $5
+            ) page
+            ORDER BY page.created_at DESC
             "#,
         )
         .bind(repository_id)
@@ -1368,6 +1380,9 @@ impl QualityCheckService {
             SELECT id, artifact_id, repository_id, check_type, status,
                    score, passed, details, issues_count,
                    critical_count, high_count, medium_count, low_count, info_count,
+                   (SELECT COUNT(*) FROM quality_check_issues i
+                    WHERE i.check_result_id = quality_check_results.id
+                      AND i.is_suppressed)::int4 AS suppressed_count,
                    checker_version, error_message, started_at, completed_at, created_at
             FROM quality_check_results
             WHERE id = $1
