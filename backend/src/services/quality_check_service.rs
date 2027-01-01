@@ -1529,6 +1529,19 @@ impl QualityCheckService {
 
     /// Create a new quality gate.
     pub async fn create_gate(&self, gate: CreateQualityGateInput) -> Result<QualityGate> {
+        validate_gate_limits(
+            [
+                ("min_health_score", gate.min_health_score),
+                ("min_security_score", gate.min_security_score),
+                ("min_quality_score", gate.min_quality_score),
+                ("min_metadata_score", gate.min_metadata_score),
+            ],
+            [
+                ("max_critical_issues", gate.max_critical_issues),
+                ("max_high_issues", gate.max_high_issues),
+                ("max_medium_issues", gate.max_medium_issues),
+            ],
+        )?;
         sqlx::query_as(
             r#"
             INSERT INTO quality_gates (
@@ -1573,6 +1586,47 @@ impl QualityCheckService {
     ) -> Result<QualityGate> {
         // Fetch existing gate first
         let existing = self.get_gate(gate_id).await?;
+
+        // Only what this update changes: a gate stored with a negative limit
+        // before limits were checked (#7705) can still be edited, also by a
+        // client that sends every field back.
+        let changed = |sent: Option<Option<i32>>, stored: Option<i32>| {
+            sent.flatten().filter(|value| Some(*value) != stored)
+        };
+        validate_gate_limits(
+            [
+                (
+                    "min_health_score",
+                    changed(input.min_health_score, existing.min_health_score),
+                ),
+                (
+                    "min_security_score",
+                    changed(input.min_security_score, existing.min_security_score),
+                ),
+                (
+                    "min_quality_score",
+                    changed(input.min_quality_score, existing.min_quality_score),
+                ),
+                (
+                    "min_metadata_score",
+                    changed(input.min_metadata_score, existing.min_metadata_score),
+                ),
+            ],
+            [
+                (
+                    "max_critical_issues",
+                    changed(input.max_critical_issues, existing.max_critical_issues),
+                ),
+                (
+                    "max_high_issues",
+                    changed(input.max_high_issues, existing.max_high_issues),
+                ),
+                (
+                    "max_medium_issues",
+                    changed(input.max_medium_issues, existing.max_medium_issues),
+                ),
+            ],
+        )?;
 
         let name = input.name.unwrap_or(existing.name);
         let description = input.description.unwrap_or(existing.description);
@@ -1753,6 +1807,27 @@ async fn lock_artifact_health(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+    Ok(())
+}
+
+/// Refuse gate limits outside their range (#7705): a minimum score outside 0
+/// to 100, or a negative issue limit, which no artifact can meet.
+fn validate_gate_limits(
+    min_scores: [(&str, Option<i32>); 4],
+    max_issues: [(&str, Option<i32>); 3],
+) -> Result<()> {
+    for (field, value) in min_scores {
+        if value.is_some_and(|score| !(0..=100).contains(&score)) {
+            return Err(AppError::Validation(format!(
+                "{field} must be between 0 and 100"
+            )));
+        }
+    }
+    for (field, value) in max_issues {
+        if value.is_some_and(|limit| limit < 0) {
+            return Err(AppError::Validation(format!("{field} must be 0 or more")));
+        }
+    }
     Ok(())
 }
 
