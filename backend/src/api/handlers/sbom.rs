@@ -1,5 +1,7 @@
 //! SBOM (Software Bill of Materials) REST API handlers.
 
+mod component_paths;
+
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -545,6 +547,12 @@ pub fn router() -> Router<SharedState> {
     Router::new()
         // SBOM operations
         .route("/", get(list_sboms).post(generate_sbom))
+        .route(
+            "/component-paths",
+            get(component_paths::lookup_component_paths)
+                .post(component_paths::index_component_paths)
+                .route_layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route("/:id", get(get_sbom).delete(delete_sbom))
         .route("/:id/components", get(get_sbom_components))
         .route("/:id/convert", post(convert_sbom))
@@ -2606,6 +2614,8 @@ async fn ensure_sbom_repo_action(
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        component_paths::lookup_component_paths,
+        component_paths::index_component_paths,
         generate_sbom,
         list_sboms,
         get_sbom,

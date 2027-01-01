@@ -27,6 +27,7 @@ pub mod ci_oidc_service;
 pub mod cluster_lock;
 pub mod cluster_work;
 pub mod component_dedup;
+pub(crate) mod component_paths;
 pub mod conda_allowlist;
 pub mod conda_identity;
 pub mod conda_recipe;
