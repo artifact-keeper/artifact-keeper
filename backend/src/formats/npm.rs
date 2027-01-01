@@ -679,6 +679,11 @@ pub fn generate_packument(
 /// shape. Every one of those is "this tarball does not state a usable
 /// identity", which the caller must treat as inconclusive, never clean.
 pub(crate) fn npm_claimed_identity(tarball: &[u8]) -> Option<(String, String)> {
+    manifest_identity(&npm_identity_manifest(tarball)?)
+}
+
+/// Read the same root manifest for identity checks and SBOM declarations.
+pub(crate) fn npm_identity_manifest(tarball: &[u8]) -> Option<serde_json::Value> {
     use crate::util::bounded_archive as bounded;
 
     // Late metadata needs a separate entry budget; both byte limits still apply (#5148).
@@ -699,11 +704,14 @@ pub(crate) fn npm_claimed_identity(tarball: &[u8]) -> Option<(String, String)> {
             return None;
         }
     };
-    identity_of_manifest(&body)
+    serde_json::from_slice(&body).ok()
 }
 
 fn identity_of_manifest(body: &[u8]) -> Option<(String, String)> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    manifest_identity(&serde_json::from_slice(body).ok()?)
+}
+
+fn manifest_identity(v: &serde_json::Value) -> Option<(String, String)> {
     let name = v.get("name")?.as_str()?.trim().to_string();
     let version = v.get("version")?.as_str()?.trim().to_string();
     (!name.is_empty() && !version.is_empty()).then_some((name, version))

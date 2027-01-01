@@ -235,7 +235,7 @@ pub(crate) fn sanitize_artifact_filename(name: &str) -> String {
 /// here for the Dependency-Track fallback on rows that carry no purl at all
 /// (scans predating that wiring, or artifacts whose coordinates were never
 /// recorded).
-fn format_to_purl_type(format: &str) -> &'static str {
+pub(crate) fn format_to_purl_type(format: &str) -> &'static str {
     match format.to_lowercase().as_str() {
         "pypi" => "pypi",
         "npm" => "npm",
@@ -1146,7 +1146,8 @@ pub fn resolve_scan_reference(body: &[u8], reference: &str) -> ScanReferenceReso
 pub(crate) const LATEST_SCANS_FOR_ARTIFACT_CTE: &str = "
 WITH latest_scans AS (
     SELECT DISTINCT ON (sr.artifact_id, sr.scan_type) sr.id
-    FROM scan_results sr
+    FROM artifact_current_scan_ids($1) current_ids
+    JOIN scan_results sr ON sr.id = current_ids.scan_result_id
     JOIN artifacts a ON a.id = sr.artifact_id
     WHERE sr.artifact_id = $1
       AND NOT a.is_deleted
@@ -7783,6 +7784,15 @@ async fn run_inline_proxy_scanners_target(
     // Attach the retained inventory. Deliberately after aggregation so the
     // counts/severity contract is computed from findings alone.
     verdict.packages = dedupe_packages(packages);
+    if let Some(pin) = target.expected_component {
+        crate::services::sbom_service::declared_license::fill_proxy_pin_license(
+            &mut verdict.packages,
+            pin,
+            &synthetic.path,
+            content,
+        )
+        .await;
+    }
     verdict.scan_completeness = scan_completeness;
     // Same contract as `packages`: attached after aggregation so the counts are
     // computed from the raw findings and this projection cannot move them.
@@ -12988,6 +12998,22 @@ impl ScannerService {
             derive_dt_project_info(repo_row, &artifact.repository_id.to_string());
         let project_name = artifact.name.as_str();
 
+        // Do not submit a delayed scan for bytes that have already been replaced.
+        let revision = match crate::services::sbom_service::ArtifactRevision::load(
+            &self.db,
+            artifact.id,
+            artifact.repository_id,
+        )
+        .await
+        {
+            Ok(revision) if revision.matches_digest(&artifact.checksum_sha256) => revision,
+            Ok(_) => return,
+            Err(e) => {
+                warn!(artifact_id = %artifact.id, error = %e, "Failed to read artifact revision for Dependency-Track");
+                return;
+            }
+        };
+
         // Build the dependency list, preferring the scan_packages inventory
         // (#903) so we forward the full dep tree even when Grype found zero
         // CVEs. DT does its own correlation and needs the components. #965.
@@ -13102,13 +13128,7 @@ impl ScannerService {
         // Generate the CycloneDX SBOM
         let sbom_service = SbomService::new(self.db.clone());
         let sbom_doc = match sbom_service
-            .generate_sbom_with_completeness(
-                artifact.id,
-                artifact.repository_id,
-                SbomFormat::CycloneDX,
-                deps,
-                completeness,
-            )
+            .generate_for_revision(&revision, SbomFormat::CycloneDX, deps, completeness, false)
             .await
         {
             Ok(doc) => doc,
@@ -22164,6 +22184,60 @@ mod tests {
                 b"MZ not-a-real-assembly".to_vec(),
             ),
         ]))
+    }
+
+    #[tokio::test]
+    async fn proxy_pin_license_uses_only_matching_package_metadata() {
+        use crate::services::sbom_service::declared_license::fill_proxy_pin_license;
+        let npm = build_tar_gz(&[
+            (
+                "package/node_modules/other/package.json",
+                br#"{"name":"other","version":"1.0","license":"ISC"}"#.to_vec(),
+            ),
+            (
+                "package/package.json",
+                br#"{"name":"demo","version":"1.0","license":"MIT"}"#.to_vec(),
+            ),
+        ]);
+        let python = build_tar_gz(&[(
+            "demo-1.0/PKG-INFO",
+            b"Name: Demo\nVersion: 1.0\nLicense-Expression: MIT\n".to_vec(),
+        )]);
+        let cargo = build_tar_gz(&[(
+            "demo-1.0/Cargo.toml",
+            b"[package]\nname = 'demo'\nversion = '1.0'\nlicense = 'MIT'\n".to_vec(),
+        )]);
+        let gem = build_tar(&[(
+            "metadata.gz",
+            gzip_bytes(b"name: demo\nversion: 1.0\nlicense: MIT\n"),
+        )]);
+        let nuget = build_zip(&[("demo.nuspec", br#"<package><metadata><id>demo</id><version>1.0</version><license type="expression">MIT</license></metadata></package>"#.to_vec())]);
+        for (ecosystem, path, archive) in [
+            (ComponentEcosystem::Npm, "demo-1.0.tgz", npm),
+            (ComponentEcosystem::Python, "demo-1.0.tar.gz", python),
+            (ComponentEcosystem::Cargo, "demo-1.0.crate", cargo),
+            (ComponentEcosystem::RubyGems, "demo-1.0.gem", gem),
+            (ComponentEcosystem::NuGet, "demo.1.0.nupkg", nuget),
+        ] {
+            let bytes = Bytes::from(archive);
+            let pin = ExpectedComponent::new(ecosystem, "demo", "1.0");
+            let mut rows = ["2.0", "1.0"].map(|v| RawPackage {
+                name: "demo".into(),
+                version: Some(v.into()),
+                license: None,
+                purl: None,
+                source_target: None,
+            });
+            let wrong = ExpectedComponent::new(ecosystem, "demo", "2.0");
+            fill_proxy_pin_license(&mut rows, &wrong, path, &bytes).await;
+            assert!(rows[0].license.is_none(), "{path}");
+            fill_proxy_pin_license(&mut rows, &pin, path, &bytes).await;
+            assert_eq!(rows[1].license.as_deref(), Some("MIT"), "{path}");
+            assert!(rows[0].license.is_none());
+            rows[1].license = Some("ISC AND MIT".into());
+            fill_proxy_pin_license(&mut rows, &pin, path, &bytes).await;
+            assert_eq!(rows[1].license.as_deref(), Some("ISC AND MIT"), "{path}");
+        }
     }
 
     /// A Maven-built jar (#4100): a zip carrying the project's own
