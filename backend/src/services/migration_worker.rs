@@ -972,6 +972,20 @@ impl MigrationWorker {
             return Ok(());
         }
 
+        let final_status = determine_final_status(total_failed, total_completed);
+        let final_status = match (final_status, config.identity_import_limitation()) {
+            (
+                MigrationJobStatus::Completed | MigrationJobStatus::CompletedWithErrors,
+                Some(warning),
+            ) => {
+                self.migration_service
+                    .record_job_warning(job_id, &warning)
+                    .await?;
+                MigrationJobStatus::CompletedWithErrors
+            }
+            (status, _) => status,
+        };
+
         // A run that walked repositories it was asked to migrate and moved no
         // counter at all is not evidence of success. It is what a source
         // whose listing quietly returned nothing looks like from the API:
@@ -1016,8 +1030,6 @@ impl MigrationWorker {
         // Update final status and stamp `finished_at`. The guarded write
         // skips paused/cancelled jobs, so a pause landing after the last
         // per-artifact check is not clobbered either (issue #3380).
-        let final_status = determine_final_status(total_failed, total_completed);
-
         if !self
             .migration_service
             .finalize_job_status(job_id, final_status)
@@ -8646,6 +8658,84 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed destination repository")
+    }
+
+    #[tokio::test]
+    async fn test_7617_worker_reports_unexecuted_identity_import_with_successful_content() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+
+        for dry_run in [false, true] {
+            let (repo, conn_id, job_id) = seed_single_repo_job(&pool, "phase-7617").await;
+            let tmp = tempfile::tempdir().unwrap();
+            if !dry_run {
+                seed_destination_repo(&pool, &repo, tmp.path()).await;
+            }
+            sqlx::query("UPDATE migration_jobs SET config = config || $2 WHERE id = $1")
+                .bind(job_id)
+                .bind(serde_json::json!({
+                    "include_users": true,
+                    "dry_run": dry_run,
+                    "assessment": {
+                        "identity_phases": {"users": {"status": "completed", "source_count": 0}}
+                    }
+                }))
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            run_enumerating_job(
+                &pool,
+                job_id,
+                &repo,
+                &[("one.tar.gz", 4)],
+                WorkerConfig {
+                    dry_run,
+                    throttle_delay_ms: 0,
+                    ..WorkerConfig::default()
+                },
+            )
+            .await;
+            let counters = read_job_counters(&pool, job_id).await;
+            assert_eq!((counters.completed_items, counters.failed_items), (1, 0));
+            assert_eq!(
+                read_job_status(&pool, job_id).await,
+                "completed_with_errors"
+            );
+            let warning = read_error_summary(&pool, job_id).await.unwrap();
+            assert!(warning.contains("does not import users"), "{warning}");
+
+            MigrationService::new(pool.clone())
+                .generate_report(job_id)
+                .await
+                .unwrap();
+            let summary: serde_json::Value =
+                sqlx::query_scalar("SELECT summary FROM migration_reports WHERE job_id = $1")
+                    .bind(job_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let phases = &summary["identity_phases"];
+            assert_eq!(phases["users"]["assessment"]["source_count"], 0);
+            assert_eq!(
+                phases["users"]["execution"],
+                if dry_run { "skipped" } else { "unsupported" }
+            );
+            assert_eq!(phases["permissions"]["execution"], "disabled");
+            assert_eq!(
+                summary["artifacts"]["migrated"].as_i64(),
+                (!dry_run).then_some(1)
+            );
+
+            sqlx::query("DELETE FROM repositories WHERE key = $1")
+                .bind(&repo)
+                .execute(&pool)
+                .await
+                .unwrap();
+            cleanup_single_repo_job(&pool, job_id, conn_id).await;
+        }
     }
 
     /// A migration job is measured against the totals the worker enumerates,

@@ -4,6 +4,7 @@ use crate::util::glob::glob_match;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
+use std::collections::BTreeMap;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -131,11 +132,14 @@ pub struct MigrationConfig {
     /// sources may not map onto one target.
     #[serde(default)]
     pub repo_mappings: std::collections::HashMap<String, String>,
-    #[serde(default = "default_true")]
+    /// Assess source users. The server currently supports assessment only.
+    #[serde(default)]
     pub include_users: bool,
-    #[serde(default = "default_true")]
+    /// Assess source groups. The server currently supports assessment only.
+    #[serde(default)]
     pub include_groups: bool,
-    #[serde(default = "default_true")]
+    /// Assess source permission targets. The server currently supports assessment only.
+    #[serde(default)]
     pub include_permissions: bool,
     /// Whether the files cached in the source's remote (Nexus `proxy`)
     /// repositories are transferred. With `false` such a repository is only
@@ -184,6 +188,100 @@ impl MigrationConfig {
             .iter()
             .any(|pattern| glob_match(pattern, source_key))
     }
+
+    pub fn requests_identity_phase(&self, phase: MigrationIdentityPhase) -> bool {
+        match phase {
+            MigrationIdentityPhase::Users => self.include_users,
+            MigrationIdentityPhase::Groups => self.include_groups,
+            MigrationIdentityPhase::Permissions => self.include_permissions,
+        }
+    }
+
+    pub fn identity_import_limitation(&self) -> Option<String> {
+        let requested: Vec<_> = MigrationIdentityPhase::ALL
+            .into_iter()
+            .filter(|&phase| self.requests_identity_phase(phase))
+            .map(MigrationIdentityPhase::key)
+            .collect();
+        if requested.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "The migration server does not import {}. Review the identity phases in the migration report.",
+                requested.join(", ")
+            ))
+        }
+    }
+}
+
+/// Identity phases named by the server migration configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationIdentityPhase {
+    Users,
+    Groups,
+    Permissions,
+}
+
+impl MigrationIdentityPhase {
+    pub const ALL: [Self; 3] = [Self::Users, Self::Groups, Self::Permissions];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Users => "users",
+            Self::Groups => "groups",
+            Self::Permissions => "permissions",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationIdentityAssessmentStatus {
+    Disabled,
+    Unassessed,
+    Unsupported,
+    Failed,
+    Completed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MigrationIdentityAssessment {
+    pub status: MigrationIdentityAssessmentStatus,
+    /// Exact count from a successful source listing. Null means no verified count.
+    pub source_count: Option<i64>,
+}
+
+impl MigrationIdentityAssessment {
+    pub fn initial(requested: bool) -> Self {
+        Self {
+            status: if requested {
+                MigrationIdentityAssessmentStatus::Unassessed
+            } else {
+                MigrationIdentityAssessmentStatus::Disabled
+            },
+            source_count: None,
+        }
+    }
+}
+
+pub type MigrationIdentityAssessments =
+    BTreeMap<MigrationIdentityPhase, MigrationIdentityAssessment>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationIdentityExecutionStatus {
+    Disabled,
+    NotRun,
+    Unsupported,
+    Skipped,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MigrationIdentityReport {
+    pub assessment: MigrationIdentityAssessment,
+    pub execution: MigrationIdentityExecutionStatus,
 }
 
 /// Whether one of `patterns` (`MigrationConfig::exclude_paths`) leaves out
@@ -795,19 +893,21 @@ mod tests {
 }
 
 /// Report summary structure
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReportSummary {
     pub duration_seconds: i64,
-    pub repositories: ItemSummary,
-    pub artifacts: ItemSummary,
-    pub users: ItemSummary,
-    pub groups: ItemSummary,
-    pub permissions: ItemSummary,
+    pub repositories: Option<ItemSummary>,
+    pub artifacts: Option<ItemSummary>,
+    pub users: Option<ItemSummary>,
+    pub groups: Option<ItemSummary>,
+    pub permissions: Option<ItemSummary>,
     pub total_bytes_transferred: i64,
+    pub failed_items_omitted: i64,
+    pub identity_phases: BTreeMap<String, MigrationIdentityReport>,
 }
 
 /// Item summary for reports
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ItemSummary {
     pub total: i64,
     pub migrated: i64,

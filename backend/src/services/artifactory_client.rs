@@ -1108,6 +1108,32 @@ impl crate::services::source_registry::SourceRegistry for ArtifactoryClient {
         self.list_repositories().await
     }
 
+    async fn count_identity_phase(
+        &self,
+        phase: crate::models::migration::MigrationIdentityPhase,
+    ) -> Result<Option<i64>, ArtifactoryError> {
+        use crate::models::migration::MigrationIdentityPhase;
+
+        #[derive(Deserialize)]
+        struct PermissionTargetName {
+            #[serde(rename = "name")]
+            _name: String,
+        }
+
+        let count = match phase {
+            MigrationIdentityPhase::Users => self.list_users().await?.len(),
+            MigrationIdentityPhase::Groups => self.list_groups().await?.len(),
+            // The repository permission target list requires an administrator.
+            // The v2 Artifactory list can be scoped to managed targets, so an
+            // empty list from that endpoint cannot establish an empty source.
+            MigrationIdentityPhase::Permissions => self
+                .get::<Vec<PermissionTargetName>>("/api/security/permissions")
+                .await?
+                .len(),
+        };
+        Ok(Some(count as i64))
+    }
+
     async fn list_artifacts(
         &self,
         repo_key: &str,
