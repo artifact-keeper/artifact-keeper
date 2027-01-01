@@ -806,7 +806,9 @@ pub struct GemSpec {
     pub platform: Option<String>,
     #[serde(default)]
     pub authors: Option<Vec<String>>,
-    #[serde(default)]
+    /// Stored under a key of its own: servers up to 1.13.10 read `email` as a
+    /// single string and serve a gemspec without dependencies when that fails.
+    #[serde(default, rename = "emails", alias = "email")]
     pub email: Option<GemEmail>,
     #[serde(default)]
     pub summary: Option<String>,
@@ -1847,7 +1849,11 @@ required_ruby_version: !ruby/object:Gem::Requirement
             let spec = RubygemsHandler::parse_gemspec_yaml(&format!("{yaml}email: {email_yaml}\n"))
                 .expect("valid gemspec");
             let json = serde_json::to_value(&spec).unwrap();
-            assert_eq!(json["email"], email_json);
+            assert_eq!(json["emails"], email_json);
+            assert!(
+                json.get("email").is_none(),
+                "servers up to 1.13.10 cannot read a list there"
+            );
             assert_eq!(
                 json["authors"],
                 serde_json::json!(["Example Author", "Another Author"])
@@ -1857,6 +1863,16 @@ required_ruby_version: !ruby/object:Gem::Requirement
             let round_trip: GemSpec = serde_json::from_value(json).unwrap();
             assert_eq!(round_trip.email, spec.email);
         }
+
+        // Metadata written before the key was renamed.
+        let stored: GemSpec = serde_json::from_value(serde_json::json!({
+            "name": "demo", "version": "1.0.0", "email": "author@example.test",
+        }))
+        .unwrap();
+        assert_eq!(
+            stored.email,
+            Some(GemEmail::Single("author@example.test".to_string()))
+        );
     }
 
     /// A real `specs.4.8.gz` written by Ruby 3.3 / RubyGems 3.5

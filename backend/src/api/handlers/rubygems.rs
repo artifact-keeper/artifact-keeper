@@ -114,10 +114,12 @@ async fn gem_info(
         HeldRows::LeftOut,
     )
     .await?;
+    // The highest release; the newest upload when there is none. The list is
+    // newest first and `max_by` keeps the last of equals, hence `rev`.
     let artifact = artifacts
         .into_iter()
         .rev()
-        .filter_map(|artifact| {
+        .map(|artifact| {
             let (_, version) = spec_index_coordinates(
                 &artifact.path,
                 artifact.name.clone(),
@@ -126,11 +128,14 @@ async fn gem_info(
             let platform = stored_platform(artifact.metadata.as_ref())
                 .unwrap_or("ruby")
                 .to_owned();
-            is_release(&version).then_some((artifact, version, platform))
+            (artifact, version, platform)
         })
         .max_by(|(_, a_version, a_platform), (_, b_version, b_platform)| {
-            compare_releases(a_version, b_version)
-                .then_with(|| (a_platform == "ruby").cmp(&(b_platform == "ruby")))
+            match (is_release(a_version), is_release(b_version)) {
+                (true, true) => compare_releases(a_version, b_version)
+                    .then_with(|| (a_platform == "ruby").cmp(&(b_platform == "ruby"))),
+                (a_release, b_release) => a_release.cmp(&b_release),
+            }
         });
 
     if let Some((artifact, version, platform)) = artifact {
@@ -3408,6 +3413,43 @@ required_ruby_version: !ruby/object:Gem::Requirement
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
 
+        f.teardown().await;
+    }
+
+    /// A gem with prereleases only is still found, as its newest upload; a
+    /// release then takes over, also when it is the lower version.
+    #[tokio::test]
+    async fn test_gem_info_falls_back_to_the_newest_prerelease_7718() {
+        let Some(f) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        for (version, expected) in [
+            ("2.0.0.rc1", "2.0.0.rc1"),
+            ("2.0.0.rc2", "2.0.0.rc2"),
+            ("1.0.0", "1.0.0"),
+            ("2.0.0.rc3", "1.0.0"),
+        ] {
+            let yaml = format!(
+                "--- !ruby/object:Gem::Specification\nname: pre-demo\n\
+                 version: !ruby/object:Gem::Version\n  version: {version}\nplatform: ruby\n"
+            );
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/{}/api/v1/gems", f.repo_key))
+                .body(Body::from(build_gem_with_yaml(&yaml)))
+                .unwrap();
+            let (status, body) = tdh::send(f.router_with_auth(super::router()), request).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+            let (status, body) = tdh::send(
+                f.router_anon(super::router()),
+                tdh::get(format!("/{}/api/v1/gems/pre-demo.json", f.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "after pushing {version}");
+            let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(info["version"], expected, "after pushing {version}");
+        }
         f.teardown().await;
     }
 
