@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use std::collections::HashSet;
 use uuid::Uuid;
 
+pub(crate) mod declared_license;
 mod subject;
 pub(crate) use subject::ArtifactIdentity;
 use subject::Subject;
@@ -873,12 +874,22 @@ impl SbomService {
         artifact_id: Uuid,
         repository_id: Uuid,
         format: SbomFormat,
-        dependencies: Vec<DependencyInfo>,
+        mut dependencies: Vec<DependencyInfo>,
         inventory_completeness: Option<&str>,
     ) -> Result<SbomDocument> {
         let identity = ArtifactIdentity::load(&self.db, artifact_id, repository_id).await?;
-        let (content, components) =
-            self.render_artifact(format, &dependencies, inventory_completeness, &identity)?;
+        let subject = identity.subject(&dependencies);
+        // Keep the component table, license summary and both wire formats
+        // consistent. A document subject alone is not a scanner observation.
+        if let Some(i) = subject.inventory_index {
+            dependencies[i].license.clone_from(&subject.package.license);
+        }
+        let (content, components) = self.render(
+            format,
+            &dependencies,
+            inventory_completeness,
+            Some(&subject),
+        )?;
 
         // Calculate content hash
         let content_str = serde_json::to_string(&content)?;
@@ -915,6 +926,7 @@ impl SbomService {
         let licenses: Vec<String> = dependencies
             .iter()
             .filter_map(|d| d.license.clone())
+            .chain(subject.package.license)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -2789,6 +2801,157 @@ mod tests {
             sha256: None,
             cpe: None,
         }
+    }
+
+    #[test]
+    fn sbom_pin_license_reads_format_declarations_and_preserves_lists() {
+        use serde_json::json;
+        for (format, metadata, expected) in [
+            ("npm", json!({"version_data":{"license":"MIT"}}), "MIT"),
+            (
+                "npm",
+                json!({"version_data":{"licenses":[{"type":"ISC"}, {"type":"MIT"}]}}),
+                "ISC AND MIT",
+            ),
+            (
+                "pypi",
+                json!({"pkg_info":{"license":"Apache-2.0"}}),
+                "Apache-2.0",
+            ),
+            (
+                "pypi",
+                json!({"pkg_info":{"license":"UNKNOWN"}, "upload_metadata":{"license_expression":"BSD-3-Clause"}}),
+                "BSD-3-Clause",
+            ),
+            ("nuget", json!({"license":"MIT"}), "MIT"),
+            (
+                "rubygems",
+                json!({"gemspec":{"licenses":["BSD-3-Clause", "MIT"]}}),
+                "BSD-3-Clause AND MIT",
+            ),
+            ("rubygems", json!({"gemspec":{"license":"ISC"}}), "ISC"),
+            (
+                "cargo",
+                json!({"license":"MIT OR Apache-2.0"}),
+                "MIT OR Apache-2.0",
+            ),
+        ] {
+            assert_eq!(
+                declared_license::stored(format, &metadata).as_deref(),
+                Some(expected),
+                "{format}"
+            );
+        }
+        assert_eq!(
+            declared_license::stored("npm", &json!({"version_data":{"license":""}})),
+            None
+        );
+        assert_eq!(
+            declared_license::stored("nuget", &json!({"licenseUrl":"https://example.test"})),
+            None
+        );
+    }
+
+    #[test]
+    fn sbom_pin_license_requires_matching_coordinates() {
+        use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
+        let pin = ExpectedComponent::new(ComponentEcosystem::Python, "My_Package", "1.0");
+        let matches =
+            |name, version, purl| declared_license::matches_pin(&pin, name, version, purl);
+        assert!(matches(
+            "my.package",
+            Some("1.0"),
+            Some("pkg:pypi/my-package@1.0")
+        ));
+        assert!(matches("my-package", Some("1.0"), None));
+        assert!(!matches("my-package", Some("2.0"), None));
+        assert!(!matches("my-package", None, None));
+        assert!(!matches("other", Some("1.0"), None));
+        assert!(!matches(
+            "my-package",
+            Some("1.0"),
+            Some("pkg:npm/my-package@1.0")
+        ));
+        assert!(!matches(
+            "my-package",
+            Some("1.0"),
+            Some("pkg:pypi/other@1.0")
+        ));
+        assert!(!matches(
+            "my-package",
+            Some("1.0"),
+            Some("pkg:pypi/my-package@2.0")
+        ));
+    }
+
+    #[tokio::test]
+    async fn sbom_pin_license_reaches_stored_components_and_summary() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let repo = seed_repo(&pool).await;
+        sqlx::query("UPDATE repositories SET format = 'npm' WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let id = seed_artifact(&pool, repo).await;
+        sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1,'npm',$2)",
+        )
+        .bind(id)
+        .bind(serde_json::json!({"version_data":{"license":"MIT"}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let name = format!("a-{id}");
+        let dep = |version: &str| conda_dep(&name, version, &format!("pkg:npm/{name}@{version}"));
+        let service = SbomService::new(pool.clone());
+        let inventory = vec![dep("0.1.0"), dep("1.0.0")];
+        let cdx = service
+            .generate_sbom(id, repo, SbomFormat::CycloneDX, inventory)
+            .await
+            .unwrap();
+        assert_eq!(cdx.license_count, 1);
+        assert_eq!(cdx.licenses, ["MIT"]);
+        assert_eq!(cdx.component_count, 2);
+        assert_eq!(
+            cdx.content["metadata"]["component"]["licenses"][0]["license"]["id"],
+            "MIT"
+        );
+        assert!(cdx.content["components"][0].get("licenses").is_none());
+        let rows = service.get_sbom_components(cdx.id).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.version.as_deref() == Some("1.0.0"))
+                .unwrap()
+                .licenses,
+            ["MIT"]
+        );
+        let spdx = service
+            .convert_sbom(cdx.id, SbomFormat::SPDX)
+            .await
+            .unwrap();
+        let described = &spdx.content["relationships"][0]["relatedSpdxElement"];
+        let root = spdx.content["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["SPDXID"] == *described)
+            .unwrap();
+        assert_eq!(root["licenseDeclared"], "MIT");
+        let mut scanned = dep("1.0.0");
+        scanned.license = Some("Apache-2.0 AND ISC".into());
+        let doc = service
+            .generate_sbom(id, repo, SbomFormat::SPDX, vec![scanned])
+            .await
+            .unwrap();
+        assert_eq!(doc.licenses, ["Apache-2.0 AND ISC"]);
+        assert_eq!(
+            doc.content["packages"][0]["licenseDeclared"],
+            "Apache-2.0 AND ISC"
+        );
+        teardown(&pool, repo).await;
     }
 
     #[tokio::test]

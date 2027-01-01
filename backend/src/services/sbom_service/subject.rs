@@ -1,7 +1,7 @@
 //! The document subject comes from the requested artifact, never from the
 //! position of a package in a scanner's (possibly empty) inventory.
 
-use super::DependencyInfo;
+use super::{declared_license, DependencyInfo};
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryFormat;
 use crate::services::scanner_service::{
@@ -114,17 +114,37 @@ impl ArtifactIdentity {
 
     pub(super) fn subject(&self, inventory: &[DependencyInfo]) -> Subject {
         let purl = self.purl();
+        let handler = self.format.handler_key();
+        let pin = self
+            .version
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| {
+                declared_license::ecosystem(handler)
+                    .map(|eco| ExpectedComponent::new(eco, &self.name, v))
+            });
         let inventory_index = inventory.iter().position(|dep| {
+            if dep
+                .sha256
+                .as_ref()
+                .is_some_and(|sha| sha != &self.checksum_sha256)
+            {
+                return false;
+            }
+            if let Some(pin) = &pin {
+                return declared_license::matches_pin(
+                    pin,
+                    &dep.name,
+                    dep.version.as_deref(),
+                    dep.purl.as_deref(),
+                );
+            }
             self.version.as_ref().is_some_and(|v| !v.is_empty())
                 && self.version == dep.version
                 && dep.purl.as_deref().map_or_else(
                     || self.name == dep.name,
                     |p| p == purl || p.split('?').next() == Some(purl.as_str()),
                 )
-                && dep
-                    .sha256
-                    .as_ref()
-                    .is_none_or(|sha| sha == &self.checksum_sha256)
         });
         let matched = inventory_index.map(|i| &inventory[i]);
         let package = DependencyInfo {
@@ -133,7 +153,10 @@ impl ArtifactIdentity {
             // Preserve any scanner qualifiers such as Maven's type.
             purl: matched.and_then(|d| d.purl.clone()).or(Some(purl)),
             sha256: Some(self.checksum_sha256.clone()),
-            license: matched.and_then(|d| d.license.clone()),
+            license: matched.and_then(|d| d.license.clone()).or_else(|| {
+                pin.as_ref()?;
+                declared_license::stored(handler, self.metadata.as_ref()?)
+            }),
             cpe: matched.and_then(|d| d.cpe.clone()),
         };
         Subject {

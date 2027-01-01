@@ -751,7 +751,12 @@ impl PypiHandler {
             "author-email" => info.author_email = Some(value.to_string()),
             "maintainer" => info.maintainer = Some(value.to_string()),
             "maintainer-email" => info.maintainer_email = Some(value.to_string()),
-            "license" => info.license = Some(value.to_string()),
+            // PEP 639 expressions take precedence over the older free-form
+            // field regardless of header order.
+            "license-expression" if !value.trim().is_empty() => {
+                info.license = Some(value.to_string())
+            }
+            "license" if info.license.is_none() => info.license = Some(value.to_string()),
             "classifier" => {
                 info.classifiers
                     .get_or_insert_with(Vec::new)
@@ -1498,6 +1503,18 @@ pub(crate) mod tests {
     // ========================================================================
     // parse_pkg_info tests
     // ========================================================================
+
+    #[test]
+    fn pkg_info_license_expression_precedes_legacy_license() {
+        for headers in [
+            "License-Expression: BSD-3-Clause",
+            "License: UNKNOWN\nLicense-Expression: BSD-3-Clause",
+            "License-Expression: BSD-3-Clause\nLicense: UNKNOWN",
+        ] {
+            let info = PypiHandler::parse_pkg_info(&format!("Name: sample\n{headers}\n")).unwrap();
+            assert_eq!(info.license.as_deref(), Some("BSD-3-Clause"));
+        }
+    }
 
     #[test]
     fn test_parse_pkg_info() {
