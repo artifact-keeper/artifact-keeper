@@ -71,7 +71,13 @@ pub(super) async fn index_component_paths(
     require_repo_admin(&auth, repo_id, &state.permission_service).await?;
 
     let source = query.source;
-    let digest = query.checksum_sha256.clone();
+    let normalized = query.checksum_sha256.to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation(
+            "Expected a 64-digit SHA-256 checksum".into(),
+        ));
+    }
+    let digest = normalized.clone();
     let (graph, keys) =
         environment_lock::run_lockfile_job(move || Graph::parse(source, &body, &digest)).await?;
     // Check and lock the selected revision in the write statement. The
@@ -79,22 +85,27 @@ pub(super) async fn index_component_paths(
     let (evidence_id, indexed_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
         "INSERT INTO component_path_evidence
             (artifact_id, repository_id, checksum_sha256, source, submitted_by, identities, graph)
-         SELECT a.id, a.repository_id, a.checksum_sha256, $4, $5, $6, $7
+         SELECT a.id, a.repository_id, LOWER(a.checksum_sha256), $4, $5, $6, $7
          FROM artifacts a WHERE a.id = $1 AND a.repository_id = $2
-            AND a.checksum_sha256 = $3 AND NOT a.is_deleted FOR SHARE
+            AND LOWER(a.checksum_sha256) = $3 AND NOT a.is_deleted FOR SHARE
          ON CONFLICT (artifact_id, source) DO UPDATE SET
             id = EXCLUDED.id, repository_id = EXCLUDED.repository_id,
             checksum_sha256 = EXCLUDED.checksum_sha256, submitted_by = EXCLUDED.submitted_by,
             indexed_at = EXCLUDED.indexed_at, identities = EXCLUDED.identities, graph = EXCLUDED.graph
          RETURNING id, indexed_at"
-    ).bind(query.artifact_id).bind(repo_id).bind(&query.checksum_sha256)
+    ).bind(query.artifact_id).bind(repo_id).bind(&normalized)
         .bind(source.label()).bind(auth.user_id).bind(&keys).bind(DbJson(graph))
         .fetch_optional(&state.db).await?
         .ok_or_else(|| AppError::Conflict("Artifact revision differs from submitted SHA-256".into()))?;
-    write_sbom_audit(&state, AuditAction::SbomGenerated, auth.user_id, query.artifact_id,
+    write_sbom_audit(
+        &state,
+        AuditAction::SbomGenerated,
+        auth.user_id,
+        query.artifact_id,
         serde_json::json!({"component_evidence_id": evidence_id, "source": source.label(),
-            "checksum_sha256": query.checksum_sha256, "repository_id": repo_id, "operator_supplied": true})
-    ).await;
+            "checksum_sha256": normalized, "repository_id": repo_id, "operator_supplied": true}),
+    )
+    .await;
     Ok(Json(IndexedComponentEvidence {
         evidence_id,
         indexed_at,
@@ -183,7 +194,7 @@ pub(super) async fn lookup_component_paths(
             JOIN artifacts a ON a.id = c.artifact_id AND a.repository_id = c.repository_id
             JOIN repositories r ON r.id = c.repository_id
             WHERE NOT a.is_deleted AND r.key NOT LIKE '~deleting~%' AND r.format <> 'mcp' AND r.repo_type IN ('local', 'staging')
-              AND (c.checksum_sha256 IS NULL OR c.checksum_sha256 = a.checksum_sha256)
+              AND (c.checksum_sha256 IS NULL OR c.checksum_sha256 = LOWER(a.checksum_sha256))
               AND ($4::uuid[] IS NULL OR c.repository_id = ANY($4))
               AND ($5::uuid IS NULL OR c.repository_id = $5)
             ORDER BY c.artifact_id, c.source, c.row_id LIMIT $6 OFFSET $7
@@ -270,7 +281,7 @@ mod tests {
         let hidden = Fixture::setup("local", "generic").await.unwrap();
         let name = format!("impact-{}", Uuid::new_v4());
         let digest = "a".repeat(64);
-        let id = seed(&fx, "visible", &digest).await;
+        let id = seed(&fx, "visible", &digest.to_ascii_uppercase()).await;
         let hidden_id = seed(&hidden, "secret", &digest).await;
         let body = json!({
             "bomFormat":"CycloneDX",
@@ -309,6 +320,12 @@ mod tests {
                 .await
                 .0,
             StatusCode::CONFLICT
+        );
+        assert_eq!(
+            tdh::send(router(&fx, admin.clone()), import(id, "invalid"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
         );
         for artifact in [id, id, hidden_id] {
             let (status, bytes) =
