@@ -130,6 +130,8 @@ vulnerabilities AS (
            ls.oci_image,
            CASE WHEN ls.oci_image IS NOT NULL THEN ls.checksum_sha256 END AS oci_checksum,
            ARRAY_AGG(DISTINCT sf.artifact_id) AS finding_artifact_ids,
+           ARRAY_AGG(DISTINCT sf.artifact_id) FILTER (WHERE NOT sf.is_acknowledged)
+               AS open_artifact_ids,
            {key} AS advisory,
            MAX({rank}) AS severity_rank,
            BOOL_AND(sf.is_acknowledged) AS acknowledged

@@ -556,21 +556,34 @@ fn cve_drilldown_by_artifact_sql(scope: FindingScope) -> String {
     let n = usize::from(!matches!(scope, FindingScope::All));
     format!(
         r#"{cte}
-, grouped AS (
-    SELECT
-        MIN(v.artifact_id::text)::uuid AS artifact_id,
-        a.repository_id,
-        COUNT(*) FILTER (WHERE v.severity_rank = 4) AS critical,
-        COUNT(*) FILTER (WHERE v.severity_rank = 3) AS high,
-        COUNT(*) FILTER (WHERE v.severity_rank = 2) AS medium,
-        COUNT(*) FILTER (WHERE v.severity_rank = 1) AS low,
-        COUNT(*) AS artifact_total
+, candidates AS (
+    -- For each filtered advisory, prefer tags where it is still actionable.
+    -- A fully acknowledged advisory can be viewed through any reporting tag.
+    SELECT a.repository_id, v.oci_image, v.oci_checksum, v.advisory, v.severity_rank,
+           tag.id, COUNT(*) FILTER (WHERE NOT v.acknowledged) OVER w AS open_coverage,
+           COUNT(*) OVER w AS coverage,
+           CASE WHEN tag.id = v.artifact_id THEN v.severity_rank END AS preferred_rank
     FROM vulnerabilities v
     JOIN artifacts a ON a.id = v.artifact_id
+    CROSS JOIN LATERAL UNNEST(COALESCE(v.open_artifact_ids, v.finding_artifact_ids)) tag(id)
     WHERE (${rank}::int IS NULL OR v.severity_rank = ${rank})
       AND (${ack}::bool IS NULL OR v.acknowledged = ${ack})
-    GROUP BY a.repository_id, v.oci_image, v.oci_checksum,
-             CASE WHEN v.oci_image IS NULL THEN v.artifact_id END
+    WINDOW w AS (PARTITION BY tag.id)
+), grouped AS (
+    -- Tags may have disjoint scans. Prefer open coverage, then total coverage.
+    -- Break ties with the highest-severity advisory's own preferred tag.
+    SELECT
+        (ARRAY_AGG(id ORDER BY open_coverage DESC, coverage DESC,
+                   preferred_rank DESC NULLS LAST, id))[1] AS artifact_id,
+        repository_id,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 4) AS critical,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 3) AS high,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 2) AS medium,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 1) AS low,
+        COUNT(DISTINCT advisory) AS artifact_total
+    FROM candidates
+    GROUP BY repository_id, oci_image, oci_checksum,
+             CASE WHEN oci_image IS NULL THEN id END
 )
 SELECT
     g.artifact_id,

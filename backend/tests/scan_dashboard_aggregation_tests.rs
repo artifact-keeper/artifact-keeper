@@ -310,14 +310,19 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
         .unwrap();
     let shared = "a".repeat(64);
     let other = "b".repeat(64);
+    // Give the less complete tag the smaller UUID so UUID ordering cannot
+    // accidentally select the tag that shows both advisories.
     let mut tag_ids = Vec::new();
-    for (path, checksum, findings) in [
+    for _ in 0..4 {
+        tag_ids.push(create_test_artifact(&pool, repo_id).await);
+    }
+    tag_ids.sort();
+    for (&artifact_id, (path, checksum, findings)) in tag_ids.iter().zip([
         ("v2/team/demo/manifests/1.0", &shared, 1),
         ("v2/team/demo/manifests/stable", &shared, 2),
         ("v2/team/other/manifests/stable", &shared, 1),
         ("v2/team/demo/manifests/2.0", &other, 1),
-    ] {
-        let artifact_id = create_test_artifact(&pool, repo_id).await;
+    ]) {
         sqlx::query(
             "UPDATE artifacts SET path = $2, checksum_sha256 = $3, storage_key = $4 WHERE id = $1",
         )
@@ -330,7 +335,6 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
         .unwrap();
         create_scans_with_findings(&svc, &pool, artifact_id, repo_id, "dependency", 1, findings)
             .await;
-        tag_ids.push(artifact_id);
     }
 
     let score = svc.recalculate_score(repo_id).await.unwrap();
@@ -359,6 +363,9 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
     assert_eq!(total, 3);
     assert_eq!(affected[0].critical, 1);
     assert_eq!(affected[0].high, 1);
+    assert_eq!(affected[0].total, 2);
+    assert_eq!(affected[0].artifact_id, tag_ids[1]);
+    assert_eq!(affected[0].artifact_path, "v2/team/demo/manifests/stable");
 
     // Force the lower UUID to be an acknowledged alias. A UUID-only choice
     // would send the operator to a tag that cannot acknowledge the open CVE.
@@ -372,7 +379,15 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
     .execute(&pool)
     .await
     .unwrap();
-    let acknowledge = |tag: Uuid, expiry: chrono::DateTime<chrono::Utc>| {
+    // Both tags are open, but only one reports the filtered severity.
+    let (critical_rows, _) = sbom
+        .list_affected_artifacts(Some(repo_id), Some(4), Some(false), 10, 0)
+        .await
+        .unwrap();
+    assert!(critical_rows.iter().any(|r| r.artifact_id == critical));
+    assert!(!critical_rows.iter().any(|r| r.artifact_id == low));
+
+    let acknowledge = |tag: Uuid, expiry: chrono::DateTime<chrono::Utc>, cve: &'static str| {
         sqlx::query(
             "INSERT INTO finding_acknowledgements
            (lineage_id, repository_id, checksum_sha256, finding_class, advisory_key,
@@ -380,16 +395,19 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
          SELECT gen_random_uuid(), $1, $2, finding_class, finding_advisory_key(cve_id, title),
                 finding_component_key(affected_component), finding_component_key(affected_version),
                 finding_severity_rank(severity), 'api', $4
-         FROM scan_findings WHERE artifact_id = $3 AND cve_id = 'CVE-2024-0000'",
+         FROM scan_findings WHERE artifact_id = $3 AND cve_id = $5",
         )
         .bind(repo_id)
         .bind(&shared)
         .bind(tag)
         .bind(expiry)
+        .bind(cve)
         .execute(&pool)
     };
     let first_expiry = chrono::Utc::now() + chrono::Duration::days(1);
-    acknowledge(low, first_expiry).await.unwrap();
+    acknowledge(low, first_expiry, "CVE-2024-0000")
+        .await
+        .unwrap();
     let (open, _) = sbom
         .list_cve_findings(Some(repo_id), None, Some(false), 10, 0)
         .await
@@ -402,9 +420,13 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
     assert_eq!(row.affected_component.as_deref(), Some("libtest"));
 
     // Once both are acknowledged, the lower-severity alias reopens first.
-    acknowledge(critical, first_expiry + chrono::Duration::days(1))
-        .await
-        .unwrap();
+    acknowledge(
+        critical,
+        first_expiry + chrono::Duration::days(1),
+        "CVE-2024-0000",
+    )
+    .await
+    .unwrap();
     let (ack, _) = sbom
         .list_cve_findings(Some(repo_id), None, Some(true), 10, 0)
         .await
@@ -414,6 +436,21 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
         row.acknowledgement_expires_at.unwrap().timestamp(),
         first_expiry.timestamp()
     );
+
+    // Two acknowledged advisories on stable must not hide the only open one.
+    acknowledge(critical, first_expiry, "CVE-2024-0001")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE scan_findings SET cve_id = 'CVE-2024-9999' WHERE artifact_id = $1")
+        .bind(low)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (mixed, _) = sbom
+        .list_affected_artifacts(Some(repo_id), None, None, 10, 0)
+        .await
+        .unwrap();
+    assert!(mixed.iter().any(|r| r.artifact_id == low && r.total == 3));
 
     cleanup(&pool, repo_id).await;
 }
