@@ -1069,6 +1069,7 @@ async fn list_gates(
     request_body = CreateGateRequest,
     responses(
         (status = 200, description = "Quality gate created", body = GateResponse),
+        (status = 400, description = "A limit is outside its range", body = crate::api::openapi::ErrorResponse),
         (status = 422, description = "Validation error", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1140,6 +1141,7 @@ async fn get_gate(
     request_body = UpdateGateRequest,
     responses(
         (status = 200, description = "Quality gate updated", body = GateResponse),
+        (status = 400, description = "A limit is outside its range", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Quality gate not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1635,6 +1637,151 @@ mod tests {
         assert_eq!(&answers[0], nullable, "left out: kept");
         assert_eq!(answers[1], nulls, "null: removed");
         assert_eq!(&answers[2], nullable, "a value: set");
+    }
+
+    /// #7705: a score outside 0 to 100 and a negative issue limit answer 400
+    /// naming the field, on create and on update, and store nothing. 0, 100 and
+    /// `null` are limits. A gate stored with a negative limit before the check
+    /// still loads and can be edited and deleted.
+    #[tokio::test]
+    async fn test_gate_limits_outside_their_range_are_refused_db_7705() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let create = |mut body: serde_json::Value| {
+            body["name"] = format!("gate-7705-{repo_id}").into();
+            body["repository_id"] = repo_id.to_string().into();
+            super::create_gate(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let update = |id: Uuid, body: serde_json::Value| {
+            super::update_gate(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Path(id),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let bad = [
+            ("min_health_score", 101),
+            ("min_health_score", -1),
+            ("min_security_score", 101),
+            ("min_quality_score", -1),
+            ("min_metadata_score", 101),
+            ("max_critical_issues", -1),
+            ("max_high_issues", -5),
+            ("max_medium_issues", -1),
+        ];
+
+        let mut created = Vec::new();
+        for (field, value) in bad {
+            created.push((field, create(serde_json::json!({ field: value })).await));
+        }
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM quality_gates WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count gates");
+
+        let edges = serde_json::json!({
+            "min_health_score": 100,
+            "min_security_score": 0,
+            "min_quality_score": null,
+            "min_metadata_score": 100,
+            "max_critical_issues": 0,
+            "max_high_issues": 0,
+            "max_medium_issues": null,
+        });
+        let gate = create(edges.clone()).await.expect("limits at the edges").0;
+        let mut updated = Vec::new();
+        for (field, value) in bad {
+            updated.push((
+                field,
+                update(gate.id, serde_json::json!({ field: value })).await,
+            ));
+        }
+        let after = super::get_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(gate.id),
+        )
+        .await
+        .expect("gate after refused updates")
+        .0;
+        let edge_update = update(gate.id, edges.clone()).await;
+
+        // A row from before the check.
+        sqlx::query("UPDATE quality_gates SET max_high_issues = -5 WHERE id = $1")
+            .bind(gate.id)
+            .execute(&pool)
+            .await
+            .expect("store a negative limit");
+        let old_loads = super::get_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(gate.id),
+        )
+        .await;
+        let old_edited = update(gate.id, serde_json::json!({ "description": "edited" })).await;
+        let old_sent_back = update(
+            gate.id,
+            serde_json::json!({ "description": "again", "max_high_issues": -5 }),
+        )
+        .await;
+        let old_worse = update(gate.id, serde_json::json!({ "max_high_issues": -6 })).await;
+        let old_fixed = update(gate.id, serde_json::json!({ "max_high_issues": 3 })).await;
+        sqlx::query("UPDATE quality_gates SET max_high_issues = -5 WHERE id = $1")
+            .bind(gate.id)
+            .execute(&pool)
+            .await
+            .expect("store a negative limit");
+        let old_deleted = super::delete_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Path(gate.id),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM quality_gates WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, admin).await;
+
+        for (what, answers) in [("create", created), ("update", updated)] {
+            for (field, answer) in answers {
+                match answer {
+                    Err(AppError::Validation(msg)) => {
+                        assert!(msg.contains(field), "{what} {field}: {msg}")
+                    }
+                    other => panic!("{what} {field}: expected a 400, got {other:?}"),
+                }
+            }
+        }
+        assert_eq!(stored, 0, "a refused create stores nothing");
+        let after = serde_json::to_value(after).unwrap();
+        for (field, value) in edges.as_object().unwrap() {
+            assert_eq!(&after[field], value, "{field} after refused updates");
+        }
+        assert!(edge_update.is_ok(), "{edge_update:?}");
+        assert_eq!(
+            old_loads.expect("an old gate loads").0.max_high_issues,
+            Some(-5)
+        );
+        assert!(old_edited.is_ok(), "unrelated edit: {old_edited:?}");
+        assert!(old_sent_back.is_ok(), "unchanged limit: {old_sent_back:?}");
+        assert!(
+            matches!(old_worse, Err(AppError::Validation(_))),
+            "{old_worse:?}"
+        );
+        assert_eq!(old_fixed.expect("a valid limit").0.max_high_issues, Some(3));
+        assert!(old_deleted.is_ok(), "{old_deleted:?}");
     }
 
     // -----------------------------------------------------------------------
