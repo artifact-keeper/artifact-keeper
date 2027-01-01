@@ -257,7 +257,8 @@ impl QualityCheckService {
         //    version and extracted metadata, never the content.
         if format_carries_package_metadata(&format) {
             let meta_checker = MetadataCompletenessChecker;
-            let meta_output = meta_checker.check(
+            let meta_output = meta_checker.check_for_format(
+                &format,
                 &artifact.name,
                 artifact.version.as_deref(),
                 metadata.as_ref().map(|m| &m.metadata),
