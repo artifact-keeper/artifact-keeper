@@ -3854,11 +3854,19 @@ impl ScanResultService {
         // neither: its status is derived the way `RepoSecurityScore::status`
         // does (a floored letter or a fail-closed flag reads `incomplete`),
         // and its letter is the stored one unless it was floored.
+        // #7701: scans of deleted artifacts are left out, as in `list_scans`,
+        // so the tile equals that list's total. The condition has no parameter,
+        // so a cached plan is no worse than a fresh one (unlike #5244).
+        // Subtracting them is cheaper than testing every scan: few artifacts
+        // are in the trash, and both counts see the same snapshot.
         let (repos_with_scanning, total_scans): (i64, i64) = sqlx::query_as(
             r#"
             SELECT
                 (SELECT COUNT(*) FROM scan_configs WHERE scan_enabled = true),
                 (SELECT COUNT(*) FROM scan_results)
+                - (SELECT COUNT(*) FROM scan_results s
+                     JOIN artifacts a ON a.id = s.artifact_id
+                    WHERE a.is_deleted)
             "#,
         )
         .fetch_one(&self.db)
@@ -6128,6 +6136,44 @@ mod tests {
                 .await
                 .expect("score after rescan");
             assert_agree("after the rescan", &views().await, 0, 1, 1, 1);
+        }
+
+        /// #7701: the dashboard's Total Scans is the total of the scan list,
+        /// before and after a scanned artifact is deleted.
+        ///
+        /// Own database: both count every repository's scans.
+        #[tokio::test]
+        async fn total_scans_leaves_out_deleted_artifacts_7701() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = iso.pool.clone();
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let (kept, _) = insert_test_artifact(&pool, repo_id, "kept").await;
+            let (gone, _) = insert_test_artifact(&pool, repo_id, "gone").await;
+            let scans = [(kept, "grype"), (gone, "grype"), (gone, "dependency")];
+            for (artifact_id, scan_type) in scans {
+                svc.create_scan_result(artifact_id, repo_id, scan_type)
+                    .await
+                    .expect("create scan");
+            }
+            let totals = || async {
+                let dash = svc.get_dashboard_summary().await.expect("dashboard");
+                let (_, listed) = svc
+                    .list_scans(None, None, None, None, 0, 10)
+                    .await
+                    .expect("scan list");
+                (dash.total_scans, listed)
+            };
+
+            assert_eq!(totals().await, (3, 3), "before the delete");
+            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+                .bind(gone)
+                .execute(&pool)
+                .await
+                .expect("delete artifact");
+            assert_eq!(totals().await, (1, 1), "after the delete");
         }
 
         /// Build a completed source scan with one High finding.
