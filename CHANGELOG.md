@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.13.10] - 2027-01-01
+
+**1.13.10 fixes two security problems (one high, one medium) and adds smaller hardening. It adds no database migrations and no new settings, and you can upgrade directly from any 1.13 release.** If you store artifacts in Azure over `http://` with a service principal or managed identity, read the Azure entry first (#7747).
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Fixed
+
+- **A sync policy with a selector or artifact filter of the wrong shape is refused with `400`** (#7747). Creating, updating or previewing a policy silently replaced a `repo_selector`, `peer_selector` or `artifact_filter` that could not be read with the default. A filter like `{"include_paths": "release/*"}` (text instead of a list) was therefore stored as no filter, and every artifact of the matched repositories was synced. The error now names the field and the problem. Stored policies are not affected and keep working. A field name that the server does not know is still ignored.
+
+### Security
+
+- **`SCANNER_FS_MAX_UPLOAD_BYTES` now also limits the files the scanner adapter extracts** (#7747). An upload whose files add up to more than the limit is answered `413`, like an archive over the limit.
+
+- **Azure storage with a service principal or managed identity refuses an `http://` endpoint** (#7747). With no `AZURE_STORAGE_ACCESS_KEY` set, an `http://` value in `AZURE_STORAGE_ENDPOINT` was used as is, and the Azure access token went over the network unencrypted. Such an endpoint now needs `ALLOW_HTTP_INTEGRATIONS=1`, as it already did with an access key. The managed identity metadata request still uses plain HTTP, because Azure offers nothing else. The startup warning now says that requests to the endpoint will be refused. Azure downloads also no longer send a `Referer` header, which could give a signed URL to another host after a redirect.
+
+  Upgrade: if you use a service principal or managed identity and `AZURE_STORAGE_ENDPOINT` starts with `http://`, change it to `https://` before upgrading, or set `ALLOW_HTTP_INTEGRATIONS=1`. Storage requests fail otherwise.
+
+- **Image builds no longer pass the server's OpenTelemetry settings to `buildctl`** (#7747). `buildctl` inherited the `OTEL_*` variables, and with a malformed `OTEL_EXPORTER_OTLP_HEADERS` it printed the faulty entry, which can hold the collector's credential, into the build log that everyone who can see the repository can read. The variables are now removed for `buildctl`, so its own trace spans no longer reach the collector. The server's telemetry is unchanged.
+
+- **Dependency-Track project routes accept only a UUID as the project id** (#7747). The findings, components, violations and current-metrics routes put the id from the request into the Dependency-Track URL unchecked, so an administrator could make the server send its API key to other paths of the same Dependency-Track host. They now answer `400` for an id that is not a UUID, as the metrics history route already did.
+
+- **npm publish metadata is now limited to 4 MiB, apart from the tarball (#7747).** The `versions` and `dist-tags` of one `npm publish` are now limited to 4 MiB together and a larger document is answered `413`; the tarball keeps `MAX_UPLOAD_SIZE`. npm publish, unpublish, audit and dist-tag requests and Bazel `source.json` uploads also use less memory, because only the parts the server needs are parsed.
+
+- **The OpenSCAP service reads at most 64 KiB of an image's `os-release` file** (#7747). It read the file line by line without a limit, so an image with a very large `os-release` on a single line could use up the service's memory. Real files are far smaller, so scan results do not change.
+
+- **Repository settings and small package-format requests are now limited to 1 MiB for signed-in callers too (#7747).** Creating and changing repositories, members and settings under `/api/v1/repositories`, and the format requests that carry no artifact (logins, npm dist-tags, Git LFS batch, verify and locks, conda attestations and withdrawals, MCP registry entries, Bazel `source.json`), are now limited to 1 MiB. Five requests have a larger limit because their documents can be larger: the cache-seed manifest and the conda channel allowlist 4 MiB, the two npm audit calls 16 MiB when signed in (compressed or not), and npm unpublish of a single version 64 MiB, since the client sends the whole package document. Artifact uploads of every kind keep `MAX_UPLOAD_SIZE`. A larger request is answered `413`. `CONTROL_BODY_LIMIT_BYTES` raises the default; Git LFS, conda attestations, Bazel `source.json` and the larger limits above are fixed.
+
+- **RSA signing uses blinding** (#7747). The private-key operation is now randomized for repository metadata signatures (Alpine, Conda, Hex), Google Cloud Storage tokens and signed URLs, and CloudFront signed URLs, so that signing times cannot be used to learn about the key (RUSTSEC-2023-0071). The signatures are byte for byte the same as before, and no key needs to be replaced. OpenPGP signatures are made by another library and are not covered.
+
+- **Every file is sent whole to the scanner adapter** (#7747). This corrects scan results that could be incomplete. The scanner adapter 1.7.7 has a matching fix and refuses an upload with an entry type it cannot store.
+
+  Upgrade: scan artifacts again that were scanned through the scanner adapter (`TRIVY_ADAPTER_URL`) before this release.
+
+- **The debug form of a user record no longer contains secrets** (#7747). It printed the password hash, the TOTP secret and the TOTP backup codes, which would have reached the log if a user or a validated API token was ever logged that way. No such log line was found; this is a safeguard. The fields now read `[REDACTED]`.
+
 ## [1.13.9] - 2026-12-31
 
 **1.13.9 fixes 25 bugs. It adds no database migrations, no new settings and no security fixes, and you can upgrade directly from any 1.13 release.** If you use lifecycle policies that delete by tag pattern, preview them after the upgrade: patterns that matched nothing before now work (#7651).
