@@ -9,6 +9,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.13.11] - 2027-01-01
+
+**1.13.11 fixes 23 bugs, all reported by @matthiasmast. It adds no database migrations, no new settings and no security fixes, and you can upgrade directly from any 1.13 release.** If more than one quality gate is enabled at the same level, read the entry for #7685 first: the newest one now applies.
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Fixed
+
+- **Deleting a cached file in a remote repository now says what to do instead of answering "not found" or a false success** (#7657). Deleting a cached npm tarball answered 404, and deleting a cached Docker tag answered 200 or 202 although the cached copy stayed. Both are now refused and nothing changes: the REST delete answers 400 and names cache invalidation, and `DELETE /v2/<name>/manifests/<reference>` answers 405. Removing a cached copy still needs repository admin.
+
+  `POST /api/v1/repositories/{key}/cache/invalidate` on the manifest path of a Docker tag now also removes the tag from the grouped view. The next pull fetches it from upstream again, so that pull fails while the upstream is not reachable.
+
+- **The package catalog no longer shows a prerelease as the latest version when a release exists** (#7660). Publishing 1.0.0 and then 1.0.0-rc.1 made the release candidate "Latest", and so did 2.0.0-beta.1 next to 1.10.0, so the install command on the package page installed a prerelease. A release now ranks above every prerelease of the package, in the "Latest Version" and in the version list, and a package with only prereleases still shows its newest one. What counts as a prerelease follows the format where it defines that (npm, Cargo, PyPI, NuGet, Helm, Go and other SemVer formats), and otherwise words such as `alpha`, `beta`, `rc` and `SNAPSHOT`. Debian and RPM revisions such as `1.0-1` are still newer than `1.0`. The npm `latest` dist-tag is not read, so a tag pinned to an older release line can still differ from the catalog. Curation rules are unchanged. A package that already shows a prerelease is corrected the next time a release is published or a version is deleted.
+
+- **Asking for a scan of an artifact that is already being scanned no longer leaves scan rows that later turn into failures** (#7663). With the scan queue on (`SCAN_QUEUE_ENABLED=true`), the second request created scan rows that no worker would finish: one for each scanner that had not recorded a result to reuse, and one for every scanner with `bypass_dedup`. After 30 minutes they were marked failed, which lowered the repository's grade and, under a policy with `block_on_fail`, could refuse a clean artifact. A second forced request before the first had started left the first request's rows behind in the same way.
+
+  A request made while a scan runs now creates nothing. It answers `artifacts_queued: 0` and returns the ids of the running scan. A request made while a scan is waiting joins it and returns the same ids, and the scan is forced if either request asked for that. An artifact that already has such a failed row is cleared by a new scan.
+
+- **Quality checks read the metadata stored by npm and PyPI uploads** (#7664). A package with a description, license, author and homepage could receive a score of 20. For these two formats, `UNKNOWN` and empty objects no longer count as a value. Run the check again to refresh existing scores and findings.
+
+- **Creating, editing, deactivating and deleting a service account is now recorded in the audit log** (#7667). Only its tokens were. The entries use the actions of normal users (`USER_CREATED`, `USER_UPDATED`, `USER_DELETED`), carry `"is_service_account": true`, and name the administrator and the account.
+
+- **A refused or expired OIDC login ends on the sign-in error page instead of raw JSON** (#7668). When the provider answers with an error, or the login state is unknown, used or expired, the OIDC callback sends a browser to `/callback?error=<code>`, which explains the error and links back to the login.
+
+  The code comes from a fixed list (`access_denied`, `invalid_request`, `server_error`, `temporarily_unavailable`, `expired`, `login_failed`). The text the provider sent is never put in the address. A client whose `Accept` header does not list `text/html` still gets the 401 or 400 JSON answer.
+
+- **The stale artifacts list counts pulls through a remote repository** (#7671). Pulls through a remote repository are recorded in the proxy download history, but the list read only the history of hosted downloads, so images pulled every day were listed as never downloaded. For remote repositories the count and the last download now include the proxy pulls of the same digest. Other repositories are unchanged.
+
+- **The download count of a container package no longer grows with the number of tags on an image** (#7672). Every tag reports the pulls of the image it names, and the package added those numbers up, so one pull of an image with four tags counted four times. The package total now counts each image once. The number next to a tag is unchanged: it is the pulls of that image, because a pull by digest names no tag, so the package total can be lower than the sum over its tags. Counts are computed when they are read, so existing packages show the right number at once. Other formats are unchanged.
+
+- **"Latest Version" of a container package is now its highest version tag, not a tag that starts with a letter** (#7676). Tags were compared as text, so `sha-abc` or `r7` stood above `2.1.0` even on an older image, and the package showed the size of that image. A tag that looks like a version now always wins over one that does not: an optional `v` and one to four numbers, such as `1`, `v2.1` or `2.1.0-alpine`. Dates such as `20240101`, commit hashes of digits only, `latest` and `sha-abc` are not versions. The highest number wins, whichever was pushed last, and a prerelease such as `3.0.0-rc1` does not replace a release. An image without any version tag shows the tag pushed last. In a remote repository pulling a tag is not a push, so there the order of the pulls does not matter. The version list uses the same order. A package that already shows the wrong tag is corrected when its next version tag is pushed or pulled, or when the shown tag is deleted.
+
+- **With several enabled quality gates on one level, the newest one applies, and editing a gate no longer changes which one that is** (#7685). When a repository had two enabled gates, or there were two enabled global gates, the order between them was not defined, so changing only a description could put the other gate in force. The gate created last now applies, the same rule as for license policies. A gate of the repository still goes before a global one.
+
+  Upgrade: if two or more gates are enabled on one level, the gate in force may change with this release. The newest one wins even if it is looser than the one that applied before. To find such gates, list them with `GET /api/v1/quality/gates` and look for more than one entry with `is_enabled: true` and the same `repository_id` (`null` for global gates); the one with the latest `created_at` applies. Disable the gates that should not apply.
+
+- **Hosted RubyGems preserves gemspec metadata and selects the highest release** (#7695, #7718). Pushes retain the required Ruby version, authors, email and licenses in the served quick gemspec. The latest index selects the highest release for each platform and the gem API returns the highest release version, or the newest upload if a gem has prereleases only. Prereleases appear in the prerelease index.
+
+  To restore missing gemspec fields for a gem uploaded before this fix, remove the existing artifact and re-publish its original `.gem` file.
+
+- **The storage breakdown counts a cached container image once** (#7697). The manifests that a remote Docker repository caches were counted both as stored artifacts and as proxy artifacts, and set the repository's last upload although nothing was uploaded. They are now counted as proxy artifacts only. The daily per-repository snapshot follows the same rule, so the artifact count of a remote Docker repository drops once in its trend.
+
+  The artifact total on the dashboard still includes these manifests. It comes from counters in the database and needs a migration, which follows in a later release.
+
+- **Total Scans on the security dashboard no longer counts the scans of deleted artifacts** (#7701). `total_scans` in `GET /api/v1/security/dashboard` counted every stored scan, while the scan list leaves out artifacts in the trash, so the two numbers differed after a delete. Both now count the same scans. The number drops after the upgrade if scanned artifacts are in the trash.
+
+- **Storage growth no longer shows +100% on an installation younger than the period** (#7703). Without a snapshot from the start of the period, growth was measured from zero bytes. It is now measured from the oldest snapshot in the period, and `period_start` in the answer of `GET /api/v1/admin/analytics/storage/growth` is the date of that snapshot. With a single snapshot the growth is 0%.
+
+- **The Monitoring page no longer shows services that were removed from the configuration** (#7704). The last status of a service that is no longer checked stayed on the page and was counted as unhealthy. `GET /api/v1/admin/monitoring/alerts` now returns only the services the health monitor checks. The stored status and the health log are kept.
+
+- **A quality gate limit outside its range answers 400 and names the field** (#7705). `POST /api/v1/quality/gates` and `PUT /api/v1/quality/gates/{id}` answered 500 for a minimum score above 100 or below 0, and accepted a negative issue limit, which no artifact can meet. Scores must now be between 0 and 100 and issue limits 0 or more; `null` still means no limit. A gate already stored with a negative limit still loads and can be edited or deleted; only a changed limit is checked.
+
+- **The reason a scan policy gives for refusing an artifact counts each finding once, not once per scanner** (#7707). Two scanners that reported the same two CVEs gave "4 findings at or above high severity". A CVE in the same component and version is now one finding, as it already was when an artifact is promoted. Which artifacts are refused does not change. A reason that is already stored keeps its old number until the artifact is evaluated again.
+
+- **A quality check result says how many of its issues are suppressed** (#7708). After an issue was suppressed, the check still reported only the old counts, while the artifact health no longer counted the issue, and nothing in the list explained the difference. `GET /api/v1/quality/checks`, `GET /api/v1/quality/checks/{id}` and `GET /api/v1/admin/quality-checks` now return `suppressed_count` next to `issues_count`. The existing counts are unchanged: they stay the result of the check.
+
+- **A plugin in status `error` can be disabled and enabled again** (#7711). Both calls answered 200 and changed nothing when a version before 1.13.0 had left the plugin in `error`. Enabling also clears the stored error message. A plugin whose module no replica has stored is still not loaded after that; reinstall it.
+
+- **Rejecting a listed promotion request without a role on its repositories answers 403 instead of "Approval request not found"** (#7714). An administrator sees every request in the approval queue, but rejecting one answered 404 when they held no role on the source or target repository. `POST /api/v1/approval/{id}/reject` now gives the same 403 as approve and names the repository. Who may reject is unchanged, and a caller who cannot read the repositories still gets the 404.
+
+- **A promotion rule can no longer be created for two repositories nothing can be promoted between** (#7715). `POST /api/v1/promotion-rules` accepted repositories of different formats, a remote or virtual source, a target that is not a local repository, and the same repository twice, and evaluating such a rule reported its artifacts as passing. Creating it now answers 400 with the reason, as the promotion itself does, and 404 for a repository that does not exist. A rule already stored for such a pair still loads and can be edited or deleted; evaluating it now fails every artifact and gives the reason.
+
+- **The version history of an artifact names who uploaded each revision** (#7717). `GET /api/v1/repositories/{key}/versions/{path}` returned only the user's ID, which a non-administrator cannot resolve. Each entry now also has `uploaded_by_username`, as the artifact itself has; `uploaded_by` is unchanged. The name is `null` for an anonymous upload or a deleted user. The Versions tab shows it with a web UI release that reads the field.
+
 ## [1.13.10] - 2027-01-01
 
 **1.13.10 fixes two security problems (one high, one medium) and adds smaller hardening. It adds no database migrations and no new settings, and you can upgrade directly from any 1.13 release.** If you store artifacts in Azure over `http://` with a service principal or managed identity, read the Azure entry first (#7747).
