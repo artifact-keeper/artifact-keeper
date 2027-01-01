@@ -1257,10 +1257,15 @@ impl PolicyService {
                 // Count non-acknowledged findings at or above the threshold, over
                 // the artifact's current scans rather than every scan it ever had
                 // (#5153, `artifact_current_scan_ids` in migration 312). A decision
-                // covers a finding whichever scan wrote it.
+                // covers a finding whichever scan wrote it. Two scanners that
+                // report one CVE in one component count once (#7707), by the
+                // identity promotion counts (`OPEN_FINDING_COUNTS_SQL`).
                 let violating_count: i64 = sqlx::query_scalar(
                     r#"
-                    SELECT COUNT(*)
+                    SELECT COUNT(DISTINCT (finding_class,
+                                           finding_advisory_key(cve_id, title),
+                                           finding_component_key(affected_component),
+                                           finding_component_key(affected_version)))
                     FROM scan_findings_effective
                     WHERE artifact_id = $1
                       AND scan_result_id IN
@@ -3191,6 +3196,155 @@ mod tests {
              under a 'high' policy, got violations={:?}",
             low_result.violations
         );
+    }
+
+    /// #7707: a CVE two scanners report in one component is one finding in the
+    /// refusal reason, as it is at promotion. The same CVE in another component
+    /// counts again, and an acknowledged finding does not count.
+    #[tokio::test]
+    async fn test_violation_counts_a_finding_once_across_scanners_7707() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', false, false, true)",
+        )
+        .bind(format!("count-7707-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+        let artifact_id = Uuid::new_v4();
+        let checksum = format!("{:0>64}", artifact_id.simple());
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'app.bin', $3, 4, $4, 'application/octet-stream', $3)",
+        )
+        .bind(artifact_id)
+        .bind(fx.repo_id)
+        .bind(format!("count-7707/{artifact_id}/app.bin"))
+        .bind(&checksum)
+        .execute(&fx.pool)
+        .await
+        .expect("insert artifact");
+        // (CVE, title, component, severity): the scanners word the title, the
+        // case of the id and the severity differently.
+        let reports = [
+            (
+                "grype",
+                [
+                    ("CVE-2026-0001", "one", "openssl", "critical"),
+                    ("CVE-2026-0002", "two", "zlib", "high"),
+                ],
+            ),
+            (
+                "filesystem",
+                [
+                    ("cve-2026-0001", "openssl: one", "openssl", "high"),
+                    ("CVE-2026-0002", "zlib: two", "zlib", "high"),
+                ],
+            ),
+        ];
+        for (scan_type, findings) in reports {
+            let scan_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                           findings_count, checksum_sha256, completed_at) \
+                 VALUES ($1, $2, $3, 'completed', 2, $4, NOW()) RETURNING id",
+            )
+            .bind(artifact_id)
+            .bind(fx.repo_id)
+            .bind(scan_type)
+            .bind(&checksum)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("insert scan");
+            for (cve, title, component, severity) in findings {
+                sqlx::query(
+                    "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, \
+                                                cve_id, affected_component, affected_version) \
+                     VALUES ($1, $2, $3, $4, $5, $6, '1.0')",
+                )
+                .bind(scan_id)
+                .bind(artifact_id)
+                .bind(severity)
+                .bind(title)
+                .bind(cve)
+                .bind(component)
+                .execute(&fx.pool)
+                .await
+                .expect("insert finding");
+            }
+        }
+
+        let svc = PolicyService::new(fx.pool.clone());
+        let both = svc.evaluate_artifact(artifact_id, fx.repo_id).await;
+        let (critical, high): (i32, i32) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT critical_count, high_count FROM ({}) counts",
+            crate::services::promotion_policy_service::OPEN_FINDING_COUNTS_SQL
+        )))
+        .bind(artifact_id)
+        .bind(None::<Uuid>)
+        .bind(false)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("promotion counts");
+
+        // The first CVE once more, in another component of the second scan.
+        sqlx::query(
+            "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id, \
+                                        affected_component, affected_version) \
+             SELECT id, artifact_id, 'high', 'libssl3: one', 'CVE-2026-0001', 'libssl3', '1.0' \
+             FROM scan_results WHERE artifact_id = $1 AND scan_type = 'filesystem'",
+        )
+        .bind(artifact_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert finding in another component");
+        let another = svc.evaluate_artifact(artifact_id, fx.repo_id).await;
+
+        sqlx::query(
+            "INSERT INTO finding_acknowledgements (lineage_id, repository_id, checksum_sha256, \
+                 finding_class, advisory_key, component_key, component_version_key, \
+                 max_severity_rank, created_via) \
+             VALUES (gen_random_uuid(), $1, $2, 'vulnerability', 'CVE-2026-0002', 'zlib', '1.0', \
+                     4, 'api')",
+        )
+        .bind(fx.repo_id)
+        .bind(&checksum)
+        .execute(&fx.pool)
+        .await
+        .expect("acknowledge");
+        let acknowledged = svc.evaluate_artifact(artifact_id, fx.repo_id).await;
+
+        for sql in [
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM finding_acknowledgements WHERE repository_id = $1",
+            "DELETE FROM scan_results WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+
+        for (label, result, expected) in [
+            ("two scanners, two CVEs", both, 2),
+            ("one CVE in a second component", another, 3),
+            ("one of them acknowledged", acknowledged, 2),
+        ] {
+            let violations = result.expect(label).violations;
+            let wanted = format!(": {expected} findings at or above high severity");
+            assert!(
+                violations.iter().any(|v| v.ends_with(&wanted)),
+                "{label}: {violations:?}"
+            );
+        }
+        assert_eq!((critical, high), (1, 1), "promotion counts the same two");
     }
 
     #[test]
