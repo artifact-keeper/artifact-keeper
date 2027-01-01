@@ -235,7 +235,7 @@ pub(crate) fn sanitize_artifact_filename(name: &str) -> String {
 /// here for the Dependency-Track fallback on rows that carry no purl at all
 /// (scans predating that wiring, or artifacts whose coordinates were never
 /// recorded).
-fn format_to_purl_type(format: &str) -> &'static str {
+pub(crate) fn format_to_purl_type(format: &str) -> &'static str {
     match format.to_lowercase().as_str() {
         "pypi" => "pypi",
         "npm" => "npm",

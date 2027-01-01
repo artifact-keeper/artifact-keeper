@@ -28,7 +28,9 @@ use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, Reso
 use crate::services::environment_lock::{self, LockedEnvironment};
 use crate::services::environment_sbom;
 use crate::services::repository_service::RepoVisibility;
-use crate::services::sbom_service::{DependencyInfo, LicenseCheckResult, SbomService};
+use crate::services::sbom_service::{
+    ArtifactIdentity, DependencyInfo, LicenseCheckResult, SbomService,
+};
 
 /// The scope a token needs to delete an SBOM, as for deleting an artifact.
 const DELETE_ARTIFACTS_SCOPE: &str = "delete:artifacts";
@@ -278,7 +280,9 @@ async fn get_proxy_sbom(
     };
 
     let service = SbomService::new(state.db.clone());
-    let document = service.generate_ephemeral(format, &dependencies, completeness.as_deref())?;
+    let subject = ArtifactIdentity::cached(&repo.format, &query.path, digest);
+    let (document, _) =
+        service.render_artifact(format, &dependencies, completeness.as_deref(), &subject)?;
 
     Ok(Json(document))
 }
@@ -3245,6 +3249,19 @@ package:
         let cdx_complete = call_proxy_sbom(&fx, complete_path, None).await;
         let spdx_complete = call_proxy_sbom(&fx, complete_path, Some("spdx")).await;
 
+        assert_eq!(
+            cdx_partial["metadata"]["component"]["purl"],
+            "pkg:pypi/requests@2.31.0"
+        );
+        assert_eq!(
+            cdx_partial["metadata"]["component"]["hashes"][0]["content"],
+            partial
+        );
+        assert_eq!(
+            spdx_complete["packages"][0]["checksums"][0]["checksumValue"],
+            complete
+        );
+        assert_eq!(spdx_complete["packages"].as_array().unwrap().len(), 1);
         teardown_proxy_inventory(&fx.pool, &partial).await;
         teardown_proxy_inventory(&fx.pool, &complete).await;
         fx.teardown().await;

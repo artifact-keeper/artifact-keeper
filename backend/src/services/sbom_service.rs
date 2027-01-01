@@ -14,6 +14,10 @@ use sqlx::PgPool;
 use std::collections::HashSet;
 use uuid::Uuid;
 
+mod subject;
+pub(crate) use subject::ArtifactIdentity;
+use subject::Subject;
+
 /// Row aggregating scan_findings into a single CVE detection record per
 /// (artifact_id, cve_id). Used by the scan-derived CVE history projection
 /// added for #1375.
@@ -803,44 +807,46 @@ impl SbomService {
         Self { db }
     }
 
-    /// Generate an SBOM for an artifact.
-    ///
-    /// #903 cache-invalidation contract: a cached SBOM document is only
-    /// returned when its `content_hash` matches the hash of the freshly-
-    /// generated content. Pre-#903 the function returned any existing row
-    /// unconditionally, which pinned empty / vulnerability-shaped SBOMs
-    /// forever for artifacts uploaded before this fix shipped. With the
-    /// hash-gated cache, a rescan that surfaces 30 new packages re-emits
-    /// the document; identical re-generations skip the write.
-    /// Build an SBOM document and return it **without persisting anything**.
-    ///
-    /// Exists for proxy-cached content, which has no `artifacts` row
-    /// (#1278/#1280) and therefore cannot be stored in `sbom_documents` —
-    /// `artifact_id` is `NOT NULL` with a foreign key to `artifacts`. Rather
-    /// than make that column nullable (which would touch every SBOM query in
-    /// the codebase and put a cross-tenant `ON DELETE CASCADE` in the path),
-    /// the proxy read path regenerates from the stored package inventory each
-    /// time.
-    ///
-    /// The generators are pure functions of the dependency list, so this is
-    /// in-memory assembly over a bounded row set. Skipping persistence also
-    /// skips the `content_hash` cache-invalidation logic that only exists to
-    /// keep a stored row consistent.
+    /// Render a standalone inventory without an artifact identity. In this
+    /// case an SPDX document describes all catalogued packages (#7683).
     pub fn generate_ephemeral(
         &self,
         format: SbomFormat,
         dependencies: &[DependencyInfo],
         inventory_completeness: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let (content, _components) = match format {
-            SbomFormat::CycloneDX => {
-                self.generate_cyclonedx_inner(dependencies, inventory_completeness)?
-            }
-            SbomFormat::SPDX => self.generate_spdx_inner(dependencies, inventory_completeness)?,
-        };
+        let (content, _) = self.render(format, dependencies, inventory_completeness, None)?;
         Ok(content)
     }
 
+    pub(crate) fn render_artifact(
+        &self,
+        format: SbomFormat,
+        dependencies: &[DependencyInfo],
+        completeness: Option<&str>,
+        identity: &ArtifactIdentity,
+    ) -> Result<(serde_json::Value, Vec<ComponentInfo>)> {
+        let subject = identity.subject(dependencies);
+        self.render(format, dependencies, completeness, Some(&subject))
+    }
+
+    fn render(
+        &self,
+        format: SbomFormat,
+        dependencies: &[DependencyInfo],
+        completeness: Option<&str>,
+        subject: Option<&Subject>,
+    ) -> Result<(serde_json::Value, Vec<ComponentInfo>)> {
+        match format {
+            SbomFormat::CycloneDX => {
+                self.generate_cyclonedx_inner(dependencies, completeness, subject)
+            }
+            SbomFormat::SPDX => self.generate_spdx_inner(dependencies, completeness, subject),
+        }
+    }
+
+    /// Generate and store an artifact SBOM. The content hash includes the
+    /// subject as well as the inventory so a stale document is replaced.
     pub async fn generate_sbom(
         &self,
         artifact_id: Uuid,
@@ -861,9 +867,7 @@ impl SbomService {
     /// can distinguish "no lockfile present" from "lockfile present but
     /// unparseable".
     ///
-    /// `None` is treated as `"complete"` and produces SBOM content
-    /// byte-identical to the pre-#1153 generator output, preserving the
-    /// stored `content_hash` cache for unchanged artifacts.
+    /// `None` is treated as "complete".
     pub async fn generate_sbom_with_completeness(
         &self,
         artifact_id: Uuid,
@@ -872,13 +876,9 @@ impl SbomService {
         dependencies: Vec<DependencyInfo>,
         inventory_completeness: Option<&str>,
     ) -> Result<SbomDocument> {
-        // Generate first so we can hash and compare against any cached row.
-        let (content, components) = match format {
-            SbomFormat::CycloneDX => {
-                self.generate_cyclonedx_inner(&dependencies, inventory_completeness)?
-            }
-            SbomFormat::SPDX => self.generate_spdx_inner(&dependencies, inventory_completeness)?,
-        };
+        let identity = ArtifactIdentity::load(&self.db, artifact_id, repository_id).await?;
+        let (content, components) =
+            self.render_artifact(format, &dependencies, inventory_completeness, &identity)?;
 
         // Calculate content hash
         let content_str = serde_json::to_string(&content)?;
@@ -1925,10 +1925,40 @@ impl SbomService {
         }
     }
 
+    fn cyclonedx_component(dep: &DependencyInfo) -> serde_json::Value {
+        let mut cdx_comp = serde_json::json!({
+            "type": "library",
+            "name": dep.name,
+        });
+
+        if let Some(v) = &dep.version {
+            cdx_comp["version"] = serde_json::json!(v);
+        }
+        if let Some(p) = &dep.purl {
+            cdx_comp["purl"] = serde_json::json!(p);
+        }
+        // #4043: the unambiguous candidate CPE, so Dependency-Track can
+        // match this component against NVD. Omitted when `None` — an
+        // ambiguous or unmapped component keeps the same shape it always
+        // had, and legacy SBOMs hash identically.
+        if let Some(c) = &dep.cpe {
+            cdx_comp["cpe"] = serde_json::json!(c);
+        }
+        if let Some(l) = &dep.license {
+            cdx_comp["licenses"] = serde_json::json!([Self::cyclonedx_license_entry(l)]);
+        }
+        if let Some(h) = &dep.sha256 {
+            cdx_comp["hashes"] = serde_json::json!([{"alg": "SHA-256", "content": h}]);
+        }
+
+        cdx_comp
+    }
+
     fn generate_cyclonedx_inner(
         &self,
         dependencies: &[DependencyInfo],
         inventory_completeness: Option<&str>,
+        subject: Option<&Subject>,
     ) -> Result<(serde_json::Value, Vec<ComponentInfo>)> {
         let mut components = Vec::new();
         let mut cdx_components = Vec::new();
@@ -1946,32 +1976,7 @@ impl SbomService {
             };
             components.push(component);
 
-            let mut cdx_comp = serde_json::json!({
-                "type": "library",
-                "name": dep.name,
-            });
-
-            if let Some(v) = &dep.version {
-                cdx_comp["version"] = serde_json::json!(v);
-            }
-            if let Some(p) = &dep.purl {
-                cdx_comp["purl"] = serde_json::json!(p);
-            }
-            // #4043: the unambiguous candidate CPE, so Dependency-Track can
-            // match this component against NVD. Omitted when `None` — an
-            // ambiguous or unmapped component keeps the same shape it always
-            // had, and legacy SBOMs hash identically.
-            if let Some(c) = &dep.cpe {
-                cdx_comp["cpe"] = serde_json::json!(c);
-            }
-            if let Some(l) = &dep.license {
-                cdx_comp["licenses"] = serde_json::json!([Self::cyclonedx_license_entry(l)]);
-            }
-            if let Some(h) = &dep.sha256 {
-                cdx_comp["hashes"] = serde_json::json!([{"alg": "SHA-256", "content": h}]);
-            }
-
-            cdx_components.push(cdx_comp);
+            cdx_components.push(Self::cyclonedx_component(dep));
         }
 
         let mut metadata = serde_json::json!({
@@ -1982,6 +1987,10 @@ impl SbomService {
                 "version": env!("CARGO_PKG_VERSION")
             }]
         });
+
+        if let Some(subject) = subject {
+            metadata["component"] = Self::cyclonedx_component(&subject.package);
+        }
 
         // #1153: thread the scanner completeness signal into the SBOM
         // document via CycloneDX 1.5 `metadata.properties` so downstream
@@ -2007,10 +2016,64 @@ impl SbomService {
         Ok((sbom, components))
     }
 
+    fn spdx_package(dep: &DependencyInfo, idx: usize) -> serde_json::Value {
+        let spdx_id = format!("SPDXRef-Package-{}", idx);
+        let mut pkg = serde_json::json!({
+            "SPDXID": spdx_id,
+            "name": dep.name,
+            "downloadLocation": "NOASSERTION"
+        });
+
+        if let Some(v) = &dep.version {
+            pkg["versionInfo"] = serde_json::json!(v);
+        }
+        if let Some(l) = &dep.license {
+            pkg["licenseConcluded"] = serde_json::json!(l);
+            pkg["licenseDeclared"] = serde_json::json!(l);
+        } else {
+            pkg["licenseConcluded"] = serde_json::json!("NOASSERTION");
+            pkg["licenseDeclared"] = serde_json::json!("NOASSERTION");
+        }
+        if let Some(h) = &dep.sha256 {
+            pkg["checksums"] = serde_json::json!([{
+                "algorithm": "SHA256",
+                "checksumValue": h
+            }]);
+        }
+        if let Some(p) = &dep.purl {
+            pkg["externalRefs"] = serde_json::json!([{
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceType": "purl",
+                "referenceLocator": p
+            }]);
+        }
+        // #4043: SPDX carries the unambiguous candidate CPE as a
+        // SECURITY external reference (the SPDX 2.3 convention), so the
+        // identity survives format conversion the way it does in the
+        // CycloneDX `cpe` field.
+        if let Some(c) = &dep.cpe {
+            let mut refs = pkg
+                .get("externalRefs")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            refs.as_array_mut()
+                .expect("externalRefs is an array when present")
+                .push(serde_json::json!({
+                    "referenceCategory": "SECURITY",
+                    "referenceType": "cpe23Type",
+                    "referenceLocator": c
+                }));
+            pkg["externalRefs"] = refs;
+        }
+
+        pkg
+    }
+
     fn generate_spdx_inner(
         &self,
         dependencies: &[DependencyInfo],
         inventory_completeness: Option<&str>,
+        subject: Option<&Subject>,
     ) -> Result<(serde_json::Value, Vec<ComponentInfo>)> {
         let mut components = Vec::new();
         let mut spdx_packages = Vec::new();
@@ -2028,56 +2091,7 @@ impl SbomService {
             };
             components.push(component);
 
-            let spdx_id = format!("SPDXRef-Package-{}", idx);
-            let mut pkg = serde_json::json!({
-                "SPDXID": spdx_id,
-                "name": dep.name,
-                "downloadLocation": "NOASSERTION"
-            });
-
-            if let Some(v) = &dep.version {
-                pkg["versionInfo"] = serde_json::json!(v);
-            }
-            if let Some(l) = &dep.license {
-                pkg["licenseConcluded"] = serde_json::json!(l);
-                pkg["licenseDeclared"] = serde_json::json!(l);
-            } else {
-                pkg["licenseConcluded"] = serde_json::json!("NOASSERTION");
-                pkg["licenseDeclared"] = serde_json::json!("NOASSERTION");
-            }
-            if let Some(h) = &dep.sha256 {
-                pkg["checksums"] = serde_json::json!([{
-                    "algorithm": "SHA256",
-                    "checksumValue": h
-                }]);
-            }
-            if let Some(p) = &dep.purl {
-                pkg["externalRefs"] = serde_json::json!([{
-                    "referenceCategory": "PACKAGE-MANAGER",
-                    "referenceType": "purl",
-                    "referenceLocator": p
-                }]);
-            }
-            // #4043: SPDX carries the unambiguous candidate CPE as a
-            // SECURITY external reference (the SPDX 2.3 convention), so the
-            // identity survives format conversion the way it does in the
-            // CycloneDX `cpe` field.
-            if let Some(c) = &dep.cpe {
-                let mut refs = pkg
-                    .get("externalRefs")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!([]));
-                refs.as_array_mut()
-                    .expect("externalRefs is an array when present")
-                    .push(serde_json::json!({
-                        "referenceCategory": "SECURITY",
-                        "referenceType": "cpe23Type",
-                        "referenceLocator": c
-                    }));
-                pkg["externalRefs"] = refs;
-            }
-
-            spdx_packages.push(pkg);
+            spdx_packages.push(Self::spdx_package(dep, idx));
         }
 
         let mut creation_info = serde_json::json!({
@@ -2094,16 +2108,32 @@ impl SbomService {
                 serde_json::json!(format!("artifact-keeper scan-completeness: {}", c));
         }
 
-        // #7683: SPDX 2.3 requires a DESCRIBES relationship unless the document
-        // has exactly one package. An empty inventory asserts nothing about
-        // the artifact's contents, so it describes NOASSERTION.
-        let mut described: Vec<&str> = spdx_packages
-            .iter()
-            .filter_map(|pkg| pkg["SPDXID"].as_str())
-            .collect();
-        if described.is_empty() {
-            described.push("NOASSERTION");
-        }
+        // A known artifact is the sole subject, including with no scan.
+        // Leave the stored inventory and its completeness signal unchanged.
+        let (name, described) = if let Some(subject) = subject {
+            let package = &subject.package;
+            let name = match &package.version {
+                Some(version) => format!("{}-{version}-sbom", package.name),
+                None => format!("{}-sbom", package.name),
+            };
+            let index = subject.inventory_index.unwrap_or(spdx_packages.len());
+            let root = Self::spdx_package(package, index);
+            if subject.inventory_index.is_some() {
+                spdx_packages[index] = root;
+            } else {
+                spdx_packages.push(root);
+            }
+            (name, vec![format!("SPDXRef-Package-{index}")])
+        } else {
+            // #7683: an anonymous inventory still needs DESCRIBES.
+            let mut ids: Vec<_> = (0..spdx_packages.len())
+                .map(|i| format!("SPDXRef-Package-{i}"))
+                .collect();
+            if ids.is_empty() {
+                ids.push("NOASSERTION".to_string());
+            }
+            ("artifact-sbom".to_string(), ids)
+        };
         let relationships: Vec<serde_json::Value> = described
             .into_iter()
             .map(|id| {
@@ -2119,7 +2149,7 @@ impl SbomService {
             "spdxVersion": "SPDX-2.3",
             "dataLicense": "CC0-1.0",
             "SPDXID": "SPDXRef-DOCUMENT",
-            "name": "artifact-sbom",
+            "name": name,
             "documentNamespace": format!("https://artifact-keeper.com/sbom/{}", Uuid::new_v4()),
             "creationInfo": creation_info,
             "packages": spdx_packages,
@@ -2264,73 +2294,11 @@ mod tests {
     }
 
     fn build_cyclonedx_component(dep: &DependencyInfo) -> serde_json::Value {
-        let mut comp = serde_json::json!({
-            "type": "library",
-            "name": dep.name,
-        });
-        if let Some(v) = &dep.version {
-            comp["version"] = serde_json::json!(v);
-        }
-        if let Some(p) = &dep.purl {
-            comp["purl"] = serde_json::json!(p);
-        }
-        if let Some(c) = &dep.cpe {
-            comp["cpe"] = serde_json::json!(c);
-        }
-        if let Some(l) = &dep.license {
-            comp["licenses"] = serde_json::json!([SbomService::cyclonedx_license_entry(l)]);
-        }
-        if let Some(h) = &dep.sha256 {
-            comp["hashes"] = serde_json::json!([{"alg": "SHA-256", "content": h}]);
-        }
-        comp
+        SbomService::cyclonedx_component(dep)
     }
 
     fn build_spdx_package(dep: &DependencyInfo, idx: usize) -> serde_json::Value {
-        let spdx_id = format!("SPDXRef-Package-{}", idx);
-        let mut pkg = serde_json::json!({
-            "SPDXID": spdx_id,
-            "name": dep.name,
-            "downloadLocation": "NOASSERTION"
-        });
-        if let Some(v) = &dep.version {
-            pkg["versionInfo"] = serde_json::json!(v);
-        }
-        if let Some(l) = &dep.license {
-            pkg["licenseConcluded"] = serde_json::json!(l);
-            pkg["licenseDeclared"] = serde_json::json!(l);
-        } else {
-            pkg["licenseConcluded"] = serde_json::json!("NOASSERTION");
-            pkg["licenseDeclared"] = serde_json::json!("NOASSERTION");
-        }
-        if let Some(h) = &dep.sha256 {
-            pkg["checksums"] = serde_json::json!([{
-                "algorithm": "SHA256",
-                "checksumValue": h
-            }]);
-        }
-        if let Some(p) = &dep.purl {
-            pkg["externalRefs"] = serde_json::json!([{
-                "referenceCategory": "PACKAGE-MANAGER",
-                "referenceType": "purl",
-                "referenceLocator": p
-            }]);
-        }
-        if let Some(c) = &dep.cpe {
-            let mut refs = pkg
-                .get("externalRefs")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            refs.as_array_mut()
-                .expect("externalRefs is an array when present")
-                .push(serde_json::json!({
-                    "referenceCategory": "SECURITY",
-                    "referenceType": "cpe23Type",
-                    "referenceLocator": c
-                }));
-            pkg["externalRefs"] = refs;
-        }
-        pkg
+        SbomService::spdx_package(dep, idx)
     }
 
     fn build_component_info(dep: &DependencyInfo) -> ComponentInfo {
@@ -2820,6 +2788,62 @@ mod tests {
             license: None,
             sha256: None,
             cpe: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sbom_subject_is_independent_of_inventory_and_completeness() {
+        use crate::models::repository::RepositoryFormat;
+        let service = lazy_service();
+        let digest = "a".repeat(64);
+        let identity = ArtifactIdentity::cached(
+            &RepositoryFormat::Npm,
+            "@team/widget/-/widget-2.0.0.tgz",
+            digest.clone(),
+        );
+        let purl = "pkg:npm/%40team/widget@2.0.0";
+        let (cdx, components) = service
+            .render_artifact(SbomFormat::CycloneDX, &[], Some("none"), &identity)
+            .unwrap();
+        assert!(components.is_empty());
+        assert_eq!(cdx["components"], serde_json::json!([]));
+        assert_eq!(cdx["metadata"]["properties"][0]["value"], "none");
+        let subject = &cdx["metadata"]["component"];
+        assert_eq!(subject["name"], "@team/widget");
+        assert_eq!(subject["version"], "2.0.0");
+        assert_eq!(subject["purl"], purl);
+        assert_eq!(
+            subject["hashes"],
+            serde_json::json!([{"alg":"SHA-256","content":digest}])
+        );
+
+        let deps = [
+            conda_dep("@team/widget", "1.0.0", "pkg:npm/%40team/widget@1.0.0"),
+            conda_dep("@team/widget", "2.0.0", purl),
+        ];
+        for count in 0..=2 {
+            let (spdx, components) = service
+                .render_artifact(SbomFormat::SPDX, &deps[..count], Some("partial"), &identity)
+                .unwrap();
+            assert_eq!(components.len(), count);
+            assert_eq!(
+                spdx["packages"].as_array().unwrap().len(),
+                if count == 0 { 1 } else { 2 }
+            );
+            assert_eq!(spdx["name"], "@team/widget-2.0.0-sbom");
+            let pkg = &spdx["packages"][usize::from(count > 0)];
+            assert_eq!(pkg["name"], "@team/widget");
+            assert_eq!(pkg["versionInfo"], "2.0.0");
+            assert_eq!(pkg["checksums"][0]["checksumValue"], digest);
+            assert_eq!(pkg["externalRefs"][0]["referenceLocator"], purl);
+            assert_eq!(
+                spdx["relationships"],
+                serde_json::json!([{
+                    "spdxElementId": "SPDXRef-DOCUMENT",
+                    "relationshipType": "DESCRIBES",
+                    "relatedSpdxElement": pkg["SPDXID"],
+                }])
+            );
         }
     }
 
