@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::models::sbom::PolicyAction;
-use crate::services::policy_service::PolicyService;
+use crate::models::security::ScanPolicy;
+use crate::services::policy_service::{severities_at_or_above, PolicyService};
 use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +308,65 @@ const OPEN_CVES_SQL: &str = concat!(
 "#
 );
 
+/// SQL for the reason of the newest rejection that stands for artifact `$1`
+/// (#7654); no row when none does.
+///
+/// A rejection is a decision about bytes: `reject_artifact` records their sha256
+/// as `rejected_checksum_sha256` in the row's `policy_result`. It stands while
+/// the row holds those bytes and lapses when other bytes are uploaded over them. A
+/// rejection recorded before the checksum was kept stands while the row has not
+/// been written since.
+///
+/// For a Docker/OCI manifest the promotion copies the manifests an index names
+/// as well, so a rejection of any of them stands too, under whichever tag or
+/// digest path it was made, as a hold does (#5457).
+const STANDING_REJECTION_SQL: &str = concat!(
+    "WITH RECURSIVE subject AS ( \
+         SELECT a.id, a.repository_id, TRIM(a.checksum_sha256) AS checksum, a.updated_at, ",
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("a"),
+    " AS is_manifest \
+           FROM artifacts a WHERE a.id = $1 \
+     ), image(digest) AS ( \
+         SELECT 'sha256:' || s.checksum FROM subject s WHERE s.is_manifest \
+         UNION \
+         SELECT r.child_digest \
+           FROM image i \
+           JOIN oci_manifest_refs r ON r.parent_digest = i.digest \
+           JOIN subject s ON s.repository_id = r.repository_id \
+     ) \
+     SELECT COALESCE(ph.rejection_reason, '') \
+       FROM subject s \
+       JOIN promotion_history ph \
+         ON ph.source_repo_id = s.repository_id AND ph.status = 'rejected' \
+       JOIN artifacts a ON a.id = ph.artifact_id \
+      WHERE (ph.artifact_id = s.id \
+             AND COALESCE(ph.policy_result->>'rejected_checksum_sha256' = s.checksum, \
+                          ph.created_at >= s.updated_at)) \
+         OR (s.is_manifest AND ",
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("a"),
+    " AND 'sha256:' || (ph.policy_result->>'rejected_checksum_sha256') \
+                    IN (SELECT digest FROM image)) \
+      ORDER BY ph.created_at DESC \
+      LIMIT 1"
+);
+
+/// Why `artifact_id` may not be promoted when a reviewer rejected the bytes it
+/// holds ([`STANDING_REJECTION_SQL`]); `None` when no rejection stands. Read by
+/// the promotion policy, which every promote path runs before the copy and
+/// again where it is recorded, and by the promotion rules.
+pub(crate) async fn standing_rejection(db: &PgPool, artifact_id: Uuid) -> Result<Option<String>> {
+    let reason: Option<String> = sqlx::query_scalar(STANDING_REJECTION_SQL)
+        .bind(artifact_id)
+        .fetch_optional(db)
+        .await?;
+    Ok(reason.map(|reason| {
+        format!(
+            "Artifact was rejected for promotion ({reason}). Upload corrected content, \
+             or have an administrator promote it with skip_policy_check"
+        )
+    }))
+}
+
 /// Build the block-unscanned violation for a genuinely-unscanned artifact.
 /// Pure (no DB): the message is fixed and the detail payload carries the
 /// machine-readable reason token. Caller is responsible for only invoking this
@@ -319,6 +379,17 @@ fn build_unscanned_violation(state: ScanState) -> PolicyViolation {
         details: Some(serde_json::json!({
             "scan_state": state.reason_token(),
         })),
+    }
+}
+
+/// The `block_on_fail` violation (#7713): graded `high` like
+/// `block-unscanned`, so it blocks.
+fn build_scan_failed_violation() -> PolicyViolation {
+    PolicyViolation {
+        rule: "block-on-fail".to_string(),
+        severity: "high".to_string(),
+        message: "The latest security scan of the artifact failed".to_string(),
+        details: None,
     }
 }
 
@@ -353,49 +424,41 @@ fn build_cve_summary(scan: ScanRow, open_cves: Vec<String>) -> CveSummary {
     }
 }
 
-/// Evaluate CVE counts against a severity threshold, returning violations for
-/// any severity level that exceeds the implied limit.
+/// Evaluate CVE counts against a severity threshold, returning a violation for
+/// each severity at or above it that has findings.
 fn evaluate_cve_thresholds(
     summary: &CveSummary,
     max_severity: &str,
     block_on_fail: bool,
 ) -> Vec<PolicyViolation> {
-    let (max_critical, max_high, max_medium) = match max_severity.to_lowercase().as_str() {
-        "critical" => (0, i32::MAX, i32::MAX),
-        "high" => (0, 0, i32::MAX),
-        "medium" | "low" => (0, 0, 0),
-        _ => (0, 0, i32::MAX),
-    };
-
-    let checks: &[(&str, i32, i32)] = &[
-        ("critical", summary.critical_count, max_critical),
-        ("high", summary.high_count, max_high),
-        ("medium", summary.medium_count, max_medium),
-    ];
-
-    checks
-        .iter()
-        .filter(|(_, count, max)| count > max)
-        .map(|(severity, count, max)| PolicyViolation {
-            rule: "cve-severity-threshold".to_string(),
-            severity: severity.to_string(),
-            message: format!(
-                "Found {} {} vulnerabilities (max allowed: {})",
-                count,
-                if *severity == "high" {
-                    "high severity"
-                } else {
-                    severity
-                },
-                max
-            ),
-            details: Some(serde_json::json!({
-                "count": count,
-                "max_allowed": max,
-                "block_on_fail": block_on_fail
-            })),
-        })
-        .collect()
+    let refused = severities_at_or_above(max_severity);
+    [
+        ("critical", summary.critical_count),
+        ("high", summary.high_count),
+        ("medium", summary.medium_count),
+        ("low", summary.low_count),
+    ]
+    .into_iter()
+    .filter(|(severity, count)| *count > 0 && refused.contains(severity))
+    .map(|(severity, count)| PolicyViolation {
+        rule: "cve-severity-threshold".to_string(),
+        severity: severity.to_string(),
+        message: format!(
+            "Found {} {} vulnerabilities (max allowed: 0)",
+            count,
+            if severity == "high" {
+                "high severity"
+            } else {
+                severity
+            },
+        ),
+        details: Some(serde_json::json!({
+            "count": count,
+            "max_allowed": 0,
+            "block_on_fail": block_on_fail
+        })),
+    })
+    .collect()
 }
 
 /// Evaluate age-based promotion gates, returning violations when the artifact
@@ -589,12 +652,32 @@ fn evaluate_cves_against_policy(
 }
 
 /// Evaluate licenses against a license policy.
+///
+/// An artifact with no known license is only warned about, whatever the
+/// policy's action (#7692): most SBOMs do not record the license a package
+/// declares, so refusing would stop well licensed packages.
 fn evaluate_licenses_against_policy(
     summary: &LicenseSummary,
     policy: &LicensePolicyConfig,
     violations: &mut Vec<PolicyViolation>,
     action: &mut PolicyAction,
 ) {
+    if summary.licenses_found.is_empty() {
+        if !policy.allow_unknown {
+            *action = escalate_action_by_policy(*action, &PolicyAction::Warn);
+            violations.push(PolicyViolation {
+                rule: "license-compliance".to_string(),
+                severity: "medium".to_string(),
+                message: format!(
+                    "No license is known for the artifact, so it could not be checked against \
+                     license policy '{}'",
+                    policy.name
+                ),
+                details: Some(serde_json::json!({ "policy_name": policy.name })),
+            });
+        }
+        return;
+    }
     let license_violations = evaluate_license_policy(summary, policy);
     for v in license_violations {
         *action = escalate_action_by_policy(*action, &policy.action);
@@ -632,6 +715,17 @@ impl PromotionPolicyService {
         // (rule, why it passes) for every rule this evaluation applies.
         let mut applied: Vec<(String, String)> = Vec::new();
 
+        // #7654: a reviewer's rejection of these bytes refuses the promotion.
+        if let Some(message) = standing_rejection(&self.db, artifact_id).await? {
+            action = PolicyAction::Block;
+            violations.push(PolicyViolation {
+                rule: "artifact-rejected".to_string(),
+                severity: "critical".to_string(),
+                message,
+                details: None,
+            });
+        }
+
         let cve_summary = self.get_cve_summary_for(artifact_id, gate).await?;
         let license_summary = self.get_license_summary(artifact_id).await?;
         let scan_policy = self.get_scan_policy(repository_id).await?;
@@ -661,15 +755,29 @@ impl PromotionPolicyService {
             ));
         }
 
-        if let (Some(ref summary), Some(ref policy)) = (&license_summary, &license_policy) {
+        if let Some(ref policy) = license_policy {
+            // Without an SBOM no license is known either.
+            let unknown = LicenseSummary {
+                licenses_found: vec![],
+                denied_licenses: vec![],
+                unknown_licenses: vec![],
+            };
+            let summary = license_summary.as_ref().unwrap_or(&unknown);
             evaluate_licenses_against_policy(summary, policy, &mut violations, &mut action);
             applied.push((
                 "license-compliance".to_string(),
-                format!(
-                    "license(s) {} allowed by policy '{}'",
-                    summary.licenses_found.join(", "),
-                    policy.name
-                ),
+                if summary.licenses_found.is_empty() {
+                    format!(
+                        "no license is known, which policy '{}' accepts",
+                        policy.name
+                    )
+                } else {
+                    format!(
+                        "license(s) {} allowed by policy '{}'",
+                        summary.licenses_found.join(", "),
+                        policy.name
+                    )
+                },
             ));
         }
 
@@ -680,6 +788,21 @@ impl PromotionPolicyService {
                 applied.push((
                     "block-unscanned".to_string(),
                     "a security scan has completed".to_string(),
+                ));
+            }
+
+            // #7713: the same `block_on_fail` the download gate enforces.
+            if policy.block_on_fail {
+                if crate::services::scan_state::any_latest_scan_failed(&self.db, artifact_id, None)
+                    .await?
+                {
+                    let violation = build_scan_failed_violation();
+                    action = escalate_action_by_severity(action, &violation.severity);
+                    violations.push(violation);
+                }
+                applied.push((
+                    "block-on-fail".to_string(),
+                    "no scanner's latest scan failed".to_string(),
                 ));
             }
 
@@ -1044,22 +1167,13 @@ impl PromotionPolicyService {
         Ok(signed)
     }
 
+    /// The scan policy a promotion out of `repository_id` answers to: every
+    /// enabled policy the download gate applies there, as one ([`strictest_policy`]).
     async fn get_scan_policy(&self, repository_id: Uuid) -> Result<Option<ScanPolicyConfig>> {
-        let policy: Option<ScanPolicyConfig> = sqlx::query_as(
-            r#"
-            SELECT max_severity, block_unscanned, block_on_fail, block_uncataloged,
-                   min_staging_hours, max_artifact_age_days, require_signature
-            FROM scan_policies
-            WHERE (repository_id = $1 OR repository_id IS NULL) AND is_enabled = true
-            ORDER BY repository_id DESC NULLS LAST
-            LIMIT 1
-            "#,
-        )
-        .bind(repository_id)
-        .fetch_optional(&self.db)
-        .await?;
-
-        Ok(policy)
+        let policies = PolicyService::new(self.db.clone())
+            .applicable_policies(repository_id)
+            .await?;
+        Ok(strictest_policy(&policies))
     }
 
     async fn get_license_policy(&self, repository_id: Uuid) -> Result<Option<LicensePolicyConfig>> {
@@ -1077,7 +1191,7 @@ impl PromotionPolicyService {
             SELECT name, allowed_licenses, denied_licenses, allow_unknown, action
             FROM license_policies
             WHERE (repository_id = $1 OR repository_id IS NULL) AND is_enabled = true
-            ORDER BY repository_id DESC NULLS LAST
+            ORDER BY repository_id DESC NULLS LAST, created_at DESC, id
             LIMIT 1
             "#,
         )
@@ -1095,7 +1209,8 @@ impl PromotionPolicyService {
     }
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// What a promotion requires of an artifact under the scan policies that apply.
+#[derive(Debug, Clone)]
 struct ScanPolicyConfig {
     max_severity: String,
     block_unscanned: bool,
@@ -1104,6 +1219,29 @@ struct ScanPolicyConfig {
     min_staging_hours: Option<i32>,
     max_artifact_age_days: Option<i32>,
     require_signature: bool,
+}
+
+/// `policies` as the one policy that refuses exactly what any of them refuses:
+/// the strictest value of each setting. `None` when no policy applies. Their
+/// predicates are evaluated per policy (`evaluate_policy_predicates`).
+fn strictest_policy(policies: &[ScanPolicy]) -> Option<ScanPolicyConfig> {
+    // The strictest threshold is the one that refuses the most severities.
+    let max_severity = policies
+        .iter()
+        .map(|p| p.max_severity.as_str())
+        .max_by_key(|severity| severities_at_or_above(severity).len())?;
+    Some(ScanPolicyConfig {
+        max_severity: max_severity.to_string(),
+        block_unscanned: policies.iter().any(|p| p.block_unscanned),
+        block_on_fail: policies.iter().any(|p| p.block_on_fail),
+        block_uncataloged: policies.iter().any(|p| p.block_uncataloged),
+        min_staging_hours: policies.iter().filter_map(|p| p.min_staging_hours).max(),
+        max_artifact_age_days: policies
+            .iter()
+            .filter_map(|p| p.max_artifact_age_days)
+            .min(),
+        require_signature: policies.iter().any(|p| p.require_signature),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1254,7 +1392,6 @@ mod tests {
             open_cves: vec![],
         };
 
-        // medium/low threshold: max_critical=0, max_high=0, max_medium=0
         let violations = evaluate_cve_thresholds(&summary, "medium", true);
         assert_eq!(violations.len(), 3);
 
@@ -1264,8 +1401,9 @@ mod tests {
         assert!(severities.contains(&"medium"));
     }
 
+    /// #7712: the "low" threshold counts low findings too; "medium" does not.
     #[test]
-    fn test_cve_threshold_low_same_as_medium() {
+    fn test_cve_threshold_low_counts_low_findings_7712() {
         let summary = CveSummary {
             critical_count: 1,
             high_count: 1,
@@ -1275,9 +1413,14 @@ mod tests {
             open_cves: vec![],
         };
 
-        // "low" maps to same thresholds as "medium": (0, 0, 0)
-        let violations = evaluate_cve_thresholds(&summary, "low", false);
-        assert_eq!(violations.len(), 3);
+        let severities = |max_severity: &str| -> Vec<String> {
+            evaluate_cve_thresholds(&summary, max_severity, false)
+                .into_iter()
+                .map(|v| v.severity)
+                .collect()
+        };
+        assert_eq!(severities("low"), ["critical", "high", "medium", "low"]);
+        assert_eq!(severities("medium"), ["critical", "high", "medium"]);
     }
 
     #[test]
@@ -1291,11 +1434,8 @@ mod tests {
             open_cves: vec![],
         };
 
-        // Unknown max_severity string defaults to (0, 0, i32::MAX)
+        // An unknown max_severity counts every severity, as on the download gate.
         let violations = evaluate_cve_thresholds(&summary, "foobar", true);
-        // critical=1 > max_critical=0 => violation
-        // high=1 > max_high=0 => violation
-        // medium=0 <= i32::MAX => no violation
         assert_eq!(violations.len(), 2);
     }
 
@@ -1334,7 +1474,6 @@ mod tests {
             open_cves: vec![],
         };
 
-        // The function uses .to_lowercase() on max_severity
         let violations = evaluate_cve_thresholds(&summary, "CRITICAL", true);
         assert_eq!(violations.len(), 1);
 
@@ -1418,7 +1557,6 @@ mod tests {
 
     #[test]
     fn test_cve_threshold_critical_only_checks_critical() {
-        // "critical" threshold: (0, i32::MAX, i32::MAX)
         // Only critical CVEs cause violations
         let summary = CveSummary {
             critical_count: 0,
@@ -1691,6 +1829,40 @@ mod tests {
         assert!(violations[1]
             .message
             .contains("2 licenses not in allowed list"));
+    }
+
+    /// #7692: with unknown licenses not allowed, an artifact without a known
+    /// license is reported, as a warning even under the action "block".
+    #[test]
+    fn test_no_known_license_warns_and_never_blocks_7692() {
+        let summary = LicenseSummary {
+            licenses_found: vec![],
+            denied_licenses: vec![],
+            unknown_licenses: vec![],
+        };
+        for policy_action in [PolicyAction::Allow, PolicyAction::Warn, PolicyAction::Block] {
+            for allow_unknown in [false, true] {
+                let policy = LicensePolicyConfig {
+                    name: "mit-only".to_string(),
+                    allowed_licenses: vec!["MIT".to_string()],
+                    denied_licenses: vec![],
+                    allow_unknown,
+                    action: policy_action,
+                };
+                let mut violations = Vec::new();
+                let mut action = PolicyAction::Allow;
+                evaluate_licenses_against_policy(&summary, &policy, &mut violations, &mut action);
+                if allow_unknown {
+                    assert!(violations.is_empty());
+                    assert_eq!(action, PolicyAction::Allow);
+                } else {
+                    assert_eq!(violations.len(), 1);
+                    assert_eq!(violations[0].rule, "license-compliance");
+                    assert_eq!(violations[0].severity, "medium");
+                    assert_eq!(action, PolicyAction::Warn);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2562,22 +2734,55 @@ mod tests {
         );
     }
 
+    /// Every enabled policy counts, whatever order the rows come back in
+    /// (#7691): the result is the strictest value of each setting.
     #[test]
-    fn test_get_scan_policy_sql_selects_block_unscanned() {
-        // The resolved-policy read must include block_unscanned; without it the
-        // gate would deserialize a default and the toggle would be inert again.
-        // (We assert on the SQL string used by get_scan_policy via the column
-        // list embedded in ScanPolicyConfig's FromRow usage below.)
-        let cfg = ScanPolicyConfig {
-            max_severity: "critical".to_string(),
-            block_unscanned: true,
+    fn strictest_policy_does_not_depend_on_row_order_7691() {
+        let policy = |max_severity: &str| ScanPolicy {
+            id: Uuid::new_v4(),
+            name: max_severity.to_string(),
+            repository_id: None,
+            max_severity: max_severity.to_string(),
+            block_unscanned: false,
             block_on_fail: false,
             block_uncataloged: false,
+            is_enabled: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
             require_signature: false,
+            predicates: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
         };
-        assert!(cfg.block_unscanned);
+        let mut policies = [
+            ScanPolicy {
+                block_unscanned: true,
+                min_staging_hours: Some(24),
+                max_artifact_age_days: Some(90),
+                ..policy("critical")
+            },
+            ScanPolicy {
+                require_signature: true,
+                min_staging_hours: Some(48),
+                max_artifact_age_days: Some(30),
+                ..policy("medium")
+            },
+            ScanPolicy {
+                block_on_fail: true,
+                block_uncataloged: true,
+                ..policy("high")
+            },
+        ];
+        for _ in 0..policies.len() {
+            policies.rotate_left(1);
+            let merged = strictest_policy(&policies).expect("a policy applies");
+            assert_eq!(merged.max_severity, "medium");
+            assert!(merged.block_unscanned && merged.block_on_fail && merged.block_uncataloged);
+            assert!(merged.require_signature);
+            assert_eq!(merged.min_staging_hours, Some(48));
+            assert_eq!(merged.max_artifact_age_days, Some(30));
+        }
+        assert!(strictest_policy(&[]).is_none());
     }
 
     // =======================================================================
@@ -2878,6 +3083,213 @@ mod tests {
             .and_then(|v| v.details.as_ref())
             .map(|d| d["scan_state"].clone());
         assert_eq!(unscanned, Some(serde_json::json!("os_release_unknown")));
+    }
+
+    /// #7691: a promotion answers to every enabled policy of the source
+    /// repository, and saving one of them again does not change the answer.
+    #[tokio::test]
+    async fn promotion_evaluates_every_enabled_scan_policy_7691() {
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        let artifact = seed_artifact(&pool, repo).await;
+        seed_scan_with_counts(&pool, artifact, repo, "grype", 0, 1, None, 60).await;
+        for severity in ["high", "critical"] {
+            sqlx::query(
+                "INSERT INTO scan_policies \
+                    (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                     is_enabled, require_signature) \
+                 VALUES ($1, $2, $3, false, false, true, false)",
+            )
+            .bind(format!("7691-{severity}-{repo}"))
+            .bind(repo)
+            .bind(severity)
+            .execute(&pool)
+            .await
+            .expect("seed policy");
+        }
+        let mut refused = Vec::new();
+        // Saving a policy again moves its row, which is what used to decide.
+        for resaved in ["none", "high", "critical"] {
+            sqlx::query(
+                "UPDATE scan_policies SET updated_at = NOW() \
+                 WHERE repository_id = $1 AND max_severity = $2",
+            )
+            .bind(repo)
+            .bind(resaved)
+            .execute(&pool)
+            .await
+            .expect("save the policy again");
+            let result = svc
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("evaluate");
+            refused.push(
+                result.action == PolicyAction::Block
+                    && result
+                        .violations
+                        .iter()
+                        .any(|v| v.rule == "cve-severity-threshold"),
+            );
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        assert_eq!(refused, [true, true, true]);
+    }
+
+    /// #7712: for every threshold, the promotion gate reports a finding exactly
+    /// when the download gate refuses it. Low and medium ones only warn there.
+    #[tokio::test]
+    async fn promotion_counts_the_findings_a_download_is_refused_for_7712() {
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'low', false, false, true, false)",
+        )
+        .bind(format!("7712-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed policy");
+
+        let mut decisions = Vec::new();
+        for severity in ["critical", "high", "medium", "low", "info"] {
+            let artifact = seed_artifact(&pool, repo).await;
+            let scan = seed_scan_with_counts(&pool, artifact, repo, "grype", 0, 0, None, 60).await;
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
+                 VALUES ($1, $2, $3, 'seeded', 'test')",
+            )
+            .bind(scan)
+            .bind(artifact)
+            .bind(severity)
+            .execute(&pool)
+            .await
+            .expect("seed finding");
+            for threshold in ["critical", "high", "medium", "low"] {
+                sqlx::query("UPDATE scan_policies SET max_severity = $2 WHERE repository_id = $1")
+                    .bind(repo)
+                    .bind(threshold)
+                    .execute(&pool)
+                    .await
+                    .expect("set the threshold");
+                let promotion = svc
+                    .evaluate_artifact(artifact, repo)
+                    .await
+                    .expect("promotion gate");
+                let download = PolicyService::new(pool.clone())
+                    .evaluate_artifact(artifact, repo)
+                    .await
+                    .expect("download gate");
+                decisions.push((
+                    format!("{severity} finding, threshold {threshold}"),
+                    promotion.passed,
+                    download.allowed,
+                    promotion.action,
+                ));
+            }
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+
+        for (case, promotion, download, _) in &decisions {
+            assert_eq!(promotion, download, "{case}");
+        }
+        let (case, passed, _, action) = &decisions[15];
+        assert_eq!(case, "low finding, threshold low");
+        assert_eq!((*passed, *action), (false, PolicyAction::Warn));
+    }
+
+    /// #7713: `block_on_fail` refuses a promotion on the failed scan the
+    /// download gate refuses on: some scanner's latest scan failed, whatever
+    /// another scanner concluded, and not a scanner that does not apply.
+    #[tokio::test]
+    async fn block_on_fail_refuses_a_promotion_like_a_download_7713() {
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', false, true, true, false)",
+        )
+        .bind(format!("7713-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed block_on_fail policy");
+
+        let mut decisions = Vec::new();
+        // (scan type, status, age in seconds) of each scan of the artifact.
+        let cases: [&[(&str, &str, f64)]; 4] = [
+            &[("grype", "failed", 0.0)],
+            &[("grype", "failed", 60.0), ("dependency", "completed", 0.0)],
+            &[("grype", "failed", 60.0), ("grype", "completed", 0.0)],
+            &[("grype", "not_applicable", 0.0)],
+        ];
+        for scans in cases {
+            let artifact = seed_artifact(&pool, repo).await;
+            for (scan_type, status, age) in scans {
+                sqlx::query(
+                    "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                         started_at, completed_at, created_at, checksum_sha256) \
+                     SELECT id, $2, $3, $4, \
+                            NOW() - make_interval(secs => $5::double precision), \
+                            NOW() - make_interval(secs => $5::double precision), \
+                            NOW() - make_interval(secs => $5::double precision), \
+                            checksum_sha256 \
+                     FROM artifacts WHERE id = $1",
+                )
+                .bind(artifact)
+                .bind(repo)
+                .bind(*scan_type)
+                .bind(*status)
+                .bind(*age)
+                .execute(&pool)
+                .await
+                .expect("seed scan");
+            }
+            let promotion = svc
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("promotion gate");
+            let download = PolicyService::new(pool.clone())
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("download gate");
+            let refused = promotion.action == PolicyAction::Block
+                && promotion
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "block-on-fail");
+            decisions.push((refused, !download.allowed));
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        assert_eq!(
+            decisions,
+            [(true, true), (true, true), (false, false), (false, false)]
+        );
     }
 
     /// Insert a minimal signing_keys row (no real key material is needed: the

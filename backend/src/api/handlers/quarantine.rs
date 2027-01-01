@@ -708,7 +708,7 @@ pub async fn reject_artifact(
 /// packument and the generated Maven metadata, each with the virtual
 /// repositories above it. The other indexes are generated per request or
 /// expire within a minute. Best-effort: the download gate is authoritative.
-async fn refresh_package_indexes(state: &SharedState, artifact_id: Uuid) {
+pub(super) async fn refresh_package_indexes(state: &SharedState, artifact_id: Uuid) {
     let row: Option<(Uuid, String, String, String)> = match sqlx::query_as(
         "SELECT a.repository_id, r.format::text, a.name, a.path FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",

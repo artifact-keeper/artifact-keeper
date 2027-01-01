@@ -87,5 +87,20 @@ logout hint, so signing out ends only the Artifact Keeper session for an OIDC
 user who enrolled Artifact Keeper TOTP. See
 [session-sign-out.md](session-sign-out.md#signing-out-of-the-oidc-provider).
 
+## Turning two-factor authentication off
+
+`POST /api/v1/auth/totp/disable` takes the account password and a current code.
+An account without a local password (SSO) sends the code alone ([#7669]). Backup
+codes are not accepted here.
+
+A user who has neither the authenticator nor a backup code needs an
+administrator: `POST /api/v1/users/{id}/totp/reset` removes the secret and the
+backup codes and ends the user's sessions. It needs the administrator's own
+sign-in session (an API token is refused), does not work on the administrator's
+own account, and is recorded in the audit log as `TOTP_DISABLED` with
+`by_admin: true`. Under an enforcement policy that covers the account, the user
+has to enrol again at the next sign-in.
+
 [#5484]: https://github.com/artifact-keeper/artifact-keeper/issues/5484
 [#7430]: https://github.com/artifact-keeper/artifact-keeper/issues/7430
+[#7669]: https://github.com/artifact-keeper/artifact-keeper/issues/7669

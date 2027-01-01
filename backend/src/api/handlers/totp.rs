@@ -128,7 +128,7 @@ fn decode_secret(encoded: &str) -> Result<Vec<u8>> {
 /// Never replaces the secret of an account that has TOTP enabled: the UPDATE
 /// is guarded on `totp_enabled = false`, so a concurrent enable cannot be
 /// overwritten either. Re-enrolment goes through `/disable` first, which
-/// requires the password and a current code.
+/// requires a current code, and the password of an account that has one.
 ///
 /// Shared by the authenticated `/setup` route and the policy-driven
 /// `/enroll/setup` route (#2805) so both provision an identical secret with an
@@ -176,8 +176,8 @@ async fn provision_totp_secret(
 /// The refusal for setup or enable on an account whose TOTP is already on.
 fn totp_already_enabled() -> AppError {
     AppError::Conflict(
-        "TOTP is already enabled for this account. Disable it first (password and \
-         current code) to enrol a new authenticator."
+        "TOTP is already enabled for this account. Disable it first (with a current code, \
+         and the password if the account has one) to enrol a new authenticator."
             .to_string(),
     )
 }
@@ -193,9 +193,10 @@ pub(crate) const TOTP_LOCKED_MESSAGE: &str =
 /// A correct password login hands out a fresh pending token each time, and
 /// that is limited only per (username, client IP), so without this an
 /// attacker holding the password could guess codes from many addresses. The
-/// budget is spent only by someone who already has the password (and, on
-/// `/disable`, also a session), so it cannot be used to lock out a stranger's
-/// account. The refusal is audited as a failed login.
+/// budget is spent only by someone who already has the password or, on
+/// `/disable`, a session (and the password too, if the account has one), so it
+/// cannot be used to lock out a stranger's account. The refusal is audited as a
+/// failed login.
 async fn reserve_totp_attempt_or_refuse(
     state: &SharedState,
     auth_service: &AuthService,
@@ -1040,12 +1041,42 @@ pub async fn enroll_complete(
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct TotpDisableRequest {
+    /// The account password. Required for every account that has one; ignored
+    /// for an account without a local password (SSO), which may leave it out.
+    #[serde(default)]
     pub password: String,
     pub code: String,
 }
 
+/// Take `user_id` out of TOTP: secret, backup codes, the last accepted step
+/// (so a code of a secret enrolled later in the same 30 seconds is not refused
+/// as a replay) and the second-factor attempt count.
+///
+/// Shared by `/disable` and the administrator's reset. The caller has decided
+/// that it may happen, and invalidates the sessions.
+pub(crate) async fn clear_totp(conn: &mut sqlx::PgConnection, user_id: uuid::Uuid) -> Result<()> {
+    sqlx::query!(
+        "UPDATE users SET totp_secret = NULL, totp_enabled = false, totp_backup_codes = NULL, totp_verified_at = NULL WHERE id = $1",
+        user_id
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("UPDATE users SET totp_last_step = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query(crate::services::auth_service::CLEAR_TOTP_FAILURES_SQL)
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
 /// Disable TOTP for the authenticated user (requires an interactive sign-in
-/// session, the password and a current TOTP code)
+/// session, a current TOTP code, and the password if the account has one)
 #[utoipa::path(
     post,
     path = "/disable",
@@ -1101,10 +1132,6 @@ pub async fn disable_totp(
         )));
     }
 
-    let password_hash = user
-        .password_hash
-        .ok_or_else(|| AppError::Authentication("No password set".to_string()))?;
-
     // GHSA-m2w5-qfxc-483x: a session holder must not get unlimited password
     // guesses here. The route sits behind the per-user password-change
     // limiter, and a wrong password counts toward the account lockout. A
@@ -1117,9 +1144,15 @@ pub async fn disable_totp(
     // Verify through the capped + spawn_blocking auth path so this bcrypt
     // verify is offloaded and load-shed-bounded exactly like password login,
     // rather than blocking a tokio worker inline.
-    if !AuthService::verify_password(&payload.password, &password_hash).await? {
-        auth_service.record_failed_password(auth.user_id).await?;
-        return Err(AppError::Authentication("Invalid password".to_string()));
+    //
+    // An account without a local password (SSO) has none to give, so there the
+    // session and the current code decide (#7669). Everything after this, the
+    // attempt budget and the replay check included, is the same for both.
+    if let Some(password_hash) = &user.password_hash {
+        if !AuthService::verify_password(&payload.password, password_hash).await? {
+            auth_service.record_failed_password(auth.user_id).await?;
+            return Err(AppError::Authentication("Invalid password".to_string()));
+        }
     }
 
     // Verify TOTP code
@@ -1153,24 +1186,17 @@ pub async fn disable_totp(
     // issued under the TOTP-required policy, we set the in-memory watermark
     // explicitly via `invalidate_user_tokens_except_caller` below (#1370).
     //
-    // In the same transaction: forget the last accepted step, so a code of
-    // a secret enrolled later in the same 30 seconds is not refused as a
-    // replay, and reset the password lockout counters, as a successful login
-    // does (the password and the code were both just verified).
+    // In the same transaction: reset the password lockout counters, as a
+    // successful login does (the password, if the account has one, and the
+    // code were just verified).
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-    sqlx::query!(
-        "UPDATE users SET totp_secret = NULL, totp_enabled = false, totp_backup_codes = NULL, totp_verified_at = NULL WHERE id = $1",
-        auth.user_id
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
+    clear_totp(&mut tx, auth.user_id).await?;
     sqlx::query(
-        "UPDATE users SET totp_last_step = NULL, failed_login_attempts = 0, \
+        "UPDATE users SET failed_login_attempts = 0, \
          locked_until = NULL, last_failed_login_at = NULL WHERE id = $1",
     )
     .bind(auth.user_id)
@@ -1368,9 +1394,11 @@ mod tests {
 
     #[test]
     fn test_totp_disable_request_missing_password() {
+        // An SSO account has no password to send (#7669). For an account with
+        // one, the empty password is a wrong password.
         let json = r#"{"code": "123456"}"#;
-        let result = serde_json::from_str::<TotpDisableRequest>(json);
-        assert!(result.is_err());
+        let req: TotpDisableRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.password, "");
     }
 
     #[test]
@@ -4692,6 +4720,244 @@ mod totp_replay_and_password_limit_tests {
         assert!(locked.is_some(), "control: the login lockout is on");
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(row, (false, None, 0, None));
+    }
+
+    /// Turn a seeded account into an SSO account without a local password.
+    async fn make_passwordless(pool: &sqlx::PgPool, id: Uuid) {
+        sqlx::query("UPDATE users SET auth_provider = 'oidc', password_hash = NULL WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("passwordless account");
+    }
+
+    async fn totp_enabled(pool: &sqlx::PgPool, id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("totp_enabled")
+    }
+
+    /// #7669: an account without a local password turns 2FA off with a current
+    /// code alone; a wrong code and an already used one are refused. An account
+    /// with a password still needs it.
+    #[tokio::test]
+    async fn disable_without_a_local_password_needs_only_the_code_7669() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (sso, sso_totp) = seed(&pool).await;
+        make_passwordless(&pool, sso.id).await;
+        let (local, local_totp) = seed(&pool).await;
+        let (app, svc, dir) = rig(&pool, "disable-sso");
+        let disable = |session: String, code: String| {
+            let req = request(
+                "POST",
+                "/api/v1/auth/totp/disable",
+                serde_json::json!({ "code": code }),
+                "198.51.100.71:1",
+                Some(&session),
+            );
+            let app = app.clone();
+            async move { call(&app, req).await }
+        };
+        let session = |user: &crate::models::user::User| {
+            svc.generate_session_tokens(user)
+                .expect("session")
+                .access_token
+        };
+
+        let local_answer = disable(session(&local), local_totp.generate_current().unwrap()).await;
+        let local_enabled = totp_enabled(&pool, local.id).await;
+
+        let wrong = disable(session(&sso), "not-a-code".to_string()).await;
+        // A code whose step the account has already used, as after a sign-in.
+        sqlx::query("UPDATE users SET totp_last_step = $2 WHERE id = $1")
+            .bind(sso.id)
+            .bind(i64::MAX)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let replayed = disable(session(&sso), sso_totp.generate_current().unwrap()).await;
+        sqlx::query("UPDATE users SET totp_last_step = NULL WHERE id = $1")
+            .bind(sso.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let enabled_before = totp_enabled(&pool, sso.id).await;
+        let right = disable(session(&sso), sso_totp.generate_current().unwrap()).await;
+        let enabled_after = totp_enabled(&pool, sso.id).await;
+        let audited = tdh::audit_count_eventually(&pool, sso.id, "TOTP_DISABLED", 1).await;
+
+        tdh::cleanup_user(&pool, sso.id).await;
+        tdh::cleanup_user(&pool, local.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(local_answer.0, StatusCode::UNAUTHORIZED, "{local_answer:?}");
+        assert_eq!(local_answer.1["message"], "Invalid password");
+        assert!(local_enabled, "a password account needs its password");
+        assert_eq!(wrong.0, StatusCode::UNAUTHORIZED, "{wrong:?}");
+        assert_eq!(replayed.0, StatusCode::UNAUTHORIZED, "{replayed:?}");
+        assert!(enabled_before, "a refused code changes nothing");
+        assert_eq!(right.0, StatusCode::OK, "{right:?}");
+        assert!(!enabled_after);
+        assert_eq!(audited, 1);
+    }
+
+    /// #7669: without a password the guesses at the code are bounded by the same
+    /// per-account budget and per-user limiter.
+    #[tokio::test]
+    async fn disable_without_a_local_password_spends_the_code_budget_7669() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (user, _) = seed(&pool).await;
+        make_passwordless(&pool, user.id).await;
+        let (app, svc, dir) = rig(&pool, "disable-sso-budget");
+        let session = svc
+            .generate_session_tokens(&user)
+            .expect("session")
+            .access_token;
+        let mut statuses = Vec::new();
+        for _ in 0..20 {
+            let req = request(
+                "POST",
+                "/api/v1/auth/totp/disable",
+                serde_json::json!({ "code": "not-a-code" }),
+                "198.51.100.72:1",
+                Some(&session),
+            );
+            statuses.push(call(&app, req).await.0.as_u16());
+        }
+        let failed: Option<i32> =
+            sqlx::query_scalar("SELECT totp_failed_attempts FROM users WHERE id = $1")
+                .bind(user.id)
+                .fetch_one(&pool)
+                .await
+                .expect("attempts");
+        tdh::cleanup_user(&pool, user.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(statuses.contains(&429), "rate limited: {statuses:?}");
+        assert!(failed.unwrap_or(0) > 0, "wrong codes are counted");
+    }
+
+    /// #7669: an administrator in a sign-in session resets another user's 2FA.
+    /// The user's sessions end, on every replica, and the audit log names the
+    /// administrator. An API token, a non-admin, and the administrator's own
+    /// account are refused.
+    #[tokio::test]
+    async fn admin_resets_totp_of_another_user_7669() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (target, _) = seed(&pool).await;
+        make_passwordless(&pool, target.id).await;
+        sqlx::query(
+            "UPDATE users SET totp_failed_attempts = 5, totp_last_step = 1, \
+             totp_locked_until = NOW() + INTERVAL '1 hour', \
+             privileges_changed_at = NOW() - INTERVAL '1 day' WHERE id = $1",
+        )
+        .bind(target.id)
+        .execute(&pool)
+        .await
+        .expect("locked second factor");
+        let (mut admin, _) = seed(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin.id)
+            .execute(&pool)
+            .await
+            .expect("admin");
+        admin.is_admin = true;
+        let (app, svc, dir) = rig(&pool, "admin-reset");
+        let admin_session = svc
+            .generate_session_tokens(&admin)
+            .expect("session")
+            .access_token;
+        let target_session = svc
+            .generate_session_tokens(&target)
+            .expect("session")
+            .access_token;
+        let (admin_token, _) = svc
+            .generate_api_token(admin.id, "reset", vec!["admin".to_string()], Some(1))
+            .await
+            .expect("API token");
+        let reset = |id: Uuid, bearer: &str| {
+            let req = request(
+                "POST",
+                &format!("/api/v1/users/{id}/totp/reset"),
+                serde_json::json!({}),
+                "198.51.100.73:1",
+                Some(bearer),
+            );
+            let app = app.clone();
+            async move { call(&app, req).await }
+        };
+
+        let by_user = reset(admin.id, &target_session).await;
+        let by_token = reset(target.id, &admin_token).await;
+        let own = reset(admin.id, &admin_session).await;
+        let enabled_before = totp_enabled(&pool, target.id).await;
+        let done = reset(target.id, &admin_session).await;
+        let again = reset(target.id, &admin_session).await;
+
+        // Enabled, everything cleared, stored session watermark moved.
+        let row: (bool, bool, bool) = sqlx::query_as(
+            "SELECT totp_enabled, \
+             totp_secret IS NULL AND totp_backup_codes IS NULL AND totp_last_step IS NULL \
+             AND totp_locked_until IS NULL AND COALESCE(totp_failed_attempts, 0) = 0, \
+             privileges_changed_at > NOW() - INTERVAL '1 hour' FROM users WHERE id = $1",
+        )
+        .bind(target.id)
+        .fetch_one(&pool)
+        .await
+        .expect("target row");
+        let session_after = call(
+            &app,
+            request(
+                "GET",
+                "/api/v1/users/me",
+                serde_json::json!({}),
+                "198.51.100.73:1",
+                Some(&target_session),
+            ),
+        )
+        .await;
+        let audited = tdh::audit_count_eventually(&pool, target.id, "TOTP_DISABLED", 1).await;
+        let invalidated =
+            tdh::audit_count_eventually(&pool, target.id, "SESSIONS_INVALIDATED", 1).await;
+        let actor = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT details->>'actor_id' FROM audit_log \
+             WHERE resource_id = $1 AND action = 'TOTP_DISABLED' LIMIT 1",
+        )
+        .bind(target.id)
+        .fetch_optional(&pool)
+        .await
+        .expect("audit row")
+        .flatten();
+        let admin_enabled = totp_enabled(&pool, admin.id).await;
+
+        tdh::cleanup_user(&pool, target.id).await;
+        tdh::cleanup_user(&pool, admin.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(by_user.0, StatusCode::FORBIDDEN, "{by_user:?}");
+        assert_eq!(by_token.0, StatusCode::FORBIDDEN, "{by_token:?}");
+        assert_eq!(own.0, StatusCode::BAD_REQUEST, "{own:?}");
+        assert!(
+            admin_enabled,
+            "not a way around the code on one's own account"
+        );
+        assert!(enabled_before, "a refused reset changes nothing");
+        assert_eq!(done.0, StatusCode::OK, "{done:?}");
+        assert_eq!(again.0, StatusCode::BAD_REQUEST, "{again:?}");
+        assert_eq!(row, (false, true, true));
+        assert_eq!(session_after.0, StatusCode::UNAUTHORIZED);
+        assert_eq!((audited, invalidated), (1, 1));
+        assert_eq!(actor, Some(admin.id.to_string()));
     }
 
     /// Review round 2: after a disable, a secret enrolled again within the

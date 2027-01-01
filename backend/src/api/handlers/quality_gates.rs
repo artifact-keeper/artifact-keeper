@@ -259,14 +259,56 @@ fn default_warn() -> String {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateGateRequest {
     pub name: Option<String>,
-    pub description: Option<String>,
-    pub min_health_score: Option<i32>,
-    pub min_security_score: Option<i32>,
-    pub min_quality_score: Option<i32>,
-    pub min_metadata_score: Option<i32>,
-    pub max_critical_issues: Option<i32>,
-    pub max_high_issues: Option<i32>,
-    pub max_medium_issues: Option<i32>,
+    /// Omit the description or a threshold to keep the stored value, send
+    /// `null` to remove it (#7681).
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub description: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub min_health_score: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub min_security_score: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub min_quality_score: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub min_metadata_score: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub max_critical_issues: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub max_high_issues: Option<Option<i32>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<i32>)]
+    pub max_medium_issues: Option<Option<i32>>,
     pub required_checks: Option<Vec<String>>,
     pub enforce_on_promotion: Option<bool>,
     /// Stored only: no download path evaluates a gate yet.
@@ -1523,6 +1565,76 @@ mod tests {
         assert_eq!(req.name, Some("renamed-gate".to_string()));
         assert_eq!(req.is_enabled, Some(false));
         assert_eq!(req.action, Some("block".to_string()));
+    }
+
+    /// #7681: an update keeps the description and the thresholds it leaves
+    /// out, removes those it sends as `null` and sets the others.
+    #[tokio::test]
+    async fn test_update_gate_null_removes_a_value_db_7681() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (repo_id, _key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let nullable = serde_json::json!({
+            "description": "limits",
+            "min_health_score": 80,
+            "min_security_score": 70,
+            "min_quality_score": 60,
+            "min_metadata_score": 50,
+            "max_critical_issues": 0,
+            "max_high_issues": 3,
+            "max_medium_issues": 9,
+        });
+        let nullable = nullable.as_object().unwrap();
+        let nulls: serde_json::Map<String, serde_json::Value> = nullable
+            .keys()
+            .map(|field| (field.clone(), serde_json::Value::Null))
+            .collect();
+
+        let mut body = nullable.clone();
+        body.insert("name".into(), format!("gate-7681-{repo_id}").into());
+        body.insert("repository_id".into(), repo_id.to_string().into());
+        let gate = super::create_gate(
+            State(state.clone()),
+            Extension(tdh::admin_auth(admin, &aname)),
+            Json(serde_json::from_value(body.into()).unwrap()),
+        )
+        .await
+        .expect("create gate")
+        .0;
+
+        let mut answers = Vec::new();
+        for body in [
+            serde_json::json!({ "is_enabled": true }),
+            nulls.clone().into(),
+            nullable.clone().into(),
+        ] {
+            let updated = super::update_gate(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Path(gate.id),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await
+            .expect("update gate")
+            .0;
+            let mut updated = serde_json::to_value(updated).unwrap();
+            let updated = updated.as_object_mut().unwrap();
+            updated.retain(|field, _| nullable.contains_key(field));
+            answers.push(updated.clone());
+        }
+        let _ = sqlx::query("DELETE FROM quality_gates WHERE id = $1")
+            .bind(gate.id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, admin).await;
+
+        assert_eq!(&answers[0], nullable, "left out: kept");
+        assert_eq!(answers[1], nulls, "null: removed");
+        assert_eq!(&answers[2], nullable, "a value: set");
     }
 
     // -----------------------------------------------------------------------

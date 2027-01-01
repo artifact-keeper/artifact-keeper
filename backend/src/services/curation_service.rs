@@ -689,6 +689,7 @@ impl CurationService {
         action: &str,
         priority: i32,
         reason: &str,
+        enabled: bool,
         rule_type: &str,
         config: &serde_json::Value,
         created_by: Uuid,
@@ -704,8 +705,8 @@ impl CurationService {
         };
         sqlx::query_as(
             r#"INSERT INTO curation_rules
-               (staging_repo_id, package_pattern, version_constraint, architecture, action, priority, reason, rule_type, config, scope, created_by)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+               (staging_repo_id, package_pattern, version_constraint, architecture, action, priority, reason, enabled, rule_type, config, scope, created_by)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                RETURNING *"#,
         )
         .bind(staging_repo_id)
@@ -715,6 +716,7 @@ impl CurationService {
         .bind(action)
         .bind(priority)
         .bind(reason)
+        .bind(enabled)
         .bind(rule_type)
         .bind(config)
         .bind(scope)
@@ -2691,6 +2693,7 @@ mod tests {
                         "block",
                         10,
                         "version bound",
+                        true,
                         "pattern",
                         &serde_json::json!({}),
                         user,
@@ -2767,6 +2770,7 @@ mod tests {
                 "block",
                 50,
                 "untrusted publisher (#2947 test)",
+                true,
                 "publisher_trust",
                 &config,
                 user,
@@ -2907,6 +2911,7 @@ mod tests {
                 "block",
                 1,
                 "only attested trusted publishers (#2947 integ test)",
+                true,
                 "publisher_trust",
                 &config,
                 user,
@@ -3005,6 +3010,7 @@ mod tests {
                 "block",
                 1,
                 "minimum adoption bar (#2947 integ test)",
+                true,
                 "popularity",
                 &config,
                 user,
@@ -3109,6 +3115,7 @@ mod tests {
                 "allow",
                 1,
                 "vetted internal packages (#2947 integ test)",
+                true,
                 "pattern",
                 &serde_json::json!({}),
                 user,
@@ -3127,6 +3134,7 @@ mod tests {
                 "block",
                 2,
                 "untrusted publishers blocked (#2947 integ test)",
+                true,
                 "publisher_trust",
                 &serde_json::json!({
                     "trusted_publishers": ["NumFOCUS"],
@@ -3307,6 +3315,7 @@ mod tests {
                 "allow",
                 1,
                 "#2955 integ",
+                true,
                 "publisher_trust",
                 &config,
                 user,
@@ -3506,6 +3515,7 @@ mod tests {
                 "allow",
                 1,
                 "#3230 regression",
+                true,
                 "publisher_trust",
                 &config,
                 user,
@@ -3628,6 +3638,7 @@ mod tests {
                 "allow",
                 1,
                 "#4049 conda publisher trust",
+                true,
                 "publisher_trust",
                 &config,
                 user,
@@ -3753,6 +3764,7 @@ mod tests {
                 "block",
                 1,
                 "#4251 conda_native publisher trust",
+                true,
                 "publisher_trust",
                 &config,
                 user,

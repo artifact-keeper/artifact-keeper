@@ -1905,12 +1905,25 @@ impl MigrationService {
                 FormatCompatibility::Unsupported => "unsupported",
             };
 
+            // The job only creates such a repository (#7687), so there is
+            // nothing to count, and no index left to build.
+            let cache_left_out = !config.include_cached_remote
+                && RepositoryType::from_artifactory(&repo.repo_type)
+                    == Some(RepositoryType::Remote);
+
             // Count by a bounded listing walk. Neither source reports a
             // repository total; the old read of `range.total` from a one-row
             // page reported every repository as holding one artifact (#3928).
             let repo_size = 0i64;
             let mut repo_warnings = Vec::new();
-            let (artifact_count, artifact_count_exact) =
+            let (artifact_count, artifact_count_exact) = if cache_left_out {
+                repo_warnings.push(
+                    "The repository is created, but its cached artifacts are not migrated \
+                     (include_cached_remote is off)"
+                        .into(),
+                );
+                (0, true)
+            } else {
                 match client.count_artifacts(&repo.key).await {
                     Ok(count) => {
                         if !count.exact {
@@ -1929,14 +1942,19 @@ impl MigrationService {
                         ));
                         (0, false)
                     }
-                };
+                }
+            };
 
             // The limitation a user has to know BEFORE the job runs. The old
             // text here ("will be migrated as generic format") described the
             // silent downgrade as though it were the plan and said nothing
             // about the index staying empty or the content having to be
             // re-published (#3925).
-            let index_gap = Self::index_limitation(&repo.package_type);
+            let index_gap = if cache_left_out {
+                None
+            } else {
+                Self::index_limitation(&repo.package_type)
+            };
 
             if compatibility == FormatCompatibility::Unsupported {
                 repo_warnings.push(format!(
@@ -4438,7 +4456,8 @@ mod tests {
     }
 
     /// A source registry that lists exactly the repositories it is given.
-    struct ListingSource(Vec<(String, String)>);
+    /// `(key, package type)` of each repository, and the type all of them have.
+    struct ListingSource(Vec<(String, String)>, &'static str);
 
     #[async_trait::async_trait]
     impl SourceRegistry for ListingSource {
@@ -4471,7 +4490,7 @@ mod tests {
                 .iter()
                 .map(|(key, package_type)| RepositoryListItem {
                     key: key.clone(),
-                    repo_type: "local".to_string(),
+                    repo_type: self.1.to_string(),
                     package_type: package_type.clone(),
                     url: None,
                     description: None,
@@ -4547,7 +4566,11 @@ mod tests {
         ];
         let svc = MigrationService::new(pool.clone());
         let result = svc
-            .run_assessment(Uuid::new_v4(), &ListingSource(listing), &Default::default())
+            .run_assessment(
+                Uuid::new_v4(),
+                &ListingSource(listing, "local"),
+                &Default::default(),
+            )
             .await
             .expect("assessment runs");
 
@@ -4581,12 +4604,45 @@ mod tests {
             ..Default::default()
         };
         let result = MigrationService::new(pool)
-            .run_assessment(Uuid::new_v4(), &ListingSource(listing), &config)
+            .run_assessment(Uuid::new_v4(), &ListingSource(listing, "local"), &config)
             .await
             .expect("assessment runs");
         let keys: Vec<&str> = result.repositories.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["libs-release"]);
         assert!(result.warnings.iter().any(|w| w.contains("exclude_paths")));
+    }
+
+    /// #7687: the assessment does not count the cached files that the job
+    /// leaves out, for the names both kinds of source give a remote repository.
+    #[tokio::test]
+    async fn test_assessment_leaves_out_cached_remote_files_7687() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let config = crate::models::migration::MigrationConfig {
+            include_cached_remote: false,
+            ..Default::default()
+        };
+        for repo_type in ["REMOTE", "proxy"] {
+            let listing = vec![("npm-remote".to_string(), "npm".to_string())];
+            let result = MigrationService::new(pool.clone())
+                .run_assessment(Uuid::new_v4(), &ListingSource(listing, repo_type), &config)
+                .await
+                .expect("assessment runs");
+            let repo = &result.repositories[0];
+            assert_eq!(repo.key, "npm-remote", "the repository is still created");
+            assert_eq!((repo.artifact_count, repo.artifact_count_exact), (0, true));
+            assert!(
+                repo.warnings
+                    .iter()
+                    .any(|w| w.contains("include_cached_remote")),
+                "{repo_type}: {:?}",
+                repo.warnings
+            );
+            assert!(repo.index_gap.is_none());
+        }
     }
 
     /// The pre-migration assessment must name the limitation per repository,
@@ -4613,7 +4669,11 @@ mod tests {
 
         let svc = MigrationService::new(pool.clone());
         let result = svc
-            .run_assessment(Uuid::new_v4(), &ListingSource(listing), &Default::default())
+            .run_assessment(
+                Uuid::new_v4(),
+                &ListingSource(listing, "local"),
+                &Default::default(),
+            )
             .await
             .expect("assessment runs");
 

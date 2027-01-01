@@ -2596,7 +2596,7 @@ async fn gates(fx: &Fx, rig: &GateRig, may_acknowledge: bool) -> (bool, bool) {
         summary.open_cves.is_empty(),
         "counts and open CVEs read the same findings"
     );
-    let failing = PromotionRuleService::new(fx.pool.clone())
+    let (failing, _) = PromotionRuleService::new(fx.pool.clone())
         .evaluate_for_promotion(
             rig.artifact,
             rig.source_repo,
