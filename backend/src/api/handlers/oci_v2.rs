@@ -4441,6 +4441,31 @@ fn upstream_manifest_path(image: &str, reference: &str) -> String {
     format!("v2/{}/manifests/{}", image, reference)
 }
 
+/// The `(image, reference)` names a manifest path of a Remote stands for, the
+/// path's own name first; empty for any other path.
+///
+/// A Docker Hub Remote caches an official image under `library/<name>`
+/// ([`normalize_docker_image`]) while its `oci_tags` and `artifacts` rows carry
+/// the name the client pulled, so there both spellings name one cached manifest.
+pub(crate) fn remote_manifest_names(
+    path: &str,
+    upstream_url: Option<&str>,
+) -> Vec<(String, String)> {
+    let Some((image, reference)) = path
+        .strip_prefix("v2/")
+        .and_then(|rest| rest.rsplit_once("/manifests/"))
+    else {
+        return Vec::new();
+    };
+    let mut names = vec![(image.to_string(), reference.to_string())];
+    if upstream_url.is_some_and(is_docker_hub) {
+        if let Some(other) = docker_library_spelling(image) {
+            names.push((other, reference.to_string()));
+        }
+    }
+    names
+}
+
 /// Where (and how) a virtual-repo blob was found.
 ///
 /// `Local` carries the owning member's full `Repository`, boxed to keep
@@ -17750,6 +17775,36 @@ async fn handle_delete_manifest(
         );
     }
 
+    // #7657: a Remote's cached copy is removed by invalidating the cache, which
+    // needs repository admin. Dropping only the index rows here answered 202
+    // while the next pull was still served from the cache.
+    if repo.repo_type == RepositoryType::Remote {
+        let paths: Vec<String> = remote_manifest_names(
+            &upstream_manifest_path(&repo.image, reference),
+            repo.upstream_url.as_deref(),
+        )
+        .iter()
+        .map(|(image, reference)| upstream_manifest_path(image, reference))
+        .collect();
+        match crate::services::proxy_catalog::is_cached(&state.db, repo.id, &paths).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return oci_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "UNSUPPORTED",
+                    crate::api::handlers::repositories::CACHED_COPY_DELETE_REFUSED,
+                )
+            }
+            Err(e) => {
+                return oci_error(
+                    crate::api::handlers::db_status(&e),
+                    "INTERNAL_ERROR",
+                    crate::api::handlers::db_err_message(&e),
+                )
+            }
+        }
+    }
+
     // Resolve the digest the reference (tag name or digest) maps to. For a
     // hosted repo a digest reference resolves through the repository's
     // `oci_manifests` row (#1683), so it is deletable with no surviving tag;
@@ -18100,6 +18155,25 @@ pub(crate) async fn delete_oci_manifest_and_artifacts(
         crate::services::oci_manifests::forget_after_digest_delete_in_tx(&mut tx, repo_id, digest)
             .await?;
     }
+    tx.commit().await
+}
+
+/// Forget the `oci_tags` and `artifacts` rows a pull through a Remote recorded
+/// for `(image, reference)`, for the invalidation of its cached manifest
+/// (#7657). Other tags of the digest stay. A no-op when there are none.
+pub(crate) async fn forget_cached_manifest(
+    pool: &PgPool,
+    repo_id: Uuid,
+    image: &str,
+    reference: &str,
+) -> Result<(), sqlx::Error> {
+    let scope = OciIndexDeleteScope::NamedReference;
+    if let Some(digest) = resolve_indexed_manifest_digest(pool, repo_id, image, reference).await? {
+        return delete_oci_manifest_and_artifacts(pool, repo_id, image, reference, &digest, scope)
+            .await;
+    }
+    let mut tx = pool.begin().await?;
+    soft_delete_manifest_artifacts_in_tx(&mut tx, repo_id, image, reference, "", scope).await?;
     tx.commit().await
 }
 
@@ -61840,6 +61914,10 @@ mod virtual_manifest_strict_fallback_5810 {
 #[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod digest_delete_tests;
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod remote_delete_tests;
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)

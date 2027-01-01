@@ -1452,6 +1452,7 @@ arm api/handlers/repositories.rs::delete_artifact_if write `if delete_blocked_by
 arm api/handlers/repositories.rs::delete_artifact_if write `if crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
 arm api/handlers/repositories.rs::delete_artifact_if write `if matches!(repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle)`
 arm api/handlers/repositories.rs::delete_artifact_if write `if repo.format == RepositoryFormat::Cargo`
+arm api/handlers/repositories.rs::delete_artifact_if write `if repo.repo_type == RepositoryType::Remote && remote_copy_is_cached(&state.db, &repo, &path).await?`
 arm api/handlers/repositories.rs::delete_artifact_if write `if is_npm_family_format(&repo.format)`
 arm api/handlers/repositories.rs::download_artifact guard `if let Some(answer) = super::generic_route_gate::direct_remote(&state, &repo, &path).await`
 arm api/handlers/repositories.rs::download_artifact metadata-leading-to-bytes `if repo.format == RepositoryFormat::Ansible && repo.repo_type != RepositoryType::Virtual`
