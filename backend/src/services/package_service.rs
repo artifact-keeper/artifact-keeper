@@ -11,8 +11,8 @@ use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::services::curation_service::version_compare;
 use crate::services::event_bus::EventBus;
+use crate::services::version_semantics::CatalogVersion;
 
 /// Deterministic `package_versions` upsert, shared by both arms of the
 /// combined catalog statement in
@@ -373,17 +373,16 @@ pub struct CatalogPrune {
     pub packages_removed: u64,
 }
 
-/// The newest of `versions` by the catalog's own ordering
-/// ([`version_compare`], the rule the publish upsert uses to move
+/// The newest of `versions` of a `format` repository by the catalog's own
+/// ordering ([`CatalogVersion`], the rule the publish upsert uses to move
 /// `packages.version` forward), with its size. `None` for an empty slice.
-pub fn newest_catalog_version(versions: &[(String, i64)]) -> Option<&(String, i64)> {
-    versions.iter().reduce(|best, v| {
-        if version_compare(&v.0, &best.0) > 0 {
-            v
-        } else {
-            best
-        }
-    })
+pub fn newest_catalog_version<'a>(
+    format: &str,
+    versions: &'a [(String, i64)],
+) -> Option<&'a (String, i64)> {
+    versions
+        .iter()
+        .max_by_key(|v| CatalogVersion::new(format, &v.0))
 }
 
 /// What [`refresh_package_latest`] found and did.
@@ -404,7 +403,7 @@ pub struct LatestRefresh {
 /// show, and the publish upsert only ever moves it forward. Both directions
 /// of a soft delete call this: a delete (the version may be gone, so Latest
 /// moves down to what is left) and a trash restore (the version is back, so
-/// Latest moves up to it again). The ordering is [`version_compare`], the
+/// Latest moves up to it again). The ordering is [`CatalogVersion`], the
 /// publish upsert's own rule; liveness is the read paths' predicate. A row
 /// with no live version is left alone (the read paths hide it, and a restore
 /// re-points it), as are Remote repositories (#3660). The write is
@@ -434,7 +433,7 @@ pub async fn refresh_package_latest(
         return Ok(LatestRefresh::default());
     };
     let mut out = LatestRefresh {
-        format: Some(format),
+        format: Some(format.clone()),
         moved: false,
     };
     let (Some(package_id), Some(current)) = (package_id, current) else {
@@ -458,7 +457,7 @@ pub async fn refresh_package_latest(
     .bind(package_id)
     .fetch_all(db)
     .await?;
-    let Some((newest, size)) = newest_catalog_version(&live) else {
+    let Some((newest, size)) = newest_catalog_version(&format, &live) else {
         return Ok(out);
     };
     if *newest == current {
@@ -825,18 +824,20 @@ impl PackageService {
         // NOTHING` returns nothing), collapsing the previous
         // insert-then-select round trips into one (#2110). The returned
         // `version` is the pre-existing one on conflict and the incoming one
-        // on a fresh insert, so the `version_compare(...) >= 0` gate below
-        // reduces to the old behavior in both cases (a fresh insert compares
-        // equal to itself and updates, matching the old `inserted => true`
-        // arm). `updated_at` is bumped by the follow-up statement on every
-        // path, exactly as before.
-        let (package_id, current_version): (Uuid, String) = sqlx::query_as(
+        // on a fresh insert, so the gate below reduces to the old behavior in
+        // both cases (a fresh insert is the same version and updates,
+        // matching the old `inserted => true` arm). `updated_at` is bumped by
+        // the follow-up statement on every path, exactly as before. The
+        // format comes back with the row, one primary-key read in the same
+        // statement: remote pulls take this path too.
+        let (package_id, current_version, format): (Uuid, String, String) = sqlx::query_as(
             r#"
             INSERT INTO packages (repository_id, name, version, description, size_bytes, metadata)
             VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (repository_id, name) DO UPDATE
                 SET updated_at = packages.updated_at
-            RETURNING id, version
+            RETURNING id, version,
+                      (SELECT r.format::text FROM repositories r WHERE r.id = $1)
             "#,
         )
         .bind(repository_id)
@@ -848,7 +849,10 @@ impl PackageService {
         .fetch_one(&mut *conn)
         .await?;
 
-        let should_update_package_row = version_compare(version, &current_version) >= 0;
+        // A prerelease does not replace a release (#7660).
+        let should_update_package_row = version == current_version
+            || CatalogVersion::new(&format, version)
+                >= CatalogVersion::new(&format, &current_version);
 
         // Keep `package_versions` deterministic when a package format
         // publishes multiple physical assets for the same version. Different
@@ -1822,7 +1826,7 @@ mod tests {
         let checksum = "e".repeat(64);
 
         // Publish 2.0.0 first, then a backfill of 1.0.0: the packages row
-        // must keep reflecting the latest version (the version_compare gate),
+        // must keep reflecting the latest version (the catalog order gate),
         // while both versions get package_versions rows. A later 3.0.0 must
         // bump the row.
         for (version, size) in [("2.0.0", 200_i64), ("1.0.0", 100), ("3.0.0", 300)] {
@@ -1867,6 +1871,49 @@ mod tests {
         fx.teardown().await;
 
         assert_eq!(ver_rows.0, 3);
+    }
+
+    /// #7660: a prerelease never replaces a release as Latest, whichever is
+    /// published first, and a package with only prereleases shows its newest.
+    #[tokio::test]
+    async fn prerelease_does_not_replace_a_release_as_latest_7660() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        for (format, published, want) in [
+            ("npm", &["1.0.0", "1.0.0-rc.1"][..], "1.0.0"),
+            ("npm", &["1.0.0-rc.1", "1.0.0"], "1.0.0"),
+            ("npm", &["1.10.0", "2.0.0-beta.1"], "1.10.0"),
+            ("npm", &["1.0.0-beta.2", "1.0.0-beta.10", "1.0.0-beta.9"], "1.0.0-beta.10"),
+            ("maven", &["2.0", "2.0-rc1"], "2.0"),
+            ("pypi", &["1.0", "1.1rc1"], "1.0"),
+            ("debian", &["1.0", "1.0-1"], "1.0-1"),
+            ("rpm", &["1.0", "1.0-1"], "1.0-1"),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            let service = PackageService::new(fx.pool.clone());
+            for (i, version) in published.iter().enumerate() {
+                service
+                    .create_or_update_from_artifact(
+                        fx.repo_id,
+                        "pre-package",
+                        version,
+                        1,
+                        &format!("{i:064}"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("publish");
+            }
+            let row = tdh::catalog_row(&fx.pool, fx.repo_id, "pre-package").await;
+            fx.teardown().await;
+
+            let row = row.expect("catalog row");
+            assert_eq!(row.version, want, "{format}: {published:?}");
+            assert_eq!(row.versions.len(), published.len(), "every version is kept");
+        }
     }
 
     /// #5641: `packages.version` / `package_versions.version` were
