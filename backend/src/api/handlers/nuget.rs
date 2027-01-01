@@ -6294,6 +6294,8 @@ pub(crate) struct NuspecInfo {
     pub(crate) version: String,
     pub(crate) description: String,
     pub(crate) authors: String,
+    pub(crate) license: Option<String>,
+    pub(crate) project_url: Option<String>,
     pub(crate) dependency_groups: Vec<NuspecDependencyGroup>,
 }
 
@@ -6505,6 +6507,39 @@ fn registration_dependency_groups(
         .collect()
 }
 
+/// Parse optional display fields separately. An invalid optional license
+/// must not discard the dependency groups the feed serves (#6647).
+fn nuspec_display_fields(xml: &str) -> (Option<String>, Option<String>) {
+    #[derive(serde::Deserialize)]
+    struct Document {
+        metadata: Fields,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fields {
+        license: Option<crate::formats::nuget::NuSpecLicense>,
+        project_url: Option<String>,
+    }
+    let Ok(document) =
+        quick_xml::de::from_str::<Document>(xml.trim_start_matches(|c: char| c != '<'))
+    else {
+        return (None, None);
+    };
+    let expression = document
+        .metadata
+        .license
+        .filter(|license| {
+            license
+                .license_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("expression"))
+        })
+        .and_then(|license| license.value)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    (expression, document.metadata.project_url)
+}
+
 /// Parse the .nuspec XML from inside a .nupkg (ZIP) archive.
 ///
 /// Reads directly from any `Read + Seek` source — the push and generic-upload
@@ -6536,12 +6571,15 @@ pub(crate) fn parse_nuspec_from_reader<R: std::io::Read + std::io::Seek>(
     let description = extract_xml_tag(&nuspec_xml, "description").unwrap_or_default();
     let authors = extract_xml_tag(&nuspec_xml, "authors").unwrap_or_default();
     let dependency_groups = nuspec_dependency_groups(&nuspec_xml);
+    let (license, project_url) = nuspec_display_fields(&nuspec_xml);
 
     Ok(NuspecInfo {
         id,
         version,
         description,
         authors,
+        license,
+        project_url,
         dependency_groups,
     })
 }
@@ -6598,6 +6636,8 @@ pub(crate) fn build_nuget_push_metadata(info: &NuspecInfo) -> serde_json::Value 
         "version": info.version,
         "description": info.description,
         "authors": info.authors,
+        "license": info.license,
+        "projectUrl": info.project_url,
         "filename": build_nupkg_filename(&info.id.to_lowercase(), &info.version),
         "dependencyGroups": info.dependency_groups,
     })
@@ -7443,12 +7483,34 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn nuspec_display_fields_7700() {
+        let xml = r#"<package><metadata><license type="expression">MIT OR Apache-2.0</license><projectUrl>https://demo.test</projectUrl></metadata></package>"#;
+        assert_eq!(
+            nuspec_display_fields(xml),
+            (
+                Some("MIT OR Apache-2.0".into()),
+                Some("https://demo.test".into())
+            )
+        );
+        assert_eq!(
+            nuspec_display_fields(&xml.replace("expression", "file")).0,
+            None
+        );
+        assert_eq!(
+            nuspec_display_fields("<package><metadata/></package>"),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn test_nuspec_info_construction() {
         let info = NuspecInfo {
             id: "TestPkg".to_string(),
             version: "2.0.0".to_string(),
             description: "A library".to_string(),
             authors: "Author Name".to_string(),
+            license: None,
+            project_url: None,
             dependency_groups: Vec::new(),
         };
         assert_eq!(info.id, "TestPkg");
@@ -7689,6 +7751,8 @@ mod tests {
             version: "2.0.0".to_string(),
             description: "A test package".to_string(),
             authors: "Author".to_string(),
+            license: None,
+            project_url: None,
             dependency_groups: Vec::new(),
         };
         let meta = build_nuget_push_metadata(&info);
@@ -7706,6 +7770,8 @@ mod tests {
             version: "13.0.1".to_string(),
             description: "JSON framework".to_string(),
             authors: "James NK".to_string(),
+            license: None,
+            project_url: None,
             dependency_groups: Vec::new(),
         };
         let meta = build_nuget_push_metadata(&info);
