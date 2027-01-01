@@ -10,9 +10,10 @@ use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
 use crate::models::migration::{
-    MigrationConfig, MigrationIdentityAssessment, MigrationIdentityAssessmentStatus,
-    MigrationIdentityAssessments, MigrationIdentityExecutionStatus, MigrationIdentityPhase,
-    MigrationIdentityReport, MigrationItemType, MigrationJobStatus,
+    MigrationConfig, MigrationHistoryCoverage, MigrationHistoryStatus, MigrationIdentityAssessment,
+    MigrationIdentityAssessmentStatus, MigrationIdentityAssessments,
+    MigrationIdentityExecutionStatus, MigrationIdentityPhase, MigrationIdentityReport,
+    MigrationItemType, MigrationJobStatus,
 };
 use crate::services::artifactory_client::{
     ArtifactoryAuth, ArtifactoryClient, ArtifactoryClientConfig, RepositoryConfig,
@@ -1452,24 +1453,25 @@ impl MigrationService {
         // was requested: a dry run, missing source date, or retention may leave
         // no row. No job timestamp proves the start of reliable coverage.
         let history_status = match source_type.as_str() {
-            "artifactory" | "nexus" => "not_imported",
-            _ => "unknown",
+            "artifactory" | "nexus" => MigrationHistoryStatus::NotImported,
+            _ => MigrationHistoryStatus::Unknown,
         };
         let marker_requested = (source_type == "nexus").then(|| {
             config_json["import_source_timestamps"]
                 .as_bool()
                 .unwrap_or(false)
         });
+        let history_coverage = MigrationHistoryCoverage {
+            source_type,
+            download_events: history_status,
+            security_history: history_status,
+            earliest_reliable_at: None,
+            nexus_last_download_marker_requested: marker_requested,
+        };
         let mut summary = serde_json::json!({
             "duration_seconds": duration,
             "total_bytes_transferred": transferred,
-            "history_coverage": {
-                "source_type": source_type,
-                "download_events": history_status,
-                "security_history": history_status,
-                "earliest_reliable_at": null,
-                "nexus_last_download_marker_requested": marker_requested,
-            },
+            "history_coverage": history_coverage,
         });
 
         for (item_type, total, comp, fail, skip) in &type_counts {

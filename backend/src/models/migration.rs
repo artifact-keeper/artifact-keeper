@@ -892,6 +892,27 @@ mod tests {
     }
 }
 
+/// What this migration can establish about pre-cutover history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationHistoryStatus {
+    NotImported,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MigrationHistoryCoverage {
+    pub source_type: String,
+    /// Full download events, independent of last-download date markers.
+    pub download_events: MigrationHistoryStatus,
+    /// Prior findings and decisions, including Xray exceptions.
+    pub security_history: MigrationHistoryStatus,
+    /// Null when the beginning of reliable coverage is unknown.
+    pub earliest_reliable_at: Option<DateTime<Utc>>,
+    /// Nexus job option only. Null for other sources.
+    pub nexus_last_download_marker_requested: Option<bool>,
+}
+
 /// Report summary structure
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReportSummary {
@@ -904,6 +925,9 @@ pub struct ReportSummary {
     pub total_bytes_transferred: i64,
     pub failed_items_omitted: i64,
     pub identity_phases: BTreeMap<String, MigrationIdentityReport>,
+    /// Absent on older reports. Missing history coverage is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_coverage: Option<MigrationHistoryCoverage>,
 }
 
 /// Item summary for reports

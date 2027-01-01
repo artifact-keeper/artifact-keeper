@@ -2283,6 +2283,67 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn test_migration_history_coverage_openapi_7618() {
+        let doc = serde_json::to_value(MigrationApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let summary = &schemas["ReportSummary"];
+        assert!(schemas["MigrationReportResponse"]["properties"]["summary"]
+            .to_string()
+            .contains("#/components/schemas/ReportSummary"));
+        assert!(summary["properties"]["history_coverage"]
+            .to_string()
+            .contains("#/components/schemas/MigrationHistoryCoverage"));
+        assert!(!summary["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "history_coverage"));
+        let props = &schemas["MigrationHistoryCoverage"]["properties"];
+        for field in [
+            "source_type",
+            "download_events",
+            "security_history",
+            "earliest_reliable_at",
+            "nexus_last_download_marker_requested",
+        ] {
+            assert!(props.get(field).is_some(), "missing {field}");
+        }
+        assert_eq!(
+            schemas["MigrationHistoryStatus"]["enum"],
+            serde_json::json!(["not_imported", "unknown"])
+        );
+    }
+
+    #[test]
+    fn test_migration_history_coverage_roundtrip_7618() {
+        let mut summary = serde_json::json!({
+            "duration_seconds": 9,
+            "total_bytes_transferred": 4,
+            "failed_items_omitted": 0,
+            "identity_phases": {},
+        });
+        let legacy: ReportSummary = serde_json::from_value(summary.clone()).unwrap();
+        assert!(legacy.history_coverage.is_none());
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("history_coverage")
+            .is_none());
+
+        summary["history_coverage"] = serde_json::json!({
+            "source_type": "nexus",
+            "download_events": "not_imported",
+            "security_history": "unknown",
+            "earliest_reliable_at": null,
+            "nexus_last_download_marker_requested": false,
+        });
+        let report: ReportSummary = serde_json::from_value(summary.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["history_coverage"],
+            summary["history_coverage"]
+        );
+    }
+
+    #[test]
     fn test_migration_report_response_from_row() {
         let job_id = Uuid::new_v4();
         let report_id = Uuid::new_v4();
@@ -4279,6 +4340,7 @@ mod tests {
         MigrationJobResponse,
         MigrationItemResponse,
         MigrationReportResponse,
+        ReportSummary,
         AssessmentResult,
         RepositoryAssessment,
     ))
