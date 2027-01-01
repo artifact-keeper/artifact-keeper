@@ -49,6 +49,30 @@ impl MetadataCompletenessChecker {
         artifact_version: Option<&str>,
         metadata_json: Option<&Value>,
     ) -> QualityCheckOutput {
+        self.check_for_format("", artifact_name, artifact_version, metadata_json)
+    }
+
+    /// The upload handlers store the package declaration separately from the
+    /// registry envelope. Look at known sources only, never at dependencies.
+    pub(crate) fn check_for_format(
+        &self,
+        format: &str,
+        artifact_name: &str,
+        artifact_version: Option<&str>,
+        metadata_json: Option<&Value>,
+    ) -> QualityCheckOutput {
+        let nested = |key: &str| metadata_json.and_then(|m| m.get(key));
+        let sources = match format {
+            "npm" => [metadata_json, nested("version_data"), None],
+            "pypi" => [metadata_json, nested("pkg_info"), nested("upload_metadata")],
+            _ => [metadata_json, None, None],
+        };
+        let present = |keys: &[&str]| {
+            sources.iter().flatten().any(|source| {
+                keys.iter()
+                    .any(|key| source.get(key).is_some_and(meaningful_field))
+            })
+        };
         let mut score: i32 = 0;
         let mut issues: Vec<RawQualityIssue> = Vec::new();
 
@@ -71,9 +95,10 @@ impl MetadataCompletenessChecker {
         }
 
         // 2. Description present (20 pts)
-        let has_description = metadata_json
-            .and_then(|m| m.get("description"))
-            .is_some_and(is_non_empty_string);
+        let has_description = sources.iter().flatten().any(|source| {
+            source.get("description").is_some_and(is_non_empty_string)
+                || (format == "pypi" && source.get("summary").is_some_and(is_non_empty_string))
+        });
         if has_description {
             score += POINTS_DESCRIPTION;
         } else {
@@ -91,9 +116,8 @@ impl MetadataCompletenessChecker {
         }
 
         // 3. License declared (30 pts)
-        let has_license = metadata_json.is_some_and(|m| {
-            has_non_empty_field(m, "license") || has_non_empty_field(m, "licenses")
-        });
+        let has_license = present(&["license", "licenses"])
+            || (format == "pypi" && present(&["license_expression"]));
         if has_license {
             score += POINTS_LICENSE;
         } else {
@@ -112,12 +136,8 @@ impl MetadataCompletenessChecker {
         }
 
         // 4. Author / maintainer (15 pts)
-        let has_author = metadata_json.is_some_and(|m| {
-            has_non_empty_field(m, "author")
-                || has_non_empty_field(m, "maintainer")
-                || has_non_empty_field(m, "authors")
-                || has_non_empty_field(m, "maintainers")
-        });
+        let has_author = present(&["author", "maintainer", "authors", "maintainers"])
+            || (format == "pypi" && present(&["author_email", "maintainer_email"]));
         if has_author {
             score += POINTS_AUTHOR;
         } else {
@@ -136,13 +156,8 @@ impl MetadataCompletenessChecker {
         }
 
         // 5. README / documentation link (15 pts)
-        let has_docs = metadata_json.is_some_and(|m| {
-            has_non_empty_field(m, "readme")
-                || has_non_empty_field(m, "homepage")
-                || has_non_empty_field(m, "documentation")
-                || has_non_empty_field(m, "home")
-                || has_non_empty_field(m, "url")
-        });
+        let has_docs = present(&["readme", "homepage", "documentation", "home", "url"])
+            || (format == "pypi" && present(&["home_page", "docs_url"]));
         if has_docs {
             score += POINTS_DOCS;
         } else {
@@ -184,18 +199,17 @@ fn is_non_empty_string(val: &Value) -> bool {
     }
 }
 
-/// Returns `true` if `obj[key]` exists and is "non-empty":
-/// - String values must be non-blank.
-/// - Arrays must have at least one element.
-/// - Objects are considered present.
-/// - Null and missing are considered absent.
-fn has_non_empty_field(obj: &Value, key: &str) -> bool {
-    match obj.get(key) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(Value::Array(arr)) => !arr.is_empty(),
-        Some(Value::Object(_)) => true,
-        Some(Value::Bool(_)) | Some(Value::Number(_)) => true,
+/// Do not give credit for empty arrays or malformed, empty author objects.
+fn meaningful_field(value: &Value) -> bool {
+    let meaningful = |v: &Value| {
+        is_non_empty_string(v)
+            || ["name", "email", "type", "url"]
+                .iter()
+                .any(|key| v.get(key).is_some_and(is_non_empty_string))
+    };
+    match value {
+        Value::Array(values) => values.iter().any(meaningful),
+        _ => meaningful(value),
     }
 }
 
@@ -207,6 +221,53 @@ mod tests {
 
     fn checker() -> MetadataCompletenessChecker {
         MetadataCompletenessChecker
+    }
+
+    #[test]
+    fn published_metadata_7664() {
+        for (format, doc) in [
+            (
+                "npm",
+                json!({"version_data": {
+                    "description":"CLI", "license":"ISC", "author":{"name":"Sam"}, "homepage":"https://example.test"
+                }}),
+            ),
+            (
+                "pypi",
+                json!({"pkg_info":{"summary":"Library","license":"MIT","author":"A","home_page":"https://example.test"}}),
+            ),
+            (
+                "pypi",
+                json!({"pkg_info":{"summary":"Wheel","author":null,"home_page":""},
+                "upload_metadata":{"author_email":"a@example.test","license_expression":"MIT","home_page":"https://example.test"}}),
+            ),
+        ] {
+            let result = checker().check_for_format(format, "demo", Some("1.0"), Some(&doc));
+            assert_eq!(result.score, 100, "{format} {doc}");
+            assert!(result.issues.is_empty());
+            assert!(result.passed);
+        }
+    }
+
+    #[test]
+    fn unrelated_or_empty_nested_fields_7664() {
+        let doc = json!({"version_data":{
+            "description":" ", "author": {"name":""}, "licenses":[null, " "], "homepage":false,
+            "dependencies":{"other":{"license":"MIT"}}
+        }, "pkg_info":{"license":"ISC"}});
+        for format in ["npm", "cargo"] {
+            let result = checker().check_for_format(format, "demo", Some("1.0"), Some(&doc));
+            assert_eq!(result.score, 20);
+            assert_eq!(result.issues.len(), 4);
+        }
+        let mixed =
+            json!({"license":"MIT","version_data":{"license":null,"description":"release"}});
+        assert_eq!(
+            checker()
+                .check_for_format("npm", "demo", Some("1"), Some(&mixed))
+                .score,
+            70
+        );
     }
 
     #[test]
