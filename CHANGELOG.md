@@ -51,10 +51,6 @@ Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
 
 - **RSA signing uses blinding** (#7747). The private-key operation is now randomized for repository metadata signatures (Alpine, Conda, Hex), Google Cloud Storage tokens and signed URLs, and CloudFront signed URLs, so that signing times cannot be used to learn about the key (RUSTSEC-2023-0071). The signatures are byte for byte the same as before, and no key needs to be replaced. OpenPGP signatures are made by another library and are not covered.
 
-- **Every file is sent whole to the scanner adapter** (#7747). This corrects scan results that could be incomplete. The scanner adapter 1.7.7 has a matching fix and refuses an upload with an entry type it cannot store.
-
-  Upgrade: scan artifacts again that were scanned through the scanner adapter (`TRIVY_ADAPTER_URL`) before this release.
-
 - **The debug form of a user record no longer contains secrets** (#7747). It printed the password hash, the TOTP secret and the TOTP backup codes, which would have reached the log if a user or a validated API token was ever logged that way. No such log line was found; this is a safeguard. The fields now read `[REDACTED]`.
 
 ## [1.13.9] - 2026-12-31
