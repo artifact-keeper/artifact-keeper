@@ -30,7 +30,14 @@ use crate::error::AppError;
 /// shed, in milliseconds. `0` disables the gate.
 pub(super) const PACKAGE_DB_WAIT_MS_ENV: &str = "CONDA_PACKAGE_DB_WAIT_MS";
 
+#[cfg(not(test))]
 const DEFAULT_WAIT_MS: u64 = 500;
+
+/// Longer in unit tests: on a busy runner, opening one of a test pool's few
+/// connections can take more than the production wait, and a test about
+/// something else then got a 503.
+#[cfg(test)]
+const DEFAULT_WAIT_MS: u64 = 2_000;
 
 /// Counter of package requests shed by the gate.
 pub(super) const SHED_METRIC: &str = "ak_conda_package_requests_shed_total";
