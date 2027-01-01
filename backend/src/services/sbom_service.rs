@@ -2879,6 +2879,25 @@ mod tests {
     }
 
     #[test]
+    fn sbom_pin_license_keeps_compound_list_members_grouped() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        for choice in [
+            "MIT\tOR\tApache-2.0",
+            "MIT\nOR\nApache-2.0",
+            "MIT OR(Apache-2.0)",
+        ] {
+            let metadata = serde_json::json!({"gemspec":{"licenses":[choice, "GPL-3.0-only"]}});
+            let license = declared_license::stored("rubygems", &metadata).unwrap();
+            assert_eq!(license, format!("({choice}) AND GPL-3.0-only"));
+            assert_eq!(
+                license_standing(&license, &[], &["MIT".into()]),
+                LicenseStanding::Unlisted,
+                "choosing MIT does not waive the other license in the list"
+            );
+        }
+    }
+
+    #[test]
     fn sbom_pin_license_requires_matching_coordinates() {
         use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
         let pin = ExpectedComponent::new(ComponentEcosystem::Python, "My_Package", "1.0");

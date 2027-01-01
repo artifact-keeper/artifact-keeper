@@ -78,7 +78,9 @@ fn declarations(value: &Value) -> Option<String> {
     let mut terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for license in entries.iter().filter_map(field) {
-        let term = if license.contains(" OR ") && entries.len() > 1 {
+        // Preserve the grouping of each declaration when joining the list.
+        // SPDX operators can be separated by any whitespace or parentheses.
+        let term = if entries.len() > 1 && is_compound_spdx_expression(&license) {
             format!("({license})")
         } else {
             license
