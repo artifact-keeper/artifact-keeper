@@ -846,6 +846,47 @@ impl SbomService {
         }
     }
 
+    /// Compare rendered evidence without cloning a potentially large inventory.
+    /// Only the generator's clock and per-document namespace are volatile.
+    /// The stored content and its SHA-256 are always the full original document.
+    fn same_evidence(
+        format: SbomFormat,
+        stored: &serde_json::Value,
+        generated: &serde_json::Value,
+    ) -> bool {
+        let (header, timestamp) = match format {
+            SbomFormat::CycloneDX => ("metadata", "timestamp"),
+            SbomFormat::SPDX => ("creationInfo", "created"),
+        };
+        let (Some(old), Some(new)) = (stored.as_object(), generated.as_object()) else {
+            return false;
+        };
+        old.len() == new.len()
+            && new.iter().all(|(key, value)| {
+                let Some(prior) = old.get(key) else {
+                    return false;
+                };
+                if format == SbomFormat::SPDX && key == "documentNamespace" {
+                    return prior.is_string() && value.is_string();
+                }
+                if key != header {
+                    return prior == value;
+                }
+                let (Some(a), Some(b)) = (prior.as_object(), value.as_object()) else {
+                    return false;
+                };
+                a.len() == b.len()
+                    && b.iter().all(|(field, entry)| {
+                        if field == timestamp {
+                            entry.is_string()
+                                && a.get(field).is_some_and(serde_json::Value::is_string)
+                        } else {
+                            a.get(field) == Some(entry)
+                        }
+                    })
+            })
+    }
+
     /// Generate and store an artifact SBOM. The content hash includes the
     /// subject as well as the inventory so a stale document is replaced.
     pub async fn generate_sbom(
@@ -941,10 +982,17 @@ impl SbomService {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(doc) = existing {
-            if !force && doc.content_hash == content_hash {
+            if !force
+                && doc.repository_id == repository_id
+                && doc.component_count == components.len() as i32
+                && doc.dependency_count == dependencies.len() as i32
+                && Self::same_evidence(format, &doc.content, &content)
+            {
                 tx.commit().await?;
                 return Ok(doc);
             }
+            // A changed attestation needs its own ID. Updating it in place
+            // would associate historical references with different evidence.
             // The component FK cascades on delete (migration 045).
             sqlx::query("DELETE FROM sbom_documents WHERE id = $1")
                 .bind(doc.id)
@@ -1060,7 +1108,7 @@ impl SbomService {
     /// Get components for an SBOM.
     pub async fn get_sbom_components(&self, sbom_id: Uuid) -> Result<Vec<SbomComponent>> {
         let components = sqlx::query_as::<_, SbomComponent>(
-            "SELECT * FROM sbom_components WHERE sbom_id = $1 ORDER BY name",
+            "SELECT * FROM sbom_components WHERE sbom_id = $1 ORDER BY name, version, purl, id",
         )
         .bind(sbom_id)
         .fetch_all(&self.db)
@@ -1111,7 +1159,7 @@ impl SbomService {
             .collect();
 
         // A target row for this artifact ID may predate a path overwrite
-        // or a rescan. Reuse it only via the normal content-hash check.
+        // or a rescan. Reuse it only if the rendered evidence still matches.
         self.generate_for_revision(&revision, target_format, deps, completeness, false)
             .await
     }
@@ -2996,6 +3044,115 @@ mod tests {
             doc.content["packages"][0]["licenseDeclared"],
             "Apache-2.0 AND ISC"
         );
+        teardown(&pool, repo).await;
+    }
+
+    #[test]
+    fn sbom_cache_ignores_only_generation_fields() {
+        use serde_json::json;
+        let cdx = json!({
+            "metadata": {"timestamp":"then", "component":{"name":"demo"}},
+            "components":[{"name":"dep", "version":"1"}],
+        });
+        let mut candidate = cdx.clone();
+        candidate["metadata"]["timestamp"] = json!("now");
+        assert!(SbomService::same_evidence(
+            SbomFormat::CycloneDX,
+            &cdx,
+            &candidate
+        ));
+        candidate["metadata"]["component"]["name"] = json!("other");
+        assert!(!SbomService::same_evidence(
+            SbomFormat::CycloneDX,
+            &cdx,
+            &candidate
+        ));
+
+        let spdx = json!({
+            "documentNamespace":"old",
+            "creationInfo":{"created":"then","comment":"artifact-keeper scan-completeness: partial"},
+            "packages":[{"name":"demo"}],
+        });
+        let mut candidate = spdx.clone();
+        candidate["documentNamespace"] = json!("new");
+        candidate["creationInfo"]["created"] = json!("now");
+        assert!(SbomService::same_evidence(
+            SbomFormat::SPDX,
+            &spdx,
+            &candidate
+        ));
+        candidate["creationInfo"]["comment"] = json!("artifact-keeper scan-completeness: none");
+        assert!(!SbomService::same_evidence(
+            SbomFormat::SPDX,
+            &spdx,
+            &candidate
+        ));
+    }
+
+    #[tokio::test]
+    async fn sbom_conversion_reuses_unchanged_target_and_refreshes_new_inventory() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let repo = seed_repo(&pool).await;
+        let service = SbomService::new(pool.clone());
+        for (from, to) in [
+            (SbomFormat::CycloneDX, SbomFormat::SPDX),
+            (SbomFormat::SPDX, SbomFormat::CycloneDX),
+        ] {
+            let id = seed_artifact(&pool, repo).await;
+            let source = service
+                .generate_sbom(
+                    id,
+                    repo,
+                    from,
+                    vec![conda_dep("dep", "1", "pkg:conda/dep@1")],
+                )
+                .await
+                .unwrap();
+            let first = service.convert_sbom(source.id, to).await.unwrap();
+            let component_id = service.get_sbom_components(first.id).await.unwrap()[0].id;
+            sqlx::query(
+                "INSERT INTO cve_history (artifact_id, sbom_id, component_id, cve_id)
+                         VALUES ($1, $2, $3, 'CVE-2025-1234')",
+            )
+            .bind(id)
+            .bind(first.id)
+            .bind(component_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let again = service.convert_sbom(source.id, to).await.unwrap();
+            assert_eq!(again.id, first.id);
+            assert_eq!(again.content, first.content);
+            assert_eq!(again.content_hash, first.content_hash);
+            assert_eq!(again.generated_at, first.generated_at);
+            let links: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+                "SELECT sbom_id, component_id FROM cve_history WHERE artifact_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(links, (Some(first.id), Some(component_id)));
+
+            // Same artifact bytes and same package count, new scan evidence.
+            let rescanned = service
+                .generate_sbom(
+                    id,
+                    repo,
+                    from,
+                    vec![conda_dep("dep", "2", "pkg:conda/dep@2")],
+                )
+                .await
+                .unwrap();
+            let updated = service.convert_sbom(rescanned.id, to).await.unwrap();
+            assert_ne!(updated.content_hash, first.content_hash);
+            let rows = service.get_sbom_components(updated.id).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].version.as_deref(), Some("2"));
+        }
         teardown(&pool, repo).await;
     }
 
