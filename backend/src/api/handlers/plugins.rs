@@ -457,14 +457,13 @@ pub async fn enable_plugin(
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<()> {
-    let result = sqlx::query!(
-        r#"
-        UPDATE plugins
-        SET status = 'active', enabled_at = NOW()
-        WHERE id = $1 AND status = 'disabled'
-        "#,
-        id
+    // Any status but `active`: an earlier version could leave a plugin in
+    // `error` (#7711).
+    let result = sqlx::query(
+        "UPDATE plugins SET status = 'active', enabled_at = NOW(), error_message = NULL \
+         WHERE id = $1 AND status <> 'active'",
     )
+    .bind(id)
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -479,7 +478,7 @@ pub async fn enable_plugin(
         if exists != Some(true) {
             return Err(AppError::NotFound("Plugin not found".to_string()));
         }
-        // Plugin exists but wasn't disabled - that's fine
+        // The plugin is already active
     }
     notify_replicas(&state, id).await;
 
@@ -506,14 +505,10 @@ pub async fn disable_plugin(
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<()> {
-    let result = sqlx::query!(
-        r#"
-        UPDATE plugins
-        SET status = 'disabled'
-        WHERE id = $1 AND status = 'active'
-        "#,
-        id
+    let result = sqlx::query(
+        "UPDATE plugins SET status = 'disabled' WHERE id = $1 AND status <> 'disabled'",
     )
+    .bind(id)
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2135,6 +2130,76 @@ mod tests {
         assert_eq!(forced, StatusCode::OK);
         assert!(!key_left, "the plugin's format key goes with it");
         assert_eq!(missing, StatusCode::NOT_FOUND);
+    }
+
+    /// #7711: a plugin an earlier version left in `error` can be disabled and
+    /// enabled again. Repeating either call stays 200, an unknown id is 404.
+    #[tokio::test]
+    async fn plugin_in_error_can_be_disabled_and_enabled_7711() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let auth = tdh::admin_auth(Uuid::new_v4(), "admin");
+        let call = |id: Uuid, action: &'static str| {
+            let app = tdh::router_with_auth_ext(admin_router(), state.clone(), auth.clone());
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/{id}/{action}"))
+                .body(axum::body::Body::empty())
+                .expect("request");
+            async move { tdh::send(app, req).await.0 }
+        };
+        let set_error = |id: Uuid| {
+            sqlx::query(
+                "UPDATE plugins SET status = 'error', error_message = 'no file' \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+        };
+        let row = |id: Uuid| {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status::text, error_message FROM plugins WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+        };
+
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO plugins (id, name, version, display_name, status, plugin_type) \
+             VALUES ($1, $2, '1.0.0', 'Status test', 'error', 'format_handler')",
+        )
+        .bind(id)
+        .bind(format!("status-{}", id.simple()))
+        .execute(&pool)
+        .await
+        .expect("insert plugin");
+
+        let disabled = (call(id, "disable").await, row(id).await.expect("row").0);
+        let disabled_again = (call(id, "disable").await, row(id).await.expect("row").0);
+        set_error(id).await.expect("set error");
+        let enabled = (call(id, "enable").await, row(id).await.expect("row"));
+        let enabled_again = (call(id, "enable").await, row(id).await.expect("row").0);
+        sqlx::query("DELETE FROM plugins WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("clean up plugin");
+        let unknown = (call(id, "enable").await, call(id, "disable").await);
+
+        assert_eq!(disabled, (StatusCode::OK, "disabled".to_string()));
+        assert_eq!(disabled_again, (StatusCode::OK, "disabled".to_string()));
+        assert_eq!(
+            enabled,
+            (StatusCode::OK, ("active".to_string(), None)),
+            "enabling clears the old error"
+        );
+        assert_eq!(enabled_again, (StatusCode::OK, "active".to_string()));
+        assert_eq!(unknown, (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
     }
 
     /// #4671: the unimplemented local-path install answered 500 (an alerting
