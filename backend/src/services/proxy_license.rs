@@ -1,7 +1,7 @@
 //! Evaluate current rules against scan evidence, never cache a license decision
 //! in the digest-wide vulnerability verdict (different repositories can disagree).
 use crate::models::sbom::PolicyAction;
-use crate::services::spdx_licenses::{license_declarations, license_standing, LicenseStanding};
+use crate::services::spdx_licenses::{has_unknown_license, license_standing, LicenseStanding};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -65,15 +65,7 @@ impl Rule {
         let term = license.unwrap_or_default().trim();
         match license_standing(term, &self.denied, &self.allowed) {
             LicenseStanding::Denied => Some(Violation::Denied),
-            _ if !self.allow_unknown
-                && license_declarations(term).iter().any(|value| {
-                    ["", "unknown", "none", "noassertion"]
-                        .iter()
-                        .any(|s| value.trim().eq_ignore_ascii_case(s))
-                }) =>
-            {
-                Some(Violation::Unknown)
-            }
+            _ if !self.allow_unknown && has_unknown_license(term) => Some(Violation::Unknown),
             LicenseStanding::Unlisted if !self.allow_unknown => Some(Violation::Unlisted),
             LicenseStanding::Unlisted | LicenseStanding::Accepted => None,
         }
@@ -130,34 +122,26 @@ pub(crate) async fn evaluate(
         return Ok(None);
     }
     let (licenses, incomplete) = if let Some(digest) = digest {
-        // Read the marker and inventory in the same snapshot. A missing
-        // inventory is not evidence that every package passed.
-        let rows: Vec<(Option<String>, bool, bool)> = sqlx::query_as(
-            "SELECT DISTINCT p.license,
-                    COALESCE(r.scan_completeness IN ('partial','not_cataloged'), false),
-                    (COALESCE(r.components_cataloged, 0) > 0 OR p.id IS NOT NULL)
-                    AND NOT COALESCE(BOOL_OR(p.recorded_at >= r.scanned_at) OVER (), false)
-             FROM proxy_scan_results r
-             LEFT JOIN proxy_scan_packages p USING (checksum_sha256, scan_type)
-             WHERE r.checksum_sha256 = $1 AND r.scan_type = $2",
+        // A previous scan's SBOM inventory can include packages no longer
+        // reported, and its COALESCE upsert can retain a previous license.
+        // Never treat that historical evidence as the current declaration.
+        let row: Option<(Option<Vec<Option<String>>>, bool)> = sqlx::query_as(
+            "SELECT license_snapshot, license_snapshot_at IS NOT DISTINCT FROM scanned_at
+             FROM proxy_scan_results WHERE checksum_sha256 = $1 AND scan_type = $2",
         )
         .bind(digest)
         .bind(scan_type)
-        .fetch_all(db)
+        .fetch_optional(db)
         .await?;
-        // Verdict and inventory writes are separate. A missing write for a
-        // populated catalog is not an unknown license on an inventoried package.
-        // Old rows alone cannot vouch for a rescan whose inventory write failed.
-        if rows.iter().any(|row| row.2) && rules.iter().any(|r| r.action == PolicyAction::Block) {
-            return Err(sqlx::Error::Protocol(
-                "proxy license inventory unavailable".into(),
-            ));
+        match row {
+            Some((Some(licenses), true)) => (licenses, pending),
+            Some(_) if rules.iter().any(|r| r.action == PolicyAction::Block) => {
+                return Err(sqlx::Error::Protocol(
+                    "proxy verdict requires a fresh license scan".into(),
+                ));
+            }
+            _ => (Vec::new(), true),
         }
-        let partial = rows.iter().any(|row| row.1);
-        (
-            rows.into_iter().map(|row| row.0).collect::<Vec<_>>(),
-            partial || pending,
-        )
     } else {
         (Vec::new(), true)
     };

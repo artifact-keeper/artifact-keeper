@@ -1295,6 +1295,13 @@ impl ProxyScanService {
         Self { db }
     }
 
+    /// On a failed write the gate cannot rely on the previous scan's licenses.
+    pub(crate) async fn requires_license_evidence(&self, repository_id: Uuid) -> bool {
+        super::proxy_license::needs_gate(&self.db, repository_id)
+            .await
+            .unwrap_or(true)
+    }
+
     /// Look up a stored verdict for `(checksum_sha256, scan_type)`.
     pub async fn lookup_verdict(
         &self,
@@ -1699,6 +1706,7 @@ impl ProxyScanService {
             components_cataloged,
             pin_identity,
             None,
+            None,
         )
         .await
         .map(|_| ())
@@ -1726,6 +1734,7 @@ impl ProxyScanService {
         components_cataloged: Option<i32>,
         pin_identity: Option<&str>,
         observed: Option<Option<DateTime<Utc>>>,
+        license_snapshot: Option<&[Option<String>]>,
     ) -> Result<bool> {
         self.upsert_verdict(
             checksum_sha256,
@@ -1742,6 +1751,7 @@ impl ProxyScanService {
             components_cataloged,
             pin_identity,
             observed,
+            license_snapshot,
         )
         .await
     }
@@ -1763,6 +1773,7 @@ impl ProxyScanService {
         components_cataloged: Option<i32>,
         pin_identity: Option<&str>,
         observed: Option<Option<DateTime<Utc>>>,
+        license_snapshot: Option<&[Option<String>]>,
     ) -> Result<bool> {
         let written = sqlx::query(
             r#"
@@ -1770,9 +1781,9 @@ impl ProxyScanService {
                 checksum_sha256, scan_type, verdict,
                 findings_count, critical_count, high_count, medium_count, low_count,
                 max_severity, scanner_version, repository_id, components_cataloged,
-                components_cataloged_max, pin_identity, scanned_at
+                components_cataloged_max, pin_identity, scanned_at, license_snapshot, license_snapshot_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, now())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, now(), $16, now())
             ON CONFLICT (checksum_sha256, scan_type) DO UPDATE SET
                 verdict = EXCLUDED.verdict,
                 findings_count = EXCLUDED.findings_count,
@@ -1792,6 +1803,8 @@ impl ProxyScanService {
                     EXCLUDED.components_cataloged
                 ),
                 pin_identity = EXCLUDED.pin_identity,
+                license_snapshot = EXCLUDED.license_snapshot,
+                license_snapshot_at = EXCLUDED.license_snapshot_at,
                 scanned_at = now()
             WHERE NOT $14 OR proxy_scan_results.scanned_at IS NOT DISTINCT FROM $15
             "#,
@@ -1811,6 +1824,7 @@ impl ProxyScanService {
         .bind(pin_identity)
         .bind(observed.is_some())
         .bind(observed.flatten())
+        .bind(license_snapshot)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -3753,6 +3767,7 @@ mod tests {
                 Some(50),
                 None,
                 Some(read_at),
+                None,
             )
             .await
             .expect("conditional write");

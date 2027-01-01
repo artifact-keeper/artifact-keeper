@@ -5215,6 +5215,13 @@ async fn flatcontainer_download(
                                 }
                                 _ => {}
                             }
+                            proxy_helpers::check_download_license(
+                                &state.db,
+                                repo.id,
+                                &filename,
+                                Some(&expected),
+                            )
+                            .await?;
                         }
 
                         let (fetch_url, cache_path) = flatcontainer_fetch_target(
@@ -15354,6 +15361,34 @@ mod scan_on_proxy_tests {
         assert_eq!(audit.details["path"], FILE);
         assert_eq!(audit.details["checksum_sha256"], digest);
 
+        server.verify().await;
+        tdh::drop_proxy_verdicts(&fx.pool, &[digest]).await;
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_row_repair_checks_known_license_before_refetch_6783() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let server = v3_upstream().await;
+        let bytes = nupkg(ID, VERSION);
+        mount_flat(&server, bytes.clone(), 0).await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &v3_index_url(&server)).await;
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
+        let digest = tdh::seed_proxy_verdict(&fx.pool, &bytes, fx.repo_id, false).await;
+        let row = seed_blobless_row(&fx, &digest).await;
+        sqlx::query("UPDATE proxy_scan_results SET license_snapshot = ARRAY['GPL-3.0-only'], license_snapshot_at = scanned_at WHERE checksum_sha256=$1")
+            .bind(&digest).execute(&fx.pool).await.unwrap();
+        sqlx::query("INSERT INTO license_policies (repository_id,name,denied_licenses,action) VALUES ($1,'repair',ARRAY['GPL-3.0-only'],'block')")
+            .bind(fx.repo_id).execute(&fx.pool).await.unwrap();
+        let (status, body, _) = pull_anon(&state, &fx.repo_key, FLAT).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
+            "license_blocked"
+        );
+        assert_eq!(tdh::download_count(&fx.pool, row).await, 0);
         server.verify().await;
         tdh::drop_proxy_verdicts(&fx.pool, &[digest]).await;
         fx.teardown().await;

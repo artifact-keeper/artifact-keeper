@@ -13549,18 +13549,6 @@ fn scan_file_in_flight(
                 return;
             }
         };
-        // A waiter may evaluate licenses as soon as it wakes. Finish the
-        // bounded inventory write before reporting a usable scan (#6783).
-        if written
-            && tokio::time::timeout(
-                PROXY_SCAN_RECORD_BUDGET,
-                record_proxy_inventory(&pss, repo_id, &digest, &synthetic.name, &verdict),
-            )
-            .await
-            .is_err()
-        {
-            tracing::warn!(%repo_id, %digest, "proxy inventory write timed out");
-        }
         // Only what the gate's decision reads goes to the requests waiting.
         ticket.report(ScanProgress::Done(Ok(
             crate::services::scanner_service::ProxyScanVerdict {
@@ -13576,14 +13564,14 @@ fn scan_file_in_flight(
 
         if tokio::time::timeout(
             PROXY_SCAN_RECORD_BUDGET,
-            record_proxy_findings(&pss, repo_id, &digest, &synthetic.name, &verdict),
+            record_verdict_detail(&pss, repo_id, &digest, &synthetic.name, &verdict),
         )
         .await
         .is_err()
         {
             tracing::warn!(
                 repo_id = %repo_id, file = %synthetic.name, digest = %digest,
-                "writing the proxy scan CVE detail took too long; the verdict \
+                "writing the proxy scan inventory and CVE detail took too long; the verdict \
                  stands without them"
             );
         }
@@ -14064,8 +14052,7 @@ async fn scan_and_record(
     )
     .await?
     {
-        record_proxy_inventory(&pss, repo_id, digest, &filename, &verdict).await;
-        record_proxy_findings(&pss, repo_id, digest, &filename, &verdict).await;
+        record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
     }
     Ok(verdict)
 }
@@ -14096,7 +14083,7 @@ async fn record_compared_verdict(
     let mut superseded =
         !crate::services::proxy_scan_service::verdict_blocks(verdict.verdict_token());
     for _ in 0..3 {
-        if record_verdict_row(pss, repo_id, digest, filename, verdict, pin, Some(observed)).await {
+        if record_verdict_row(pss, repo_id, digest, filename, verdict, pin, Some(observed)).await? {
             return Ok(true);
         }
         // Another scan recorded a verdict for this digest since the read. A
@@ -14223,7 +14210,24 @@ async fn record_verdict_row(
     verdict: &crate::services::scanner_service::ProxyScanVerdict,
     pin_identity: Option<&str>,
     observed: Option<Option<chrono::DateTime<Utc>>>,
-) -> bool {
+) -> std::result::Result<bool, ProxyScanInconclusive> {
+    // The SBOM inventory intentionally keeps past observations. Store a
+    // separate snapshot at the verdict's compare-and-swap boundary. A partial
+    // scan contributes one unknown even if all reported licenses are present.
+    let mut snapshot = verdict
+        .packages
+        .iter()
+        .map(|p| p.license.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    if verdict.archive_unread
+        || matches!(
+            verdict.scan_completeness.as_deref(),
+            Some("partial" | "not_cataloged")
+        )
+    {
+        snapshot.insert(None);
+    }
+    let snapshot: Vec<_> = snapshot.into_iter().collect();
     // #4594: the cataloged-component count is written with the verdict, so
     // the proxy-scans view can say when a verdict was graded on file
     // contents only.
@@ -14243,26 +14247,34 @@ async fn record_verdict_row(
             verdict.components_cataloged,
             pin_identity,
             observed,
+            Some(&snapshot),
         )
         .await
     {
-        Ok(written) => written,
+        Ok(written) => Ok(written),
         Err(e) => {
             tracing::warn!(repo_id = %repo_id, file = %filename, error = %e, "failed to persist proxy scan verdict");
-            true
+            if pss.requires_license_evidence(repo_id).await {
+                return Err(ProxyScanInconclusive::ScanFailed);
+            }
+            Ok(true)
         }
     }
 }
 
 /// Write the inventory and the CVE detail behind a recorded verdict.
-async fn record_proxy_inventory(
+async fn record_verdict_detail(
     pss: &crate::services::proxy_scan_service::ProxyScanService,
     repo_id: Uuid,
     digest: &str,
     filename: &str,
     verdict: &crate::services::scanner_service::ProxyScanVerdict,
 ) {
-    // Keep the vulnerability verdict even if inventory storage fails.
+    // Persist the inventory for SBOM generation. Deliberately after the
+    // verdict and independently fallible: the verdict is what gates
+    // distribution, so an inventory write failure must never prevent a
+    // vulnerable artifact from being recorded as vulnerable. The worst case
+    // is that this digest has no SBOM until it is pulled again.
     if !verdict.packages.is_empty() {
         match pss
             .record_packages(digest, PROXY_SCAN_TYPE, &verdict.packages)
@@ -14297,15 +14309,7 @@ async fn record_proxy_inventory(
             }
         }
     }
-}
 
-async fn record_proxy_findings(
-    pss: &crate::services::proxy_scan_service::ProxyScanService,
-    repo_id: Uuid,
-    digest: &str,
-    filename: &str,
-    verdict: &crate::services::scanner_service::ProxyScanVerdict,
-) {
     // Persist the per-CVE detail (#3395), under exactly the same contract as
     // the inventory above: after the verdict, independently fallible. The
     // verdict is what gates distribution; losing the detail costs the operator
@@ -16160,14 +16164,31 @@ async fn serve_oversized_proxy_file<F: ScannedProxyFile>(
 }
 
 async fn check_oversized_license(db: &PgPool, repo: Uuid, filename: &str) -> Result<(), Response> {
-    match crate::services::proxy_license::evaluate(db, repo, None, PROXY_SCAN_TYPE, true).await {
+    check_download_license(db, repo, filename, None).await
+}
+
+pub(crate) async fn check_download_license(
+    db: &PgPool,
+    repo: Uuid,
+    filename: &str,
+    digest: Option<&str>,
+) -> Result<(), Response> {
+    match crate::services::proxy_license::evaluate(
+        db,
+        repo,
+        digest,
+        PROXY_SCAN_TYPE,
+        digest.is_none(),
+    )
+    .await
+    {
         Ok(Some(violation)) => {
             crate::services::audit_service::record_proxy_scan_blocked(
                 db,
                 crate::services::audit_service::ProxyScanBlockEvent {
                     repository_id: repo,
                     path: filename.to_owned(),
-                    checksum_sha256: None,
+                    checksum_sha256: digest.map(str::to_owned),
                     license_reason: Some(violation.reason()),
                 },
             );
@@ -17371,8 +17392,7 @@ mod scanned_proxy_file_tests {
         };
         let digest = tdh::seed_proxy_verdict(&fx.pool, &bytes, fx.repo_id, false).await;
         sqlx::query(
-            "INSERT INTO proxy_scan_packages (checksum_sha256, scan_type, name, license)
-                     VALUES ($1, $2, 'pkg', 'MIT OR GPL-3.0-only')",
+            "UPDATE proxy_scan_results SET license_snapshot = ARRAY['MIT OR GPL-3.0-only'], license_snapshot_at = scanned_at WHERE checksum_sha256=$1 AND scan_type=$2",
         )
         .bind(&digest)
         .bind(PROXY_SCAN_TYPE)
@@ -17405,14 +17425,14 @@ mod scanned_proxy_file_tests {
         }
         // A verdict written before the inventory of a rescan is visible
         // must not serve based on the previous inventory alone.
-        sqlx::query("UPDATE proxy_scan_packages SET recorded_at = now() - interval '1 day' WHERE checksum_sha256 = $1")
+        sqlx::query("UPDATE proxy_scan_results SET license_snapshot_at = now() - interval '1 day' WHERE checksum_sha256 = $1")
             .bind(&digest).execute(&fx.pool).await.unwrap();
         let unavailable = serve_scanned_proxy_file(&state, &proxy, &req, &file)
             .await
             .unwrap_err();
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         sqlx::query(
-            "UPDATE proxy_scan_packages SET recorded_at = now() WHERE checksum_sha256 = $1",
+            "UPDATE proxy_scan_results SET license_snapshot_at = scanned_at WHERE checksum_sha256 = $1",
         )
         .bind(&digest)
         .execute(&fx.pool)
@@ -19580,6 +19600,86 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_license_snapshot_follows_rescans_6783() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::security::RawPackage;
+        use crate::services::proxy_license::{evaluate, Violation};
+        use crate::services::proxy_scan_service::ProxyScanService;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let svc = ProxyScanService::new(fx.pool.clone());
+        let digest = format!("{0}{0}", Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO license_policies
+            (repository_id, name, denied_licenses, action, allow_unknown)
+            VALUES ($1, 'rescan', ARRAY['GPL-3.0-only'], 'block', false)",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        for (licenses, partial, expected) in [
+            (
+                vec![Some("MIT"), Some("GPL-3.0-only")],
+                false,
+                Some(Violation::Denied),
+            ),
+            (vec![Some("MIT")], false, None),
+            (vec![None], false, Some(Violation::Unknown)),
+            (vec![Some("MIT")], true, Some(Violation::Unknown)),
+            (vec![], false, Some(Violation::Unknown)),
+        ] {
+            let mut verdict = rescan_verdict(None, Some(licenses.len() as i32));
+            verdict.packages = licenses
+                .into_iter()
+                .enumerate()
+                .map(|(i, license)| RawPackage {
+                    name: format!("component-{i}"),
+                    version: Some("1".into()),
+                    purl: None,
+                    license: license.map(str::to_string),
+                    source_target: None,
+                })
+                .collect();
+            verdict.scan_completeness = Some(if partial { "partial" } else { "complete" }.into());
+            assert!(record_verdict_row(
+                &svc, fx.repo_id, &digest, "demo.whl", &verdict, None, None
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                evaluate(&fx.pool, fx.repo_id, Some(&digest), PROXY_SCAN_TYPE, false)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            // A late worker that saw no verdict may not overwrite its evidence.
+            let late = rescan_verdict(None, Some(0));
+            assert!(!record_verdict_row(
+                &svc,
+                fx.repo_id,
+                &digest,
+                "demo.whl",
+                &late,
+                None,
+                Some(None)
+            )
+            .await
+            .unwrap());
+            assert_eq!(
+                evaluate(&fx.pool, fx.repo_id, Some(&digest), PROXY_SCAN_TYPE, false)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        tdh::drop_proxy_verdicts(&fx.pool, &[digest]).await;
+        fx.teardown().await;
     }
 
     async fn store_verdict(pool: &PgPool, digest: &str, verdict: &str, severity: Option<&str>) {

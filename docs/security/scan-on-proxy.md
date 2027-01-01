@@ -55,6 +55,13 @@ policy store returns 503. These rules do not enable scanning on repositories
 with scanning off or add coverage for unsupported formats. Before upgrading,
 review existing enabled policies, especially global rules.
 
+Migration 522 adds a license snapshot to each new scan verdict. A rescan
+replaces this snapshot in the same write as the verdict. The historical
+SBOM inventory can retain older packages and is never used to authorize
+a download. After upgrading all replicas, rescan cached verdicts produced
+by older servers. With a blocking policy, a legacy verdict or a snapshot
+from a different scan returns HTTP 503 until a new scan completes.
+
 ### Instance lock
 
 An instance administrator can hold a repository's proxy scan policy
