@@ -794,7 +794,9 @@ impl QualityCheckService {
             .map(Some)
     }
 
-    /// The enabled gate of the repository, or the global one.
+    /// The enabled gate of the repository, or the global one. Of several on the
+    /// same level the one created last applies, as with license policies
+    /// (#7685); an edit does not change which one that is.
     async fn applicable_gate(&self, repository_id: Uuid) -> Result<QualityGate> {
         sqlx::query_as(
             r#"
@@ -805,7 +807,7 @@ impl QualityCheckService {
                    action, is_enabled, accepted_grade_status, created_at, updated_at
             FROM quality_gates
             WHERE is_enabled = true AND (repository_id = $1 OR repository_id IS NULL)
-            ORDER BY repository_id NULLS LAST
+            ORDER BY repository_id NULLS LAST, created_at DESC, id
             LIMIT 1
             "#,
         )
@@ -2492,6 +2494,93 @@ mod tests {
         assert!(refresh.is_ok(), "refresh: {refresh:?}");
         assert!(suppress.is_ok(), "suppress: {suppress:?}");
         assert!(unsuppress.is_ok(), "unsuppress: {unsuppress:?}");
+    }
+
+    /// #7685: of several enabled gates on one level the newest applies, before
+    /// and after an edit of any of them, and a repository gate still goes
+    /// before a newer global one. In its own database, because an enabled
+    /// global gate applies to the repositories of every other test.
+    #[tokio::test]
+    async fn test_the_newest_enabled_gate_applies_7685() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(db) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let (own, _, own_dir) = tdh::create_repo(&db.pool, "local", "maven").await;
+        let (other, _, other_dir) = tdh::create_repo(&db.pool, "local", "maven").await;
+        let svc = QualityCheckService::new(db.pool.clone());
+
+        // (level, name, age in hours): the newest is neither first nor last.
+        let mut gates = std::collections::HashMap::new();
+        for (level, name, age) in [
+            (Some(own), "repo-old", 9),
+            (Some(own), "repo-new", 7),
+            (Some(own), "repo-mid", 8),
+            (None, "global-old", 3),
+            (None, "global-new", 1),
+            (None, "global-mid", 2),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO quality_gates (repository_id, name, action, is_enabled, created_at) \
+                 VALUES ($1, $2, 'block', true, NOW() - make_interval(hours => $3)) RETURNING id",
+            )
+            .bind(level)
+            .bind(name)
+            .bind(age)
+            .fetch_one(&db.pool)
+            .await
+            .expect("insert gate");
+            gates.insert(name, id);
+        }
+
+        let mut picked = Vec::new();
+        for edited in [
+            None,
+            Some("repo-new"),
+            Some("repo-old"),
+            Some("global-new"),
+            Some("global-old"),
+        ] {
+            if let Some(name) = edited {
+                sqlx::query(
+                    "UPDATE quality_gates SET description = 'edited', updated_at = NOW() \
+                     WHERE id = $1",
+                )
+                .bind(gates[name])
+                .execute(&db.pool)
+                .await
+                .expect("edit gate");
+            }
+            let with_own = svc.applicable_gate(own).await.expect("repository gate");
+            let without = svc.applicable_gate(other).await.expect("global gate");
+            picked.push((edited, with_own.name, without.name));
+        }
+
+        // Created at the same moment: the smaller id, whatever was edited.
+        sqlx::query("UPDATE quality_gates SET created_at = NOW()")
+            .execute(&db.pool)
+            .await
+            .expect("same creation time");
+        let smallest = ["repo-old", "repo-new", "repo-mid"]
+            .into_iter()
+            .min_by_key(|name| gates[name])
+            .expect("three gates");
+        let tie = svc.applicable_gate(own).await.expect("tie").name;
+        sqlx::query("UPDATE quality_gates SET description = 'again' WHERE id = $1")
+            .bind(gates[smallest])
+            .execute(&db.pool)
+            .await
+            .expect("edit gate");
+        let tie_after_edit = svc.applicable_gate(own).await.expect("tie").name;
+        let _ = std::fs::remove_dir_all(&own_dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+
+        for (edited, with_own, without) in picked {
+            assert_eq!(with_own, "repo-new", "repository level, edited {edited:?}");
+            assert_eq!(without, "global-new", "global level, edited {edited:?}");
+        }
+        assert_eq!(tie, smallest);
+        assert_eq!(tie_after_edit, smallest);
     }
 
     /// A rescan's result reaches a health row that exists.
