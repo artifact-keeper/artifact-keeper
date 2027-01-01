@@ -6090,6 +6090,20 @@ pub(crate) fn sanitize_trivy_licenses(raw: &[String]) -> Option<String> {
     }
 }
 
+/// Preserve deny evidence in opaque Trivy references at the inventory
+/// boundary. Known IDs and validated conjunctions keep their SPDX form.
+fn trivy_inventory_licenses(raw: &[String]) -> Option<String> {
+    use crate::services::spdx_licenses::retain_trivy_evidence;
+    let terms: Vec<_> = raw
+        .iter()
+        .filter_map(|term| {
+            let safe = sanitize_trivy_licenses(std::slice::from_ref(term))?;
+            Some(retain_trivy_evidence(term, safe))
+        })
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
 /// Convert a Trivy report's `Packages` blocks into [`RawPackage`] values.
 /// Produces one row per (target, package, version) triple. Trivy emits both
 /// a standalone `Packages` block and inline `PkgName`/`InstalledVersion` on
@@ -6150,7 +6164,7 @@ pub(crate) fn convert_trivy_packages(
                     // expressions) are wrapped as LicenseRef-... so a
                     // permissive-license policy check cannot green-light
                     // them.
-                    license: pkg.licenses.as_deref().and_then(sanitize_trivy_licenses),
+                    license: pkg.licenses.as_deref().and_then(trivy_inventory_licenses),
                     source_target: if result.target.is_empty() {
                         None
                     } else {
@@ -34023,6 +34037,73 @@ tonic-build = "0.12"
             Some("Apache-2.0"),
             "canonical-case promotion must happen at conversion time"
         );
+    }
+
+    /// #6783: exercise the scanner conversion and the cross-scanner
+    /// de-duplication, rather than passing unwrapped SPDX directly to policy.
+    #[test]
+    fn trivy_inventory_denies_original_operands_without_allowing_choices_6783() {
+        use crate::services::spdx_licenses::{
+            has_unknown_license, license_standing, LicenseStanding,
+        };
+        use serde_json::json;
+
+        let package = |raw: &str| {
+            let report = serde_json::from_value(json!({"Results":[{
+                "Target":"package-lock.json",
+                "Packages":[{"Name":"lib","Version":"1","Licenses":[raw]}]
+            }]}))
+            .unwrap();
+            convert_trivy_packages(&report).pop().unwrap()
+        };
+        let denied = ["GPL-3.0-only".to_owned()];
+        let allowed = ["MIT".to_owned()];
+        for original in [
+            "MIT OR GPL-3.0-only",
+            "(MIT AND ISC) OR GPL-3.0-only",
+            "MIT/GPL-3.0-only",
+            "GPL-3.0-only or MIT",
+            "MIT OR GPL-3.0-only+",
+        ] {
+            let pkg = package(original);
+            let value = pkg.license.as_deref().unwrap();
+            assert!(value.starts_with("LicenseRef-") && !value.contains(' '));
+            assert_eq!(
+                license_standing(value, &denied, &[]),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(value, &[original.to_owned()], &[]),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(value, &[], &allowed),
+                LicenseStanding::Unlisted
+            );
+            let merged = dedupe_packages(vec![package("MIT"), pkg]);
+            let value = merged[0].license.as_deref().unwrap();
+            assert_eq!(
+                license_standing(value, &denied, &allowed),
+                LicenseStanding::Denied
+            );
+            assert!(!has_unknown_license(value));
+        }
+        // A genuine license reference and an identifier that only shares
+        // a prefix with a denied operand are not that operand.
+        for term in ["LicenseRef-GPL-3.0-only", "MIT OR GPL-3.0-onlyish"] {
+            let pkg = package(term);
+            assert_eq!(
+                license_standing(pkg.license.as_deref().unwrap(), &denied, &[]),
+                LicenseStanding::Accepted
+            );
+        }
+        for term in ["NOASSERTION", "unknown", "NONE"] {
+            let merged = dedupe_packages(vec![package(term), package("MIT")]);
+            assert!(has_unknown_license(merged[0].license.as_deref().unwrap()));
+        }
+        let huge = package(&"a".repeat(10_000));
+        let capped = huge.license.as_deref().unwrap();
+        assert!(capped.len() < 100 && has_unknown_license(capped));
     }
 
     /// #6379: a Trivy license list that joins a conjunctive compound
