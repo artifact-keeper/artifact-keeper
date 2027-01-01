@@ -386,6 +386,16 @@ impl AnalyticsService {
     }
 
     /// Get stale artifacts that haven't been downloaded in N days.
+    ///
+    /// In a Remote repository the pulls through the proxy count as well
+    /// (#7671): they are recorded only in `proxy_download_statistics`, by
+    /// digest, or by the upstream path alone when the serve was not cached.
+    /// The path rule is the one of the `no_downloads_days` lifecycle policy
+    /// (#7673). Each lookup is indexed, and other repositories skip both.
+    ///
+    /// Every artifact larger than the last one listed is looked at, so that
+    /// step reads only its newest pulls, and skips the lookup by path when a
+    /// pull by digest already is recent. Only the listed ones are counted.
     pub async fn get_stale_artifacts(
         &self,
         days_threshold: i32,
@@ -400,28 +410,71 @@ impl AnalyticsService {
                 a.path,
                 a.size_bytes,
                 a.created_at,
-                ds_last.last_download as last_downloaded_at,
+                dl.last_download as last_downloaded_at,
                 COALESCE(
-                    EXTRACT(DAY FROM NOW() - ds_last.last_download)::BIGINT,
+                    EXTRACT(DAY FROM NOW() - dl.last_download)::BIGINT,
                     EXTRACT(DAY FROM NOW() - a.created_at)::BIGINT
                 ) as days_since_download,
-                COALESCE(ds_count.cnt, 0)::BIGINT as download_count
+                dl_count.cnt as download_count
             FROM artifacts a
             JOIN repositories r ON r.id = a.repository_id
             LEFT JOIN LATERAL (
-                SELECT MAX(ds.downloaded_at) as last_download
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds_last ON true
+                SELECT MAX(u.downloaded_at) as last_download
+                FROM (
+                    (SELECT ds.downloaded_at
+                     FROM download_statistics ds
+                     WHERE ds.artifact_id = a.id
+                     ORDER BY ds.downloaded_at DESC
+                     LIMIT 1)
+                    UNION ALL
+                    (SELECT pd.downloaded_at
+                     FROM proxy_download_statistics pd
+                     WHERE r.repo_type = 'remote'
+                       AND pd.repository_id = r.id
+                       AND pd.checksum_sha256 = a.checksum_sha256::TEXT
+                     ORDER BY pd.downloaded_at DESC
+                     LIMIT 1)
+                    UNION ALL
+                    SELECT pd.downloaded_at
+                    FROM proxy_download_statistics pd
+                    WHERE r.repo_type = 'remote'
+                      AND pd.repository_id = r.id
+                      AND pd.checksum_sha256 IS NULL
+                      AND pd.path IN (a.path, 'v2/library/' || substr(a.path, 4))
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM proxy_download_statistics recent
+                          WHERE recent.repository_id = r.id
+                            AND recent.checksum_sha256 = a.checksum_sha256::TEXT
+                            AND recent.downloaded_at >= NOW() - make_interval(days => $1)
+                      )
+                ) u
+            ) dl ON true
             LEFT JOIN LATERAL (
                 SELECT COUNT(*) as cnt
-                FROM download_statistics ds
-                WHERE ds.artifact_id = a.id
-            ) ds_count ON true
+                FROM (
+                    SELECT 1
+                    FROM download_statistics ds
+                    WHERE ds.artifact_id = a.id
+                    UNION ALL
+                    SELECT 1
+                    FROM proxy_download_statistics pd
+                    WHERE r.repo_type = 'remote'
+                      AND pd.repository_id = r.id
+                      AND pd.checksum_sha256 = a.checksum_sha256::TEXT
+                    UNION ALL
+                    SELECT 1
+                    FROM proxy_download_statistics pd
+                    WHERE r.repo_type = 'remote'
+                      AND pd.repository_id = r.id
+                      AND pd.checksum_sha256 IS NULL
+                      AND pd.path IN (a.path, 'v2/library/' || substr(a.path, 4))
+                ) u
+            ) dl_count ON true
             WHERE a.is_deleted = false
               AND (
-                  ds_last.last_download IS NULL AND a.created_at < NOW() - make_interval(days => $1)
-                  OR ds_last.last_download < NOW() - make_interval(days => $1)
+                  dl.last_download IS NULL AND a.created_at < NOW() - make_interval(days => $1)
+                  OR dl.last_download < NOW() - make_interval(days => $1)
               )
             ORDER BY a.size_bytes DESC
             LIMIT $2
@@ -1787,5 +1840,78 @@ mod tests {
             .bind(repo_id)
             .execute(&pool)
             .await;
+    }
+    /// #7671: pulls through a Remote are recorded in the proxy history only.
+    /// They keep an image off the stale list, and give its count and age once
+    /// it is stale. A hosted repository is judged by its own history alone.
+    #[tokio::test]
+    async fn stale_artifacts_count_pulls_through_a_remote_7671() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "docker").await;
+        let (hosted, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        for (repo, image, digit) in [
+            (remote, "today", "a"),
+            (remote, "old", "b"),
+            (remote, "uncached", "c"),
+            (remote, "never", "d"),
+            (hosted, "hosted", "e"),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                        content_type, storage_key, created_at) \
+                 VALUES ($1, 'v2/' || $2 || '/manifests/latest', $2, 1, repeat($3, 64), \
+                         'application/octet-stream', 'oci-manifests/sha256:' || repeat($3, 64), \
+                         NOW() - INTERVAL '400 days')",
+            )
+            .bind(repo)
+            .bind(image)
+            .bind(digit)
+            .execute(&pool)
+            .await
+            .expect("insert manifest row");
+        }
+        for (repo, image, digit, days_ago) in [
+            (remote, "today", Some("a"), 0),
+            (remote, "old", Some("b"), 200),
+            (remote, "old", Some("b"), 300),
+            // A serve that was never cached has no digest: matched by path.
+            (remote, "uncached", None, 1),
+            (hosted, "hosted", Some("e"), 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO proxy_download_statistics \
+                 (repository_id, path, checksum_sha256, downloaded_at) \
+                 VALUES ($1, 'v2/library/' || $2 || '/manifests/latest', repeat($3, 64), \
+                         NOW() - make_interval(days => $4::INT))",
+            )
+            .bind(repo)
+            .bind(image)
+            .bind(digit)
+            .bind(days_ago)
+            .execute(&pool)
+            .await
+            .expect("insert proxy pull");
+        }
+
+        let mut stale: Vec<_> = AnalyticsService::new(pool.clone())
+            .get_stale_artifacts(90, 100)
+            .await
+            .expect("stale artifacts")
+            .into_iter()
+            .map(|a| (a.name, a.download_count, a.days_since_download))
+            .collect();
+        stale.sort();
+        assert_eq!(
+            stale,
+            [
+                ("hosted".to_string(), 0, 400),
+                ("never".to_string(), 0, 400),
+                ("old".to_string(), 2, 200),
+            ]
+        );
     }
 }
