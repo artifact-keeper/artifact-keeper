@@ -2807,6 +2807,13 @@ pub(crate) async fn update_policy(
     tokio::spawn(crate::services::index_time::mark_pending_conda_rows_dirty(
         state.db.clone(),
     ));
+    // #7682: the holds the policy placed end when no enabled policy refuses the
+    // artifact any more.
+    tokio::spawn(release_holds_after_policy_change(
+        state.clone(),
+        p.repository_id,
+        auth.user_id,
+    ));
 
     Ok(Json(PolicyResponse::from(p)))
 }
@@ -2832,7 +2839,7 @@ pub(crate) async fn delete_policy(
 ) -> Result<Json<serde_json::Value>> {
     auth.require_admin()?;
     let svc = PolicyService::new(state.db.clone());
-    svc.delete_policy(id).await?;
+    let repository_id = svc.delete_policy(id).await?;
     crate::services::quarantine_service::invalidate_listing_decisions();
     // #6525: a disabled, rescoped or deleted policy hands the repository
     // back to its stored conda shards, which left out the rows still waiting
@@ -2840,7 +2847,69 @@ pub(crate) async fn delete_policy(
     tokio::spawn(crate::services::index_time::mark_pending_conda_rows_dirty(
         state.db.clone(),
     ));
+    // #7682: the holds the policy placed end when no enabled policy refuses the
+    // artifact any more.
+    tokio::spawn(release_holds_after_policy_change(
+        state.clone(),
+        repository_id,
+        auth.user_id,
+    ));
     Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+/// One sweep of [`release_holds_after_policy_change`] at a time in this process,
+/// so a script that edits many policies does not run as many sweeps at once.
+static POLICY_HOLD_SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// After a scan policy was changed, disabled or deleted (#7682): release the
+/// scan-policy holds in its scope (`repository_id`, or every repository for a
+/// global policy) that no enabled policy refuses any more. Runs in the
+/// background, in batches and one artifact at a time, because a scope can hold
+/// very many. Each artifact is evaluated against the policies as they are then,
+/// so a later policy edit cannot be undone by an earlier sweep. A sweep cut
+/// short (a restart, a database error) leaves the remaining holds in place;
+/// saving a policy with that scope again runs a new one.
+async fn release_holds_after_policy_change(
+    state: SharedState,
+    repository_id: Option<Uuid>,
+    actor: Uuid,
+) {
+    use crate::services::quarantine_service;
+    let _turn = POLICY_HOLD_SWEEP.lock().await;
+    let mut after = None;
+    loop {
+        let held = match quarantine_service::scan_policy_holds_after(
+            &state.db,
+            repository_id,
+            after,
+        )
+        .await
+        {
+            Ok(held) => held,
+            Err(e) => {
+                tracing::warn!(error = %e, "policy change: held artifact lookup failed; the remaining holds are kept");
+                return;
+            }
+        };
+        let Some((last, ..)) = held.last() else {
+            return;
+        };
+        after = Some(*last);
+        for (artifact_id, repository_id, checksum) in held {
+            if quarantine_service::release_scan_policy_hold_if_allowed(
+                &state.db,
+                artifact_id,
+                repository_id,
+                &checksum,
+                Some(actor),
+                "policy_change",
+            )
+            .await
+            {
+                super::quarantine::refresh_package_indexes(&state, artifact_id).await;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13475,6 +13544,173 @@ echo '{"matches":[{"vulnerability":{"id":"CVE-2020-0001","severity":"High"},"art
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// #7682: disabling or deleting a scan policy releases the holds that no
+    /// enabled policy accounts for any more, and nothing else.
+    #[tokio::test]
+    async fn policy_change_releases_only_the_holds_no_policy_refuses_7682() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let mut policies = Vec::new();
+        for severity in ["high", "critical"] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, $3, false, false, true) RETURNING id",
+            )
+            .bind(format!("policy-7682-{severity}"))
+            .bind(fx.repo_id)
+            .bind(severity)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("policy");
+            policies.push(id);
+        }
+        let mut ids = Vec::new();
+        for (severity, status, source, timed) in [
+            ("high", "quarantined", Some("scan_policy"), false),
+            ("critical", "quarantined", Some("scan_policy"), false),
+            ("high", "quarantined", Some("admin"), false),
+            ("high", "quarantined", None, false),
+            ("high", "quarantined", Some("upload"), true),
+            ("high", "rejected", Some("scan_policy"), false),
+        ] {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, \
+                     checksum_sha256, content_type, storage_key, quarantine_status, \
+                     quarantine_source, quarantine_until) \
+                 VALUES ($1, $2, 'a', $3, 1, $4, 'application/octet-stream', $3, $5, $6, \
+                         CASE WHEN $7 THEN NOW() + INTERVAL '1 hour' END)",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .bind(format!("hold-7682/{id}"))
+            .bind(format!("{:064x}", id.as_u128()))
+            .bind(status)
+            .bind(source)
+            .bind(timed)
+            .execute(&fx.pool)
+            .await
+            .expect("artifact");
+            let scan_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                           findings_count, completed_at) \
+                 VALUES ($1, $2, 'dependency', 'completed', 1, NOW()) RETURNING id",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("scan");
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title) \
+                 VALUES ($1, $2, $3, 't')",
+            )
+            .bind(scan_id)
+            .bind(id)
+            .bind(severity)
+            .execute(&fx.pool)
+            .await
+            .expect("finding");
+            ids.push(id);
+        }
+        let statuses = || async {
+            let mut out = Vec::new();
+            for id in &ids {
+                let status: Option<String> =
+                    sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&fx.pool)
+                        .await
+                        .expect("status");
+                out.push(status.unwrap_or_default());
+            }
+            out
+        };
+        // The request answers before its sweep has run.
+        let wait_released = |id: Uuid| {
+            let pool = fx.pool.clone();
+            async move {
+                for _ in 0..100 {
+                    let audited: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM audit_log WHERE action = 'QUARANTINE_RELEASED' \
+                         AND resource_id = $1 AND details->>'released_by' = 'policy_change'",
+                    )
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("audit");
+                    if audited > 0 {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                false
+            }
+        };
+        let mut admin = tdh::make_auth(fx.user_id, &fx.username);
+        admin.is_admin = true;
+
+        // Both policies refuse everything here: a sweep changes nothing.
+        release_holds_after_policy_change(fx.state.clone(), Some(fx.repo_id), fx.user_id).await;
+        let while_refused = statuses().await;
+
+        // Without the `high` policy, only the critical finding is refused.
+        let (disabled, _) = security_call(
+            &fx.state,
+            &admin,
+            "PUT",
+            &format!("/policies/{}", policies[0]),
+            Some(serde_json::json!({ "is_enabled": false })),
+        )
+        .await;
+        let first_audited = wait_released(ids[0]).await;
+        // A sweep of our own has seen every hold by the time it returns.
+        release_holds_after_policy_change(fx.state.clone(), Some(fx.repo_id), fx.user_id).await;
+        let after_disable = statuses().await;
+
+        let (deleted, _) = security_call(
+            &fx.state,
+            &admin,
+            "DELETE",
+            &format!("/policies/{}", policies[1]),
+            None,
+        )
+        .await;
+        let second_audited = wait_released(ids[1]).await;
+        release_holds_after_policy_change(fx.state.clone(), Some(fx.repo_id), fx.user_id).await;
+        let after_delete = statuses().await;
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        let held = "quarantined";
+        assert_eq!(
+            while_refused,
+            [held, held, held, held, held, "rejected"],
+            "refused"
+        );
+        assert_eq!(disabled, StatusCode::OK);
+        assert!(first_audited, "disabling the policy releases its hold");
+        assert_eq!(
+            after_disable,
+            ["released", held, held, held, held, "rejected"],
+            "the other policy, an administrator, an unrecorded source, an upload \
+             period and a rejection keep theirs"
+        );
+        assert_eq!(deleted, StatusCode::OK);
+        assert!(second_audited, "deleting the policy releases its hold");
+        assert_eq!(
+            after_delete,
+            ["released", "released", held, held, held, "rejected"]
+        );
     }
 
     /// #5153: the scan listing reports a copy under its source's id, so a caller

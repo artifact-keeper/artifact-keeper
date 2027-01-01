@@ -134,12 +134,22 @@ pub(crate) fn should_fetch_next_page(page_len: usize) -> bool {
 /// aggregated member components, so transferring against a virtual repo would
 /// download those member bytes and duplicate them into the virtual repo's
 /// storage (issue #2821, a regression of the #2783 member-correlation work).
-/// Local/Remote destinations own their artifacts and must still be transferred.
+/// Local destinations own their artifacts and must still be transferred.
+///
+/// What a remote (Nexus `proxy`) repository holds is a cache of its upstream,
+/// and is transferred only with `include_cached_remote` (#7687).
 ///
 /// The repo is still provisioned and its membership still correlated; only the
 /// artifact transfer is gated.
-pub(crate) fn should_transfer_artifacts(repo_type: RepositoryType) -> bool {
-    repo_type != RepositoryType::Virtual
+pub(crate) fn should_transfer_artifacts(
+    repo_type: RepositoryType,
+    include_cached_remote: bool,
+) -> bool {
+    match repo_type {
+        RepositoryType::Local => true,
+        RepositoryType::Remote => include_cached_remote,
+        RepositoryType::Virtual => false,
+    }
 }
 
 /// Source vs destination repo key for one repo's transfer. They differ only
@@ -769,8 +779,9 @@ impl MigrationWorker {
             // member components from the source and duplicate them into the
             // virtual repo's storage (issue #2821). The repo has already been
             // provisioned above and its membership is correlated below, so only
-            // the artifact transfer is skipped here.
-            if should_transfer_artifacts(migration_config.repo_type) {
+            // the artifact transfer is skipped here. The same goes for a remote
+            // repository when the job leaves out cached files (#7687).
+            if should_transfer_artifacts(migration_config.repo_type, config.include_cached_remote) {
                 repos_to_process.push((
                     RepoKeys {
                         source: migration_config.source_key,
@@ -778,6 +789,12 @@ impl MigrationWorker {
                     },
                     migration_config.package_type,
                 ));
+            } else if migration_config.repo_type == RepositoryType::Remote {
+                tracing::info!(
+                    job_id = %job_id, repo = %migration_config.target_key,
+                    "Not transferring the cached files of a remote repository: \
+                     include_cached_remote is off",
+                );
             }
         }
 
@@ -5195,15 +5212,21 @@ mod tests {
         // A virtual (Nexus `group`) repo only aggregates its members and owns
         // no bytes; it must never have artifacts physically transferred into
         // it (issue #2821).
-        assert!(!should_transfer_artifacts(RepositoryType::Virtual));
+        assert!(!should_transfer_artifacts(RepositoryType::Virtual, true));
+        assert!(!should_transfer_artifacts(RepositoryType::Virtual, false));
     }
 
     #[test]
-    fn test_should_transfer_artifacts_local_and_remote_are_transferred() {
-        // Local (hosted) and Remote (proxy) destinations own their artifacts
-        // and must still be transferred.
-        assert!(should_transfer_artifacts(RepositoryType::Local));
-        assert!(should_transfer_artifacts(RepositoryType::Remote));
+    fn test_should_transfer_artifacts_remote_follows_include_cached_remote_7687() {
+        // Local (hosted) destinations own their artifacts and must always be
+        // transferred; a remote (proxy) one holds a cache.
+        assert!(should_transfer_artifacts(RepositoryType::Local, true));
+        assert!(should_transfer_artifacts(RepositoryType::Local, false));
+        for source_type in ["REMOTE", "remote", "proxy"] {
+            let repo_type = RepositoryType::from_artifactory(source_type).unwrap();
+            assert!(should_transfer_artifacts(repo_type, true));
+            assert!(!should_transfer_artifacts(repo_type, false));
+        }
     }
 
     #[test]
@@ -5220,7 +5243,7 @@ mod tests {
 
         let to_process: Vec<&str> = resolved
             .iter()
-            .filter(|(_, ty)| should_transfer_artifacts(*ty))
+            .filter(|(_, ty)| should_transfer_artifacts(*ty, true))
             .map(|(key, _)| *key)
             .collect();
 
@@ -5231,7 +5254,7 @@ mod tests {
         let group_only = [("group-all", RepositoryType::Virtual)];
         let group_only_process: Vec<&str> = group_only
             .iter()
-            .filter(|(_, ty)| should_transfer_artifacts(*ty))
+            .filter(|(_, ty)| should_transfer_artifacts(*ty, true))
             .map(|(key, _)| *key)
             .collect();
         assert!(group_only_process.is_empty());
@@ -7584,6 +7607,7 @@ mod tests {
                 Ok(vec![
                     mk_source_repo("dry-src", "LOCAL", "Generic"),
                     mk_source_repo("dry-left-out", "LOCAL", "Generic"),
+                    mk_source_repo("dry-remote", "REMOTE", "Generic"),
                     group,
                 ])
             }
@@ -7595,7 +7619,8 @@ mod tests {
             ) -> Result<AqlResponse, ArtifactoryError> {
                 // One artifact to move and one that exclude_paths leaves out,
                 // then an empty page ends pagination; reads must use the
-                // SOURCE key. The excluded repository must not be read (#7614).
+                // SOURCE key. The excluded repository must not be read (#7614),
+                // nor the cache of the remote one (#7687).
                 assert_eq!(repo_key, "dry-src", "source must be read by source key");
                 let results = if offset == 0 {
                     ["pkg/1.0", "pkg/snapshots/1.1"]
@@ -7662,7 +7687,8 @@ mod tests {
         )
         .bind(conn_id)
         .bind(serde_json::json!({
-            "include_repos": ["dry-src", "dry-group", "dry-left-out"],
+            "include_repos": ["dry-src", "dry-group", "dry-left-out", "dry-remote"],
+            "include_cached_remote": false,
             "exclude_repos": ["dry-left-*"],
             "exclude_paths": ["**/snapshots/**"],
             "repo_mappings": { "dry-src": target_key },

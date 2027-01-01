@@ -38,7 +38,10 @@ const OCI_CLEANUP_KEY_CLAIM_TTL_SQL: &str = "INTERVAL '15 minutes'";
 /// 3. It is not protected by an `oci_tags` row (manifests still tagged);
 /// 4. It is not protected by an `oci_blobs` row (named blobs);
 /// 5. It is not the per-architecture child of a still-tagged OCI image index
-///    (`oci_manifest_refs` joined against `oci_tags`; see migration 092).
+///    (`oci_manifest_refs` joined against `oci_tags`; see migration 092);
+/// 6. No revision in `artifact_versions` names it (#7653): the history of a
+///    versioned repository stays downloadable after its HEAD is deleted or
+///    replaced.
 ///
 /// Arms 3 and 5 are what the GC keyed on before the `oci_manifests` readers.
 /// They are implied by arm 2 for every manifest the registry recorded, and
@@ -134,6 +137,17 @@ AND NOT EXISTS (
       AND (
         r.storage_backend <> 'filesystem'
         OR omrr.storage_path = r.storage_path
+      )
+)
+AND NOT EXISTS (
+    SELECT 1
+    FROM artifact_versions av
+    JOIN repositories avr ON avr.id = av.repository_id
+    WHERE av.storage_key = a.storage_key
+      AND avr.storage_backend = r.storage_backend
+      AND (
+        r.storage_backend <> 'filesystem'
+        OR avr.storage_path = r.storage_path
       )
 )
 "#;
@@ -6409,6 +6423,62 @@ mod tests {
             "an older revision in a surviving repository must keep the object"
         );
         assert_eq!(left, 0, "every candidate is consumed by its sweep");
+    }
+
+    /// #7653: deleting the HEAD of a versioned coordinate must not take the
+    /// bytes its revision still points to. A trashed row without a revision
+    /// is reclaimed as before.
+    #[tokio::test]
+    async fn trashed_head_keeps_the_bytes_a_revision_names_7653() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let _gc_guard = storage_gc_test_guard().await;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let location = StorageLocation {
+            backend: "filesystem".to_string(),
+            path: fx.storage_dir.to_string_lossy().into_owned(),
+        };
+        let storage = fx.state.storage_for_repo(&location).expect("storage");
+        let content_key = || {
+            let sha = format!("{:0>64}", Uuid::new_v4().simple());
+            format!("{}/{}/{}", &sha[..2], &sha[2..4], sha)
+        };
+        let orphaned = content_key();
+        let revision_held = content_key();
+        for key in [&orphaned, &revision_held] {
+            storage
+                .put(key, Bytes::from_static(b"payload"))
+                .await
+                .expect("seed object");
+            seed_generic_artifact_row(&fx.pool, fx.repo_id, key, true).await;
+        }
+        sqlx::query(
+            "INSERT INTO artifact_versions (repository_id, path, revision, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+             VALUES ($1, 'dir/held.bin', 1, 'held.bin', 7, $2, 'application/octet-stream', $3)",
+        )
+        .bind(fx.repo_id)
+        .bind("0".repeat(64))
+        .bind(&revision_held)
+        .execute(&fx.pool)
+        .await
+        .expect("seed artifact_versions row");
+
+        StorageGcService::new(fx.pool.clone(), fx.state.storage_registry.clone())
+            .run_gc(false)
+            .await
+            .expect("gc");
+        let orphaned_survived = storage.exists(&orphaned).await.expect("exists");
+        let revision_held_survived = storage.exists(&revision_held).await.expect("exists");
+        fx.teardown().await;
+
+        assert!(!orphaned_survived, "an unreferenced object is reclaimed");
+        assert!(
+            revision_held_survived,
+            "a revision must keep its object after the HEAD is deleted"
+        );
     }
 
     /// #4833 (GC side): on `filesystem` every repository keeps its own copy of

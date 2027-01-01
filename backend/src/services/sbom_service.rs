@@ -7,7 +7,7 @@ use crate::models::sbom::{
     SbomDocument, SbomFormat, SbomSummary,
 };
 use crate::services::open_findings::{vulnerabilities_cte, FindingScope};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -2081,7 +2081,7 @@ impl SbomService {
         }
 
         let mut creation_info = serde_json::json!({
-            "created": Utc::now().to_rfc3339(),
+            "created": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             "creators": [format!("Tool: artifact-keeper-{}", env!("CARGO_PKG_VERSION"))]
         });
 
@@ -2094,6 +2094,27 @@ impl SbomService {
                 serde_json::json!(format!("artifact-keeper scan-completeness: {}", c));
         }
 
+        // #7683: SPDX 2.3 requires a DESCRIBES relationship unless the document
+        // has exactly one package. An empty inventory asserts nothing about
+        // the artifact's contents, so it describes NOASSERTION.
+        let mut described: Vec<&str> = spdx_packages
+            .iter()
+            .filter_map(|pkg| pkg["SPDXID"].as_str())
+            .collect();
+        if described.is_empty() {
+            described.push("NOASSERTION");
+        }
+        let relationships: Vec<serde_json::Value> = described
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({
+                    "spdxElementId": "SPDXRef-DOCUMENT",
+                    "relationshipType": "DESCRIBES",
+                    "relatedSpdxElement": id
+                })
+            })
+            .collect();
+
         let sbom = serde_json::json!({
             "spdxVersion": "SPDX-2.3",
             "dataLicense": "CC0-1.0",
@@ -2101,7 +2122,8 @@ impl SbomService {
             "name": "artifact-sbom",
             "documentNamespace": format!("https://artifact-keeper.com/sbom/{}", Uuid::new_v4()),
             "creationInfo": creation_info,
-            "packages": spdx_packages
+            "packages": spdx_packages,
+            "relationships": relationships
         });
 
         Ok((sbom, components))
@@ -2884,6 +2906,60 @@ mod tests {
     }
 
     // ===================================================================
+    // #7683: SPDX 2.3 `created` format and DESCRIBES relationship.
+    // ===================================================================
+
+    #[tokio::test]
+    async fn test_spdx_created_has_the_spdx_timestamp_format() {
+        let doc = lazy_service()
+            .generate_ephemeral(SbomFormat::SPDX, &[], None)
+            .expect("generate");
+        let created = doc["creationInfo"]["created"].as_str().expect("created");
+        // SPDX 2.3 allows only YYYY-MM-DDThh:mm:ssZ: no fraction, no offset.
+        assert!(
+            chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%dT%H:%M:%SZ").is_ok(),
+            "{created}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spdx_document_describes_its_packages() {
+        let deps = ["a", "b", "c"].map(|n| conda_dep(n, "1.0", &format!("pkg:conda/{n}@1.0")));
+        // Without packages the document still needs a DESCRIBES relationship.
+        for (count, expected) in [
+            (0, vec!["NOASSERTION"]),
+            (1, vec!["SPDXRef-Package-0"]),
+            (
+                3,
+                vec![
+                    "SPDXRef-Package-0",
+                    "SPDXRef-Package-1",
+                    "SPDXRef-Package-2",
+                ],
+            ),
+        ] {
+            let doc = lazy_service()
+                .generate_ephemeral(SbomFormat::SPDX, &deps[..count], None)
+                .expect("generate");
+            let expected: Vec<serde_json::Value> = expected
+                .into_iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "spdxElementId": "SPDXRef-DOCUMENT",
+                        "relationshipType": "DESCRIBES",
+                        "relatedSpdxElement": id,
+                    })
+                })
+                .collect();
+            assert_eq!(
+                doc["relationships"],
+                serde_json::json!(expected),
+                "{count} packages"
+            );
+        }
+    }
+
+    // ===================================================================
     // extract_unique_licenses
     // ===================================================================
 
@@ -3104,7 +3180,7 @@ mod tests {
             "name": "artifact-sbom",
             "documentNamespace": format!("https://artifact-keeper.com/sbom/{}", Uuid::new_v4()),
             "creationInfo": {
-                "created": Utc::now().to_rfc3339(),
+                "created": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
                 "creators": [format!("Tool: artifact-keeper-{}", env!("CARGO_PKG_VERSION"))]
             },
             "packages": packages

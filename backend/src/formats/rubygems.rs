@@ -516,28 +516,39 @@ fn parse_gemspec_details(content: &str, gemspec: &mut GemSpec) {
         #[serde(rename = "type", default)]
         dep_type: Option<String>,
     }
-    #[derive(serde::Deserialize)]
+    // Decode fields independently. A publisher using a scalar contact field
+    // must not erase unrelated version constraints or runtime dependencies.
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
     struct YSpec {
-        #[serde(default)]
-        dependencies: Vec<YDep>,
-        authors: Option<Vec<String>>,
-        email: Option<GemEmail>,
-        licenses: Option<Vec<String>>,
-        required_ruby_version: Option<YReq>,
+        dependencies: serde_yaml::Value,
+        authors: serde_yaml::Value,
+        email: serde_yaml::Value,
+        licenses: serde_yaml::Value,
+        required_ruby_version: serde_yaml::Value,
+    }
+    fn strings(value: serde_yaml::Value) -> Option<Vec<String>> {
+        match value {
+            serde_yaml::Value::String(single) => Some(vec![single]),
+            other => serde_yaml::from_value(other).ok(),
+        }
     }
 
     let Ok(spec) = serde_yaml::from_str::<YSpec>(content) else {
         return;
     };
-    gemspec.authors = spec.authors;
-    gemspec.email = spec.email;
-    gemspec.licenses = spec.licenses;
-    gemspec.required_ruby_version = spec
-        .required_ruby_version
-        .map(|requirement| requirement.render())
-        .filter(|requirement| !requirement.is_empty());
-    let deps = spec
-        .dependencies
+    gemspec.authors = strings(spec.authors);
+    gemspec.email = serde_yaml::from_value(spec.email).ok();
+    gemspec.licenses = strings(spec.licenses);
+    gemspec.required_ruby_version = match spec.required_ruby_version {
+        serde_yaml::Value::String(req) => Some(req),
+        other => serde_yaml::from_value::<YReq>(other)
+            .ok()
+            .map(|req| req.render()),
+    }
+    .filter(|req| !req.trim().is_empty());
+    let deps = serde_yaml::from_value::<Vec<YDep>>(spec.dependencies)
+        .unwrap_or_default()
         .into_iter()
         .map(|d| {
             let requirements = d.requirement.render();
@@ -641,14 +652,9 @@ pub(crate) fn package_name_from_gem_filename(filename: &str) -> Option<String> {
 /// `sha256-<prefix>` fallback `version`, so re-deriving from the filename keeps
 /// the advertised coordinate coherent with what the route can serve.
 pub(crate) fn coordinates_from_gem_filename(filename: &str) -> Option<(String, String)> {
-    platform_coordinates_from_gem_filename(filename)
+    RubygemsHandler::parse_gem_filename(filename)
+        .ok()
         .map(|(name, version, _platform)| (name, version))
-}
-
-pub(crate) fn platform_coordinates_from_gem_filename(
-    filename: &str,
-) -> Option<(String, String, Option<String>)> {
-    RubygemsHandler::parse_gem_filename(filename).ok()
 }
 
 /// Validate a gem name. RubyGems names match `[A-Za-z0-9._-]+` and may
@@ -1777,6 +1783,32 @@ dependencies:
         assert!(contains(b"dtf-dep"));
         assert!(contains(b"runtime"));
         assert!(contains(b"Gem::Requirement"));
+    }
+
+    #[test]
+    fn unrelated_gemspec_fields_survive_malformed_contact_7695() {
+        let yaml = r#"--- !ruby/object:Gem::Specification
+name: demo
+version: 1.0.0
+authors: Alice
+email: {unexpected: true}
+licenses: [MIT]
+required_ruby_version: '>= 3.4'
+dependencies:
+- !ruby/object:Gem::Dependency
+  name: rack
+  requirement: !ruby/object:Gem::Requirement
+    requirements:
+    - - "~>"
+      - !ruby/object:Gem::Version
+        version: "2.0"
+"#;
+        let spec = RubygemsHandler::parse_gemspec_yaml(yaml).unwrap();
+        assert_eq!(spec.authors.unwrap(), ["Alice"]);
+        assert!(spec.email.is_none());
+        assert_eq!(spec.licenses.unwrap(), ["MIT"]);
+        assert_eq!(spec.required_ruby_version.as_deref(), Some(">= 3.4"));
+        assert_eq!(spec.dependencies.unwrap()[0].requirements, "~> 2.0");
     }
 
     #[test]

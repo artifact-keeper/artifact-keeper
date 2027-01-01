@@ -1290,7 +1290,7 @@ pub async fn approve_promotion(
 
         let rule_service =
             crate::services::promotion_rule_service::PromotionRuleService::new(state.db.clone());
-        let failing = rule_service
+        let (failing, _) = rule_service
             .evaluate_for_promotion(
                 approval.artifact_id,
                 source_repo.id,

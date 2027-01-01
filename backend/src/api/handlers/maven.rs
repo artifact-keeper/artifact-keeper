@@ -679,7 +679,7 @@ async fn fetch_snapshot_artifact(
     // newest row (#5664).
     let rows = sqlx::query(
         r#"
-        SELECT id, storage_key, checksum_sha256, path, size_bytes
+        SELECT id, storage_key, checksum_sha256, checksum_sha1, checksum_md5, path, size_bytes
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
@@ -710,6 +710,8 @@ async fn fetch_snapshot_artifact(
                 id: row.get("id"),
                 storage_key: row.get("storage_key"),
                 checksum_sha256: row.get("checksum_sha256"),
+                checksum_sha1: row.get("checksum_sha1"),
+                checksum_md5: row.get("checksum_md5"),
                 path,
                 size_bytes: row.get("size_bytes"),
             },
@@ -724,6 +726,8 @@ struct ResolvedSnapshot {
     checksum_sha256: String,
     path: String,
     size_bytes: i64,
+    checksum_sha1: Option<String>,
+    checksum_md5: Option<String>,
 }
 
 /// Collect all stored timestamped SNAPSHOT files in a specific version directory
@@ -2445,6 +2449,13 @@ pub(crate) fn scanned_jvm_archive_response(
 const MAVEN_CHECKSUM_SHA1_HEADER: &str = "X-Checksum-SHA1";
 const MAVEN_CHECKSUM_MD5_HEADER: &str = "X-Checksum-MD5";
 
+fn is_hex_of_len(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Add the #4573 checksum headers to a Maven download response. A value that
 /// is not lowercase hex of the algorithm's length is dropped, so a malformed
 /// stored or upstream checksum is never forwarded as a header the client
@@ -2454,12 +2465,6 @@ fn insert_maven_checksum_headers(
     sha1: Option<&str>,
     md5: Option<&str>,
 ) {
-    fn is_hex_of_len(value: &str, len: usize) -> bool {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }
     for (name, value, len) in [
         (MAVEN_CHECKSUM_SHA1_HEADER, sha1, 40),
         (MAVEN_CHECKSUM_MD5_HEADER, md5, 32),
@@ -5325,6 +5330,8 @@ struct ChecksumTarget {
     path: String,
     storage_key: String,
     checksum_sha256: String,
+    checksum_sha1: Option<String>,
+    checksum_md5: Option<String>,
 }
 
 /// Resolve [`ChecksumTarget`] for `base_path` in a hosted repository.
@@ -5339,7 +5346,7 @@ async fn resolve_checksum_target(
 ) -> Result<Option<ChecksumTarget>, Response> {
     let artifact = sqlx::query!(
         r#"
-        SELECT id, storage_key, checksum_sha256
+        SELECT id, storage_key, checksum_sha256, checksum_sha1, checksum_md5
         FROM artifacts
         WHERE repository_id = $1
           AND is_deleted = false
@@ -5359,6 +5366,8 @@ async fn resolve_checksum_target(
             path: base_path.to_string(),
             storage_key: a.storage_key,
             checksum_sha256: a.checksum_sha256,
+            checksum_sha1: a.checksum_sha1,
+            checksum_md5: a.checksum_md5,
         }));
     }
     if !base_path.contains("-SNAPSHOT") {
@@ -5372,6 +5381,8 @@ async fn resolve_checksum_target(
             path: r.path,
             storage_key: r.storage_key,
             checksum_sha256: r.checksum_sha256,
+            checksum_sha1: r.checksum_sha1,
+            checksum_md5: r.checksum_md5,
         }))
 }
 
@@ -5390,6 +5401,29 @@ async fn gate_checksum_target(db: &PgPool, target: &ChecksumTarget) -> Result<()
     }
 }
 
+/// Use a well-formed digest from the gated row when one is available.
+/// Legacy rows may lack SHA-1 or MD5, and SHA-512 has no column. In those
+/// cases hash one chunk at a time and propagate any mid-stream read error.
+async fn checksum_or_stream<D: Digest>(
+    state: &SharedState,
+    location: &crate::storage::StorageLocation,
+    key: &str,
+    stored: Option<&str>,
+) -> Result<String, Response> {
+    use futures::StreamExt;
+
+    if let Some(value) = stored.filter(|v| is_hex_of_len(v, 2 * <D as Digest>::output_size())) {
+        return Ok(value.to_owned());
+    }
+    let storage = state.storage_for_repo_or_500(location)?;
+    let mut stream = storage.get_stream(key).await.map_err(map_storage_err)?;
+    let mut hasher = D::new();
+    while let Some(chunk) = stream.next().await {
+        hasher.update(chunk.map_err(map_storage_err)?);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Serve the checksum of an already resolved and gated [`ChecksumTarget`].
 async fn serve_computed_checksum(
     state: &SharedState,
@@ -5397,16 +5431,19 @@ async fn serve_computed_checksum(
     target: &ChecksumTarget,
     checksum_type: ChecksumType,
 ) -> Result<Response, Response> {
-    // For SHA-256 we already have it stored
+    let key = &target.storage_key;
     let checksum = match checksum_type {
         ChecksumType::Sha256 => target.checksum_sha256.clone(),
-        _ => {
-            let storage = state.storage_for_repo_or_500(location)?;
-            let content = storage
-                .get(&target.storage_key)
-                .await
-                .map_err(map_storage_err)?;
-            compute_checksum(&content, checksum_type)
+        ChecksumType::Sha1 => {
+            checksum_or_stream::<sha1::Sha1>(state, location, key, target.checksum_sha1.as_deref())
+                .await?
+        }
+        ChecksumType::Md5 => {
+            checksum_or_stream::<md5::Md5>(state, location, key, target.checksum_md5.as_deref())
+                .await?
+        }
+        ChecksumType::Sha512 => {
+            checksum_or_stream::<sha2::Sha512>(state, location, key, None).await?
         }
     };
 
@@ -18732,6 +18769,64 @@ mod scan_on_proxy_tests {
         tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
         tdh::cleanup_member_repo(&fx.pool, hosted_id, &hosted_dir).await;
         fx.teardown().await;
+    }
+
+    /// A hosted member can answer both an exact path and a SNAPSHOT alias
+    /// without touching the archive. For a missing digest the largest read
+    /// must stay below the object size, even for an uncatalogued algorithm.
+    #[tokio::test]
+    async fn virtual_hosted_checksums_reuse_digests_and_stream_missing_ones() {
+        use crate::storage::filesystem::FilesystemStorage;
+        use crate::storage::recording::RecordingStorage;
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "maven").await else {
+            return;
+        };
+        let state = virtual_state(&fx);
+        let path = "com/acme/widget/1.0-SNAPSHOT/widget-1.0-20260101.120000-1.jar";
+        let alias = "com/acme/widget/1.0-SNAPSHOT/widget-1.0-SNAPSHOT.jar";
+        let bytes = vec![0x5a; 1024 * 1024 + 17];
+        let (id, dir, row) = attach_hosted_member(&fx, &state, path, &bytes, 1).await;
+        let storage = Arc::new(RecordingStorage::new(Arc::new(FilesystemStorage::new(
+            dir.clone(),
+        ))));
+        let state = tdh::route_repo_to_backend(&fx.pool, &state, id, storage.clone()).await;
+        let sha1 = compute_checksum(&bytes, ChecksumType::Sha1);
+        let md5 = compute_checksum(&bytes, ChecksumType::Md5);
+        sqlx::query("UPDATE artifacts SET checksum_sha1 = $1, checksum_md5 = $2 WHERE id = $3")
+            .bind(&sha1)
+            .bind(&md5)
+            .bind(row)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        for route in [path, alias] {
+            for (suffix, expected) in [("sha1", &sha1), ("md5", &md5)] {
+                let (status, body, _) =
+                    pull(&state, &fx.repo_key, &format!("{route}.{suffix}")).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(&body[..], expected.as_bytes());
+            }
+        }
+        let cached_read = storage.largest_buffer();
+
+        sqlx::query("UPDATE artifacts SET checksum_sha1 = NULL, checksum_md5 = NULL WHERE id = $1")
+            .bind(row)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        for kind in [ChecksumType::Sha1, ChecksumType::Md5, ChecksumType::Sha512] {
+            let route = format!("{alias}.{}", checksum_suffix(kind));
+            let (status, body, _) = pull(&state, &fx.repo_key, &route).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(&body[..], compute_checksum(&bytes, kind).as_bytes());
+        }
+        tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+        fx.teardown().await;
+
+        assert_eq!(cached_read, 0, "stored digests need no archive read");
+        assert_eq!(storage.whole_object_calls(), 0);
+        assert!((1..bytes.len()).contains(&storage.largest_buffer()));
     }
 
     /// #4987: the checksum walk takes the artifact walk's local-owns-G:A:V

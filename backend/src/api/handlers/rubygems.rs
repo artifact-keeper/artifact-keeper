@@ -118,7 +118,14 @@ async fn gem_info(
         .into_iter()
         .rev()
         .filter_map(|artifact| {
-            let (_, version, platform) = artifact_coordinates(&artifact);
+            let (_, version) = spec_index_coordinates(
+                &artifact.path,
+                artifact.name.clone(),
+                artifact.version.clone().unwrap_or_default(),
+            );
+            let platform = stored_platform(artifact.metadata.as_ref())
+                .unwrap_or("ruby")
+                .to_owned();
             (!version.is_empty() && !is_prerelease(&version))
                 .then_some((artifact, version, platform))
         })
@@ -220,7 +227,7 @@ async fn gem_versions(
     let versions: Vec<serde_json::Value> = artifacts
         .iter()
         .map(|a| {
-            let (_, version, platform) = artifact_coordinates(a);
+            let version = a.version.clone().unwrap_or_default();
             let description = a
                 .metadata
                 .as_ref()
@@ -233,7 +240,7 @@ async fn gem_versions(
             serde_json::json!({
                 "number": version,
                 "summary": description,
-                "platform": platform,
+                "platform": stored_platform(a.metadata.as_ref()).unwrap_or("ruby"),
                 "sha": a.checksum_sha256,
                 "gem_uri": gem_download_uri(&repo_key, &a.path, gem_name, &version),
                 "downloads_count": 0,
@@ -656,9 +663,11 @@ async fn push_gem(
         .unwrap())
 }
 
-// `$2` holds the rows left out (`HeldRows::left_out`).
+// `$2` holds the rows left out (`HeldRows::left_out`). The
+// platform is the one stored at push time; see [`stored_platform`].
 const SPECS_QUERY: &str = r#"
-    SELECT a.name, a.version, a.path, am.metadata #> '{gemspec,platform}' AS platform
+    SELECT a.name, a.version, a.path,
+           COALESCE(NULLIF(am.metadata->'gemspec'->>'platform', ''), 'ruby') AS platform
     FROM artifacts a
     LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
     WHERE a.repository_id = $1
@@ -739,13 +748,10 @@ async fn query_gem_specs(
     {
         let version: Option<String> = row.get("version");
         let path: &str = row.get("path");
-        let platform: Option<serde_json::Value> = row.get("platform");
-        let (name, version, platform) = spec_index_coordinates(
-            path,
-            row.get("name"),
-            version.unwrap_or_default(),
-            platform.as_ref().and_then(serde_json::Value::as_str),
-        );
+        let platform: String = row.get("platform");
+        // Classify the advertised version, including bare-path generic uploads.
+        let (name, version) =
+            spec_index_coordinates(path, row.get("name"), version.unwrap_or_default());
         if version.is_empty() || is_prerelease(&version) != (index == SpecsIndex::Prereleases) {
             continue;
         }
@@ -765,7 +771,18 @@ async fn query_gem_specs(
     Ok(specs)
 }
 
-/// Resolve the coordinates a spec-index client will reconstruct the gem
+/// The platform the gem's own gemspec declared when it was pushed (#7694), such
+/// as `x86_64-linux`. `None` for a pure Ruby gem and for a gem whose platform
+/// was not stored; both are listed as `ruby`.
+fn stored_platform(metadata: Option<&serde_json::Value>) -> Option<&str> {
+    metadata?
+        .get("gemspec")?
+        .get("platform")?
+        .as_str()
+        .filter(|p| !p.is_empty() && *p != "ruby")
+}
+
+/// Resolve the `(name, version)` a spec-index client will reconstruct the gem
 /// download filename from, preferring the artifact's actual stored filename over
 /// the stored coordinate columns. Byte-identical for natively published gems;
 /// corrects bare-path generic uploads. See
@@ -776,45 +793,16 @@ async fn query_gem_specs(
 /// came from the gem's own gemspec at push time and are authoritative; the
 /// filename is only re-split when it does not agree with them. A name such as
 /// `qa-gem-2` cannot be recovered from `qa-gem-2-1.0.0.gem` by splitting alone.
-fn spec_index_coordinates(
-    path: &str,
-    name: String,
-    version: String,
-    platform: Option<&str>,
-) -> GemCoordinates {
+fn spec_index_coordinates(path: &str, name: String, version: String) -> (String, String) {
     let basename = path.rsplit('/').next().filter(|f| !f.is_empty());
     let stem = basename.and_then(|f| f.strip_suffix(".gem"));
     let full_name = format!("{}-{}", name, version);
-    if let Some(suffix) = stem.and_then(|s| s.strip_prefix(&full_name)) {
-        if suffix.is_empty() {
-            return (name, version, "ruby".to_string());
-        }
-        if let Some(platform) = suffix.strip_prefix('-').filter(|p| !p.is_empty()) {
-            return (name, version, platform.to_string());
-        }
+    if stem.is_some_and(|s| s == full_name || s.starts_with(&format!("{}-", full_name))) {
+        return (name, version);
     }
-    let (name, version, filename_platform) = basename
-        .and_then(crate::formats::rubygems::platform_coordinates_from_gem_filename)
-        .unwrap_or((name, version, None));
-    let platform = filename_platform
-        .as_deref()
-        .or(platform)
-        .filter(|p| !p.is_empty())
-        .unwrap_or("ruby");
-    (name, version, platform.to_string())
-}
-
-fn artifact_coordinates(artifact: &proxy_helpers::ArtifactWithMetadata) -> GemCoordinates {
-    spec_index_coordinates(
-        &artifact.path,
-        artifact.name.clone(),
-        artifact.version.clone().unwrap_or_default(),
-        artifact
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.pointer("/gemspec/platform"))
-            .and_then(serde_json::Value::as_str),
-    )
+    basename
+        .and_then(crate::formats::rubygems::coordinates_from_gem_filename)
+        .unwrap_or((name, version))
 }
 
 /// Build the `gem_uri` advertised in the JSON gem/version API.
@@ -1386,8 +1374,9 @@ fn virtual_member_failure(member_key: &str, path: &str, reason: &str) -> SpecsBu
 // GET /gems/{repo_key}/quick/Marshal.4.8/{full_name}.gemspec.rz — Quick gemspec
 // ---------------------------------------------------------------------------
 
-/// Reconstruct a `GemSpec` for the local artifact whose full name (`name-version`,
-/// or `name-version-platform`) matches `full_name`, in the given repository.
+/// Reconstruct a `GemSpec` for the local artifact whose full name (`name-version`
+/// for a `ruby` gem, else `name-version-platform`) matches `full_name`, in the
+/// given repository.
 async fn find_local_quick_spec(
     db: &PgPool,
     repo_id: uuid::Uuid,
@@ -1404,8 +1393,25 @@ async fn find_local_quick_spec_row(
     repo_id: uuid::Uuid,
     full_name: &str,
 ) -> Result<Option<(uuid::Uuid, crate::formats::rubygems::GemSpec)>, Response> {
-    // Match literal names (#3500) or the basename used by generic uploads
-    // (#2754). Check the complete coordinates below to select the platform.
+    // Narrow to artifacts whose name is a prefix of the requested full name so
+    // hyphenated gem names disambiguate correctly against the version suffix.
+    //
+    // #3500: the PATTERN operand is a stored column (`a.name`), so the Rust
+    // `escape_like_literal` helper cannot reach it — the same shape as the
+    // Maven rollup guards, and so the same answer #3492/#3493 chose:
+    // `ESCAPE ''`, which disables escape processing entirely.
+    //
+    // The two directions differ and only one of them is a defect here. `%` and
+    // `_` in a stored name WIDEN the pattern, which merely returns extra
+    // candidate rows — the loop below re-verifies every row exactly in Rust
+    // (`base == full_name`, or `{base}-` and the row's platform), so a widened match
+    // cannot select a wrong row. `\` is Postgres's DEFAULT `LIKE` escape
+    // character and does the opposite: for a stored name `foo\bar` the pattern
+    // became `foobar-%`, which does NOT match the request `foo\bar-1.0`, so
+    // the gem's own row was filtered out before the exact check could see it
+    // and the quick gemspec 404'd. Verified on Postgres 16:
+    // `'foo\bar-1.0' LIKE 'foo\bar' || '-%'` is FALSE without the clause and
+    // TRUE with `ESCAPE ''`.
     let rows = sqlx::query(
         r#"
         SELECT a.id, a.name, a.version, a.path, am.metadata AS metadata
@@ -1413,9 +1419,7 @@ async fn find_local_quick_spec_row(
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
           AND a.is_deleted = false
-          AND (starts_with($2, a.name || '-')
-               OR a.path = $2 || '.gem'
-               OR right(a.path, length($2) + 5) = '/' || $2 || '.gem')
+          AND $2 LIKE a.name || '-%' ESCAPE ''
         ORDER BY a.created_at DESC, a.id DESC
         "#,
     )
@@ -1427,25 +1431,29 @@ async fn find_local_quick_spec_row(
 
     for r in &rows {
         let name: String = r.get("name");
-        let version: Option<String> = r.get("version");
-        let path: String = r.get("path");
+        let version: String = r
+            .try_get::<Option<String>, _>("version")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let metadata: Option<serde_json::Value> = r.try_get("metadata").ok().flatten();
-        let (name, version, platform) = spec_index_coordinates(
-            &path,
-            name,
-            version.unwrap_or_default(),
-            metadata
-                .as_ref()
-                .and_then(|metadata| metadata.pointer("/gemspec/platform"))
-                .and_then(serde_json::Value::as_str),
-        );
-        let platform = (platform != "ruby").then_some(platform);
-        let candidate = match &platform {
-            Some(platform) => format!("{name}-{version}-{platform}"),
-            None => format!("{name}-{version}"),
+
+        let base = format!("{}-{}", name, version);
+        let platform = full_name.strip_prefix(&format!("{}-", base));
+        // #7694: the variant asked for, not any variant of the version. A row
+        // with no stored platform is listed as `ruby`; its file name can still
+        // say which one it is.
+        let matches = match (platform, stored_platform(metadata.as_ref())) {
+            (None, None) => base == full_name,
+            (Some(asked), Some(stored)) => asked == stored,
+            (Some(_), None) => {
+                let path: String = r.get("path");
+                path.rsplit('/').next().and_then(|f| f.strip_suffix(".gem")) == Some(full_name)
+            }
+            (None, Some(_)) => false,
         };
-        if candidate == full_name {
-            let spec = build_gemspec(name, version, platform, metadata);
+        if matches {
+            let spec = build_gemspec(&name, &version, platform.map(str::to_string), metadata);
             return Ok(Some((r.get("id"), spec)));
         }
     }
@@ -1455,8 +1463,8 @@ async fn find_local_quick_spec_row(
 /// Build a `GemSpec` from stored artifact metadata, falling back to a minimal
 /// spec (name/version only) when metadata is missing or unparseable.
 fn build_gemspec(
-    name: String,
-    version: String,
+    name: &str,
+    version: &str,
     platform: Option<String>,
     metadata: Option<serde_json::Value>,
 ) -> crate::formats::rubygems::GemSpec {
@@ -1468,9 +1476,15 @@ fn build_gemspec(
         .and_then(|gs| serde_json::from_value(gs.clone()).ok())
         .unwrap_or_default();
 
-    spec.name = name;
-    spec.version = version;
-    spec.platform = platform;
+    if spec.name.is_empty() {
+        spec.name = name.to_string();
+    }
+    if spec.version.is_empty() {
+        spec.version = version.to_string();
+    }
+    if let Some(p) = platform {
+        spec.platform = Some(p);
+    }
     spec
 }
 
@@ -1630,7 +1644,6 @@ async fn dependencies(
         .await?;
 
         for a in &artifacts {
-            let (name, version, platform) = artifact_coordinates(a);
             let deps = a
                 .metadata
                 .as_ref()
@@ -1652,9 +1665,9 @@ async fn dependencies(
                 .unwrap_or_default();
 
             result.push(serde_json::json!({
-                "name": name,
-                "number": version,
-                "platform": platform,
+                "name": a.name,
+                "number": a.version.clone().unwrap_or_default(),
+                "platform": stored_platform(a.metadata.as_ref()).unwrap_or("ruby"),
                 "dependencies": deps,
             }));
         }
@@ -2625,15 +2638,13 @@ mod tests {
     #[test]
     fn test_spec_index_coordinates_native_path_is_byte_identical() {
         // Native push path: `{name}/{version}/{name}-{version}.gem`.
-        let (name, version, platform) = spec_index_coordinates(
+        let (name, version) = spec_index_coordinates(
             "rails/7.0.8/rails-7.0.8.gem",
             "rails".to_string(),
             "7.0.8".to_string(),
-            None,
         );
         assert_eq!(name, "rails");
         assert_eq!(version, "7.0.8");
-        assert_eq!(platform, "ruby");
     }
 
     #[test]
@@ -2642,29 +2653,25 @@ mod tests {
         // `version` is the `sha256-<prefix>` fallback. The advertised
         // coordinates must come from the filename so `gem install` reconstructs
         // `rails-7.0.8.gem` (which the suffix route serves).
-        let (name, version, platform) = spec_index_coordinates(
+        let (name, version) = spec_index_coordinates(
             "rails-7.0.8.gem",
             "rails-7.0.8.gem".to_string(),
             "sha256-abcdef012345".to_string(),
-            None,
         );
         assert_eq!(name, "rails");
         assert_eq!(version, "7.0.8");
         assert_ne!(version, "sha256-abcdef012345");
-        assert_eq!(platform, "ruby");
     }
 
     #[test]
     fn test_spec_index_coordinates_non_gem_basename_falls_back() {
-        let (name, version, platform) = spec_index_coordinates(
+        let (name, version) = spec_index_coordinates(
             "archive.tar.gz",
             "archive.tar.gz".to_string(),
             "sha256-deadbeef".to_string(),
-            None,
         );
         assert_eq!(name, "archive.tar.gz");
         assert_eq!(version, "sha256-deadbeef");
-        assert_eq!(platform, "ruby");
     }
 
     #[test]
@@ -4391,6 +4398,166 @@ mod db_cov_tests {
         for status in compact {
             assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
         }
+    }
+
+    /// #7694: the hosted indexes and JSON answers carry the platform stored at
+    /// push time, and a quick spec is that of the variant asked for. A gem with
+    /// no stored platform is listed as `ruby`, as before.
+    #[tokio::test]
+    async fn test_rubygems_hosted_indexes_carry_the_stored_platform_7694() {
+        let Some(fx) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        let repo = fx.repo_info("local", None);
+        for (name, version, suffix, stored) in [
+            ("demo", "1.0.0", "-arm64-darwin", Some("arm64-darwin")),
+            ("demo", "1.0.0", "-x86_64-linux", Some("x86_64-linux")),
+            ("next", "2.0.0.rc1", "-java", Some("java")),
+            ("old", "1.0.0", "-java", None),
+            ("plain", "1.0.0", "", None),
+        ] {
+            let path = format!("{name}/{version}/{name}-{version}{suffix}.gem");
+            let id = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &repo,
+                &format!("rubygems/{path}"),
+                &path,
+                name,
+                version,
+                "application/octet-stream",
+                bytes::Bytes::from(path.clone()),
+                fx.user_id,
+            )
+            .await;
+            if let Some(platform) = stored {
+                crate::api::handlers::proxy_helpers::record_artifact_metadata(
+                    &fx.pool,
+                    id,
+                    fx.repo_id,
+                    "rubygems",
+                    &serde_json::json!({"gemspec": {
+                        "name": name,
+                        "version": version,
+                        "platform": platform,
+                        "summary": format!("built for {platform}"),
+                    }}),
+                )
+                .await;
+            }
+        }
+
+        let mut indexes = Vec::new();
+        for index in ["specs", "latest_specs", "prerelease_specs"] {
+            let app = fx.router_anon(super::router());
+            let uri = format!("/{}/{index}.4.8.gz", fx.repo_key);
+            indexes.push(tdh::send(app, tdh::get(uri)).await.1);
+        }
+        let mut answers = Vec::new();
+        for route in ["versions/demo.json", "dependencies?gems=demo"] {
+            let app = fx.router_anon(super::router());
+            let uri = format!("/{}/api/v1/{route}", fx.repo_key);
+            answers.push(tdh::send(app, tdh::get(uri)).await.1);
+        }
+        let mut quick = Vec::new();
+        for full_name in [
+            "demo-1.0.0-arm64-darwin",
+            "demo-1.0.0-x86_64-linux",
+            "demo-1.0.0-java",
+            "demo-1.0.0",
+            "old-1.0.0",
+            "old-1.0.0-java",
+            "old-1.0.0-x86_64-linux",
+            "plain-1.0.0",
+        ] {
+            let spec = super::find_local_quick_spec(&fx.pool, fx.repo_id, full_name)
+                .await
+                .expect("lookup must not error");
+            quick.push(spec.map(|s| (s.platform, s.summary)));
+        }
+        fx.teardown().await;
+
+        let decode = |body: &[u8]| {
+            let mut listed = decode_body(body);
+            listed.sort();
+            listed
+        };
+        let releases = [
+            "demo 1.0.0 arm64-darwin",
+            "demo 1.0.0 x86_64-linux",
+            "old 1.0.0 ruby",
+            "plain 1.0.0 ruby",
+        ];
+        assert_eq!(decode(&indexes[0]), releases, "specs");
+        assert_eq!(decode(&indexes[1]), releases, "latest_specs");
+        assert_eq!(decode(&indexes[2]), ["next 2.0.0.rc1 java"], "prerelease");
+        for body in &answers {
+            let entries: Vec<serde_json::Value> = serde_json::from_slice(body).expect("JSON");
+            let mut platforms: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| e["platform"].as_str())
+                .collect();
+            platforms.sort_unstable();
+            assert_eq!(platforms, ["arm64-darwin", "x86_64-linux"]);
+        }
+        let built = |platform: &str| {
+            Some((
+                Some(platform.to_string()),
+                Some(format!("built for {platform}")),
+            ))
+        };
+        assert_eq!(
+            quick,
+            [
+                built("arm64-darwin"),
+                built("x86_64-linux"),
+                None,
+                None,
+                Some((None, None)),
+                Some((Some("java".to_string()), None)),
+                None,
+                Some((None, None)),
+            ]
+        );
+    }
+
+    /// `latest_specs` across hosted members: the first member wins a name on a
+    /// platform, and keeps all of its platforms (#7694).
+    #[test]
+    fn test_dedupe_latest_local_goes_by_name_and_platform_7694() {
+        let mut specs = vec![
+            (
+                "demo".to_string(),
+                "2.0".to_string(),
+                "arm64-darwin".to_string(),
+            ),
+            (
+                "demo".to_string(),
+                "2.0".to_string(),
+                "x86_64-linux".to_string(),
+            ),
+            (
+                "Demo".to_string(),
+                "1.0".to_string(),
+                "x86_64-linux".to_string(),
+            ),
+        ];
+        super::dedupe_latest_local(super::SpecsIndex::Latest, &mut specs);
+        assert_eq!(
+            specs,
+            [
+                (
+                    "demo".to_string(),
+                    "2.0".to_string(),
+                    "arm64-darwin".to_string()
+                ),
+                (
+                    "demo".to_string(),
+                    "2.0".to_string(),
+                    "x86_64-linux".to_string()
+                ),
+            ]
+        );
     }
 
     /// #4192: a remote member that fails (upstream 500, or a 200 that is not

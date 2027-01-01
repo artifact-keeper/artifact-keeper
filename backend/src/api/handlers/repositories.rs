@@ -893,8 +893,8 @@ async fn require_member_attachable(
     member_repo: &crate::models::repository::Repository,
     action: &str,
 ) -> Result<()> {
-    let service = RepositoryService::new(db.clone());
-    if let Err(e) = require_visible(member_repo, &Some(auth.clone()), &service).await {
+    let result = check_member_attachable(db, auth, member_repo).await;
+    if let Err(e) = &result {
         tracing::warn!(
             actor_user_id = %auth.user_id,
             actor_username = %auth.username,
@@ -903,10 +903,21 @@ async fn require_member_attachable(
             member_repo_id = %member_repo.id,
             member_repo_key = %member_repo.key,
             action = action,
-            "denied virtual-member mutation: member repository is not visible to the caller"
+            reason = %e,
+            "denied virtual-member mutation: the caller may not attach the member repository"
         );
-        return Err(e);
     }
+    result
+}
+
+/// The decision of [`require_member_attachable`].
+async fn check_member_attachable(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    member_repo: &crate::models::repository::Repository,
+) -> Result<()> {
+    let service = RepositoryService::new(db.clone());
+    require_visible(member_repo, &Some(auth.clone()), &service).await?;
     if member_repo.visibility == crate::models::repository::RepositoryVisibility::Internal
         && !auth.is_admin
         && !service
@@ -917,16 +928,6 @@ async fn require_member_attachable(
             )
             .await?
     {
-        tracing::warn!(
-            actor_user_id = %auth.user_id,
-            actor_username = %auth.username,
-            virtual_repo_id = %virtual_repo.id,
-            virtual_repo_key = %virtual_repo.key,
-            member_repo_id = %member_repo.id,
-            member_repo_key = %member_repo.key,
-            action = action,
-            "denied virtual-member mutation: attaching an internal repository requires a read grant on it"
-        );
         return Err(AppError::Authorization(format!(
             "Attaching internal repository '{}' as a virtual member requires a read grant on it",
             member_repo.key
@@ -948,7 +949,9 @@ async fn require_member_attachable(
 ///   2. VISIBILITY on the member repository being attached
 ///      ([`require_member_attachable`]). This slot used to hold a second
 ///      `require_repo_access` — token scope again, under a name that reads like
-///      an access check — which is the #3177 privilege escalation.
+///      an access check — which is the #3177 privilege escalation. Asked
+///      only when the change `attaches` the member: removing one, or moving
+///      one the caller is shown in the list, exports nothing new (#7716).
 ///   3. Fine-grained privilege on the virtual parent: managing a virtual
 ///      repository's member resolution graph is an administrative change to
 ///      that repository, so non-admins must hold `repository:admin` on the
@@ -967,6 +970,7 @@ async fn authorize_virtual_member_mutation(
     virtual_repo: &crate::models::repository::Repository,
     member_repo: &crate::models::repository::Repository,
     action: &str,
+    attaches: bool,
     permission_service: &crate::services::permission_service::PermissionService,
 ) -> Result<()> {
     if let Err(e) = require_repo_access(auth, virtual_repo.id) {
@@ -982,7 +986,9 @@ async fn authorize_virtual_member_mutation(
         );
         return Err(e);
     }
-    require_member_attachable(db, auth, virtual_repo, member_repo, action).await?;
+    if attaches {
+        require_member_attachable(db, auth, virtual_repo, member_repo, action).await?;
+    }
 
     // Fine-grained privilege gate on the virtual parent. Admins short-circuit
     // with no DB lookup; non-admins need `repository:admin` on the virtual repo.
@@ -16269,11 +16275,15 @@ pub struct AddVirtualMemberRequest {
 /// are inserted or have their priority updated. An empty `members` array
 /// removes every member.
 ///
+/// A member the caller cannot see is the exception (#7693): the member list
+/// does not show it to them, so leaving it out does not remove it.
+///
 /// WARNING: sending a partial list to reorder priorities deletes the omitted
 /// members. Clients must always send the full member list.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateVirtualMembersRequest {
-    /// The complete desired member set. Members not listed here are removed.
+    /// The complete desired member set. Members not listed here are removed,
+    /// except those the caller cannot see, which are kept.
     pub members: Vec<VirtualMemberPriority>,
 }
 
@@ -16503,6 +16513,7 @@ pub async fn add_virtual_member(
         &virtual_repo,
         &member_repo,
         "add",
+        true,
         &state.permission_service,
     )
     .await?;
@@ -16589,12 +16600,23 @@ pub async fn remove_virtual_member(
         ));
     }
     let member_repo = service.get_by_key(&member_key).await?;
+    // #7716: removing a member asks for no right to attach it, only that the
+    // caller is shown it. A hidden member answers like an unknown repository.
+    if !visible_virtual_members(&state, &auth, &key)
+        .await?
+        .0
+        .iter()
+        .any(|member| member.member_repo_id == member_repo.id)
+    {
+        require_visible(&member_repo, &Some(auth.clone()), &service).await?;
+    }
     authorize_virtual_member_mutation(
         &state.db,
         &auth,
         &virtual_repo,
         &member_repo,
         "remove",
+        false,
         &state.permission_service,
     )
     .await?;
@@ -16624,6 +16646,13 @@ pub async fn remove_virtual_member(
 ///     UPDATED to the supplied value;
 ///   * an empty `members` array removes every member.
 ///
+/// A member the caller cannot see is never in the list they were shown, so its
+/// absence from the body does not remove it (#7693): it stays in its place
+/// among the others, and the response, like the listing, does not include it.
+///
+/// Moving or removing a member the caller is shown needs only `admin` on the
+/// virtual repository; the right to attach is asked for a new member (#7716).
+///
 /// WARNING: sending a partial list to reorder priorities will DELETE the
 /// members you omitted. Always send the complete member list, including the
 /// members whose priority is unchanged.
@@ -16643,9 +16672,12 @@ pub async fn remove_virtual_member(
         complete desired member list. Any existing member that is not present in the \
         body is removed. Members present in the body are inserted if missing, or have \
         their priority updated if already present. An empty `members` array removes \
-        every member. Warning: sending a partial list in order to reorder priorities \
-        will delete the members omitted from that list, so clients must always send \
-        the complete member list. These semantics were introduced in PR #2795 \
+        every member. A member that the caller cannot see is not in the list the \
+        caller is shown, so it is kept, in its place among the others, and the \
+        priorities after it move up where they leave no room for it. Warning: \
+        sending a partial list in order to reorder priorities will delete the \
+        members omitted from that list, so clients must always send the complete \
+        member list. These semantics were introduced in PR #2795 \
         (issue #2785) and ratified in issue #2899.",
     params(
         ("key" = String, Path, description = "Repository key"),
@@ -16658,6 +16690,7 @@ pub async fn remove_virtual_member(
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Repository not found"),
+        (status = 409, description = "A listed member the caller may not attach was removed by someone else meanwhile"),
     )
 )]
 pub async fn update_virtual_members(
@@ -16705,26 +16738,41 @@ pub async fn update_virtual_members(
         ));
     }
 
+    // #7693: a member hidden from the caller cannot be left out on purpose, so
+    // the service keeps every member that is not in this list.
+    let visible: Vec<Uuid> = visible_virtual_members(&state, &auth, &key)
+        .await?
+        .0
+        .iter()
+        .map(|member| member.member_repo_id)
+        .collect();
+
     // Resolve every member_repo lookup up front. Reads do not need
     // transactional protection and resolving first means a bad key fails fast
     // with 404 before the reconcile runs.
     //
     // Per-member defensive checks run during the resolve pass:
-    //   - authz: the caller must have rights on each member repo, not just the
-    //     virtual parent (issue #913).
+    //   - authz: the caller must have rights on each member repo they attach,
+    //     not just the virtual parent (issue #913). A member they are shown is
+    //     attached already, so moving it asks for none (#7716); one that is
+    //     hidden from them answers like a repository that does not exist.
     //   - self-membership / cycle detection (issue #915): now that the endpoint
     //     can insert new edges these are load-bearing, not merely defensive.
     //   - format match: the member's format must match the virtual repo, the
     //     same invariant `add_virtual_member` enforces.
     let mut desired: Vec<(Uuid, i32)> = Vec::with_capacity(payload.members.len());
+    // Listed members the caller could not attach: moved, never put back.
+    let mut not_attachable: Vec<Uuid> = Vec::new();
     for member in &payload.members {
         let member_repo = service.get_by_key(&member.member_key).await?;
+        let listed = visible.contains(&member_repo.id);
         authorize_virtual_member_mutation(
             &state.db,
             &auth,
             &virtual_repo,
             &member_repo,
             "update",
+            !listed,
             &state.permission_service,
         )
         .await?;
@@ -16752,15 +16800,25 @@ pub async fn update_virtual_members(
             )));
         }
 
+        if listed {
+            match check_member_attachable(&state.db, &auth, &member_repo).await {
+                Ok(()) => {}
+                Err(AppError::NotFound(_) | AppError::Authorization(_)) => {
+                    not_attachable.push(member_repo.id)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         desired.push((member_repo.id, member.priority));
     }
 
-    // Reconcile the membership to exactly `desired` in one advisory-locked
+    // Reconcile the membership to `desired` in one advisory-locked
     // transaction (remove absent, insert new, refresh priorities). The service
     // takes the process-wide member-graph advisory lock so this never contends
     // with a concurrent add/remove/reorder.
     service
-        .set_virtual_members(virtual_repo.id, &desired)
+        .set_virtual_members(virtual_repo.id, &desired, &visible, &not_attachable)
         .await?;
 
     // Return updated list. Pass the same auth context so the listing is
@@ -24082,6 +24140,7 @@ mod tests {
             &v,
             &m,
             "add",
+            true,
             &lazy_perm_service(),
         )
         .await;
@@ -24118,6 +24177,7 @@ mod tests {
             &v,
             &m,
             "remove",
+            false,
             &lazy_perm_service(),
         )
         .await;
@@ -24142,6 +24202,7 @@ mod tests {
             &v,
             &m,
             "update",
+            true,
             &lazy_perm_service(),
         )
         .await;
@@ -24168,6 +24229,7 @@ mod tests {
             &v,
             &m,
             "add",
+            true,
             &lazy_perm_service(),
         )
         .await;
@@ -25500,6 +25562,7 @@ mod tests {
             &v,
             &m,
             "update",
+            true,
             &crate::services::permission_service::PermissionService::new(pool.clone()),
         )
         .await;
@@ -25531,6 +25594,7 @@ mod tests {
             &v,
             &m,
             "update",
+            true,
             &crate::services::permission_service::PermissionService::new(pool.clone()),
         )
         .await;
@@ -29376,7 +29440,8 @@ mod tests {
             ..make_repo_with_id(member_id, &member_key)
         };
         let perms = crate::services::permission_service::PermissionService::new(pool.clone());
-        let ok = authorize_virtual_member_mutation(&pool, &owner(), &v, &m, "update", &perms).await;
+        let ok = authorize_virtual_member_mutation(&pool, &owner(), &v, &m, "update", true, &perms)
+            .await;
         assert!(
             ok.is_ok(),
             "virtual-member mutation must admit a repository-owner: {ok:?}"
@@ -45600,6 +45665,204 @@ mod virtual_member_visibility_tests {
             }
             let _ = std::fs::remove_dir_all(&self.storage_dir);
         }
+    }
+
+    /// #7693: a caller who edits the member list of a virtual repository does
+    /// not remove a member hidden from them, nor learn of it. A caller who sees
+    /// every member still replaces the full set.
+    #[tokio::test]
+    async fn update_members_keeps_a_member_hidden_from_the_caller_7693() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        // public (0), private (1), last (2): the hidden member sits between.
+        let (last_id, last_key, last_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(last_id)
+            .execute(&pool)
+            .await
+            .expect("publish the last member");
+        sqlx::query(
+            "UPDATE virtual_repo_members SET priority = 0 \
+             WHERE virtual_repo_id = $1 AND member_repo_id = $2",
+        )
+        .bind(fx.virt_id)
+        .bind(fx.public_id)
+        .execute(&pool)
+        .await
+        .expect("move the public member first");
+        link_member(&pool, fx.virt_id, last_id, 2).await;
+        tdh::grant_repo_role(&pool, fx.virt_id, fx.viewer.0, "repository-owner").await;
+
+        let fixture = &fx;
+        let put = |auth: AuthExtension, keys: Vec<String>| {
+            let members: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| serde_json::json!({ "member_key": key, "priority": i + 1 }))
+                .collect();
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{}/members", fixture.virt_key))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "members": members }).to_string(),
+                ))
+                .expect("build request");
+            let router = tdh::router_with_auth(super::router(), fixture.state.clone(), auth);
+            async move {
+                let (status, body) = tdh::send(router, request).await;
+                let stored: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT member_repo_id FROM virtual_repo_members \
+                     WHERE virtual_repo_id = $1 ORDER BY priority",
+                )
+                .bind(fixture.virt_id)
+                .fetch_all(&fixture.pool)
+                .await
+                .expect("read membership");
+                (status, String::from_utf8_lossy(&body).into_owned(), stored)
+            }
+        };
+
+        let swapped = put(
+            fx.session(&fx.viewer),
+            vec![last_key.clone(), fx.public_key.clone()],
+        )
+        .await;
+        let emptied = put(fx.session(&fx.viewer), Vec::new()).await;
+        let replaced = put(fx.admin_session(), vec![last_key.clone()]).await;
+
+        let (private_id, private_key, public_id) =
+            (fx.private_id, fx.private_key.clone(), fx.public_id);
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(last_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&last_dir);
+        fx.cleanup().await;
+
+        assert_eq!(swapped.0, StatusCode::OK, "{}", swapped.1);
+        assert_eq!(swapped.2, [last_id, private_id, public_id]);
+        assert!(!swapped.1.contains(&private_key), "{}", swapped.1);
+        assert_eq!(emptied.0, StatusCode::OK, "{}", emptied.1);
+        assert_eq!(emptied.2, [private_id], "only the visible ones are removed");
+        assert!(!emptied.1.contains(&private_key), "{}", emptied.1);
+        assert_eq!(replaced.0, StatusCode::OK, "{}", replaced.1);
+        assert_eq!(replaced.2, [last_id], "an admin replaces the full set");
+    }
+
+    /// #7716: moving or removing a member the caller is shown takes `admin` on
+    /// the virtual only, attaching it (again) takes the right to attach, and a
+    /// member hidden from the caller answers like an unknown repository.
+    #[tokio::test]
+    async fn moving_or_removing_a_member_needs_no_attach_right_7716() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        let (internal_id, internal_key, internal_dir) =
+            tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+            .bind(internal_id)
+            .execute(&pool)
+            .await
+            .expect("set internal");
+        // private (1, hidden from the viewer), public (2), internal (3).
+        link_member(&pool, fx.virt_id, internal_id, 3).await;
+        tdh::grant_repo_role(&pool, fx.virt_id, fx.viewer.0, "repository-owner").await;
+
+        let send = |request: axum::http::Request<axum::body::Body>| {
+            let router =
+                tdh::router_with_auth(super::router(), fx.state.clone(), fx.session(&fx.viewer));
+            async move {
+                let (status, body) = tdh::send(router, request).await;
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let members_uri = format!("/{}/members", fx.virt_key);
+        let put = |keys: &[&str]| {
+            let members: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| serde_json::json!({ "member_key": key, "priority": i + 1 }))
+                .collect();
+            let body = serde_json::json!({ "members": members }).to_string();
+            tdh::put_json(members_uri.clone(), axum::body::Bytes::from(body))
+        };
+        let delete = |key: &str| {
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("{members_uri}/{key}"))
+                .body(axum::body::Body::empty())
+                .expect("build DELETE request")
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT member_repo_id FROM virtual_repo_members \
+                 WHERE virtual_repo_id = $1 ORDER BY priority",
+            )
+            .bind(fx.virt_id)
+            .fetch_all(&fx.pool)
+            .await
+            .expect("read membership")
+        };
+
+        let moved = send(put(&[&internal_key, &fx.public_key])).await;
+        let after_move = stored().await;
+        let delete_hidden = send(delete(&fx.private_key)).await;
+        let delete_unknown = send(delete("no-such-repository")).await;
+        let put_hidden = send(put(&[&fx.private_key])).await;
+        let put_unknown = send(put(&["no-such-repository"])).await;
+        let after_hidden = stored().await;
+        let removed = send(delete(&internal_key)).await;
+        let after_remove = stored().await;
+        let added_by_put = send(put(&[&internal_key, &fx.public_key])).await;
+        let added_by_post = send(tdh::post(
+            members_uri.clone(),
+            "application/json",
+            axum::body::Bytes::from(format!(r#"{{"member_key":"{internal_key}"}}"#)),
+        ))
+        .await;
+        // Removed by someone else between the check and the update.
+        let raced = RepositoryService::new(pool.clone())
+            .set_virtual_members(
+                fx.virt_id,
+                &[(internal_id, 1)],
+                &[internal_id],
+                &[internal_id],
+            )
+            .await;
+        let after_adds = stored().await;
+
+        let (private_id, private_key, public_id) =
+            (fx.private_id, fx.private_key.clone(), fx.public_id);
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(internal_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&internal_dir);
+        fx.cleanup().await;
+
+        assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
+        assert!(!moved.1.contains(&private_key), "{}", moved.1);
+        assert_eq!(after_move, [private_id, internal_id, public_id]);
+        assert_eq!(delete_hidden.0, StatusCode::NOT_FOUND);
+        assert_eq!(delete_hidden, delete_unknown);
+        assert_eq!(put_hidden.0, StatusCode::NOT_FOUND);
+        assert_eq!(put_hidden, put_unknown);
+        assert_eq!(after_hidden, after_move);
+        assert_eq!(removed.0, StatusCode::OK, "{}", removed.1);
+        assert_eq!(after_remove, [private_id, public_id]);
+        assert_eq!(added_by_put.0, StatusCode::FORBIDDEN, "{}", added_by_put.1);
+        assert_eq!(
+            added_by_post.0,
+            StatusCode::FORBIDDEN,
+            "{}",
+            added_by_post.1
+        );
+        assert!(matches!(raced, Err(AppError::Conflict(_))), "{raced:?}");
+        assert_eq!(after_adds, after_remove);
     }
 
     /// #3163 site 1: `GET /{key}/members` must list only the members the

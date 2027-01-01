@@ -137,16 +137,18 @@ pub struct CreateQualityGateInput {
     pub accepted_grade_status: AcceptedGradeStatus,
 }
 
+/// For the description and the thresholds, `None` keeps the stored value and
+/// `Some(None)` removes it (#7681).
 pub struct UpdateQualityGateInput {
     pub name: Option<String>,
-    pub description: Option<String>,
-    pub min_health_score: Option<i32>,
-    pub min_security_score: Option<i32>,
-    pub min_quality_score: Option<i32>,
-    pub min_metadata_score: Option<i32>,
-    pub max_critical_issues: Option<i32>,
-    pub max_high_issues: Option<i32>,
-    pub max_medium_issues: Option<i32>,
+    pub description: Option<Option<String>>,
+    pub min_health_score: Option<Option<i32>>,
+    pub min_security_score: Option<Option<i32>>,
+    pub min_quality_score: Option<Option<i32>>,
+    pub min_metadata_score: Option<Option<i32>>,
+    pub max_critical_issues: Option<Option<i32>>,
+    pub max_high_issues: Option<Option<i32>>,
+    pub max_medium_issues: Option<Option<i32>>,
     pub required_checks: Option<Vec<String>>,
     pub enforce_on_promotion: Option<bool>,
     pub enforce_on_download: Option<bool>,
@@ -1571,14 +1573,24 @@ impl QualityCheckService {
         let existing = self.get_gate(gate_id).await?;
 
         let name = input.name.unwrap_or(existing.name);
-        let description = input.description.or(existing.description);
-        let min_health_score = input.min_health_score.or(existing.min_health_score);
-        let min_security_score = input.min_security_score.or(existing.min_security_score);
-        let min_quality_score = input.min_quality_score.or(existing.min_quality_score);
-        let min_metadata_score = input.min_metadata_score.or(existing.min_metadata_score);
-        let max_critical_issues = input.max_critical_issues.or(existing.max_critical_issues);
-        let max_high_issues = input.max_high_issues.or(existing.max_high_issues);
-        let max_medium_issues = input.max_medium_issues.or(existing.max_medium_issues);
+        let description = input.description.unwrap_or(existing.description);
+        let min_health_score = input.min_health_score.unwrap_or(existing.min_health_score);
+        let min_security_score = input
+            .min_security_score
+            .unwrap_or(existing.min_security_score);
+        let min_quality_score = input
+            .min_quality_score
+            .unwrap_or(existing.min_quality_score);
+        let min_metadata_score = input
+            .min_metadata_score
+            .unwrap_or(existing.min_metadata_score);
+        let max_critical_issues = input
+            .max_critical_issues
+            .unwrap_or(existing.max_critical_issues);
+        let max_high_issues = input.max_high_issues.unwrap_or(existing.max_high_issues);
+        let max_medium_issues = input
+            .max_medium_issues
+            .unwrap_or(existing.max_medium_issues);
         let required_checks = input.required_checks.unwrap_or(existing.required_checks);
         let enforce_on_promotion = input
             .enforce_on_promotion
@@ -3345,7 +3357,7 @@ mod tests {
         let input = UpdateQualityGateInput {
             name: Some("updated-name".to_string()),
             description: None,
-            min_health_score: Some(90),
+            min_health_score: Some(Some(90)),
             min_security_score: None,
             min_quality_score: None,
             min_metadata_score: None,
@@ -3360,7 +3372,7 @@ mod tests {
             accepted_grade_status: None,
         };
         assert_eq!(input.name.as_deref(), Some("updated-name"));
-        assert_eq!(input.min_health_score, Some(90));
+        assert_eq!(input.min_health_score, Some(Some(90)));
         assert_eq!(input.is_enabled, Some(false));
     }
 

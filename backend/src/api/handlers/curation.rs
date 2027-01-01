@@ -113,6 +113,9 @@ pub struct CreateRuleRequest {
     #[serde(default = "default_priority")]
     pub priority: i32,
     pub reason: String,
+    /// `false` stores the rule without applying it until it is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     /// Evaluation engine: `pattern` (default), `publisher_trust`, `popularity`.
     #[serde(default = "default_rule_type")]
     pub rule_type: String,
@@ -633,6 +636,7 @@ async fn create_rule(
             &req.action,
             req.priority,
             &req.reason,
+            req.enabled,
             &req.rule_type,
             &req.config,
             auth.user_id,
@@ -1676,6 +1680,7 @@ mod tests {
             "version_constraint",
             "architecture",
             "priority",
+            "enabled",
             "rule_type",
             "config",
             "scope",
@@ -1733,6 +1738,7 @@ mod tests {
         assert_eq!(req.version_constraint, "*");
         assert_eq!(req.architecture, "*");
         assert_eq!(req.priority, 100);
+        assert!(req.enabled, "a rule is enabled unless asked otherwise");
         assert!(req.staging_repo_id.is_none());
         // #2947 defaults: an untyped body is a pattern rule with empty config.
         assert_eq!(req.rule_type, "pattern");
@@ -2147,6 +2153,7 @@ mod tests {
                 action: "block".to_string(),
                 priority: 42,
                 reason: reason.clone(),
+                enabled: true,
                 rule_type: rule_type.to_string(),
                 config,
                 scope: None,
@@ -2250,6 +2257,51 @@ mod tests {
         tdh::cleanup(&pool, staging, admin).await;
     }
 
+    // #7665: a rule created with `enabled: false` is stored disabled; without
+    // the field it is enabled.
+    #[tokio::test]
+    async fn test_create_rule_honours_enabled_db_7665() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin, aname) = tdh::create_user(&pool).await;
+        let (staging, _sk, _sd) = tdh::create_repo(&pool, "staging", "npm").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+
+        let mut stored = Vec::new();
+        for enabled in [Some(false), Some(true), None] {
+            let mut body = serde_json::json!({
+                "staging_repo_id": staging,
+                "package_pattern": "example-*",
+                "action": "block",
+                "reason": "test"
+            });
+            if let Some(enabled) = enabled {
+                body["enabled"] = enabled.into();
+            }
+            let req: CreateRuleRequest = serde_json::from_value(body).expect("create body");
+            let created = super::create_rule(
+                State(state.clone()),
+                Extension(tdh::admin_auth(admin, &aname)),
+                Json(req),
+            )
+            .await
+            .expect("create rule")
+            .1
+             .0;
+            let row: bool = sqlx::query_scalar("SELECT enabled FROM curation_rules WHERE id = $1")
+                .bind(created.id)
+                .fetch_one(&pool)
+                .await
+                .expect("read rule");
+            stored.push((created.enabled, row));
+        }
+        tdh::cleanup(&pool, staging, admin).await;
+
+        assert_eq!(stored, [(false, false), (true, true), (true, true)]);
+    }
+
     // #2947 DB round-trip through the HANDLERS: an admin creates a global
     // publisher_trust rule (no repo), it persists with rule_type/config/scope,
     // shows up in the scope=global listing, and deletes cleanly.
@@ -2276,6 +2328,7 @@ mod tests {
                 action: "block".to_string(),
                 priority: 42,
                 reason: "publisher below trust floor (#2947 test)".to_string(),
+                enabled: true,
                 rule_type: "publisher_trust".to_string(),
                 config: serde_json::json!({"min_trust": 0.9, "trusted_publishers": ["acme"]}),
                 scope: Some("global".to_string()),
@@ -2331,6 +2384,7 @@ mod tests {
                 action: "block".to_string(),
                 priority: 42,
                 reason: "bad".to_string(),
+                enabled: true,
                 rule_type: "mystery".to_string(),
                 config: serde_json::json!({}),
                 scope: None,
@@ -2379,6 +2433,7 @@ mod tests {
                 action: action.to_string(),
                 priority: 42,
                 reason: reason.clone(),
+                enabled: true,
                 rule_type: rule_type.to_string(),
                 config,
                 scope: Some("repository".to_string()),
