@@ -145,6 +145,8 @@ pub struct StaleArtifact {
 /// a measurement correction, not real growth.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct GrowthSummary {
+    /// Start of the requested range, or the date of the oldest snapshot in it
+    /// when none is older: growth is then measured from that one (#7703).
     pub period_start: NaiveDate,
     pub period_end: NaiveDate,
     pub storage_bytes_start: i64,
@@ -519,6 +521,32 @@ impl AnalyticsService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        // #7703: an installation younger than the range has no snapshot that
+        // old. A missing measurement is not zero bytes, so compare with the
+        // oldest snapshot there is and report its date.
+        let (start, period_start) = match start {
+            Some(start) => (Some(start), from),
+            None => {
+                let oldest = sqlx::query_as::<_, StorageSnapshot>(
+                    r#"
+                    SELECT snapshot_date, total_repositories, total_artifacts,
+                           total_storage_bytes, total_downloads, total_users,
+                           proxy_artifact_count, proxy_storage_bytes, proxy_download_count
+                    FROM storage_metrics
+                    WHERE snapshot_date <= $1
+                    ORDER BY snapshot_date ASC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(to)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+                let date = oldest.as_ref().map_or(from, |s| s.snapshot_date);
+                (oldest, date)
+            }
+        };
+
         let end = sqlx::query_as::<_, StorageSnapshot>(
             r#"
             SELECT snapshot_date, total_repositories, total_artifacts,
@@ -554,7 +582,7 @@ impl AnalyticsService {
         };
 
         Ok(GrowthSummary {
-            period_start: from,
+            period_start,
             period_end: to,
             storage_bytes_start: start_bytes,
             storage_bytes_end: end_bytes,
@@ -1981,5 +2009,63 @@ mod tests {
         };
         assert_eq!(row(remote), (0, 3, false), "cached only, never uploaded");
         assert_eq!(row(hosted), (2, 0, true), "pushed manifests still count");
+    }
+    /// #7703: without a snapshot as old as the range, growth is measured from
+    /// the oldest one in it, not from zero.
+    #[tokio::test]
+    async fn growth_is_measured_from_the_oldest_snapshot_7703() {
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        let service = AnalyticsService::new(pool.clone());
+        let to = NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
+        let day = |days_ago: i64| to - chrono::Duration::days(days_ago);
+        let from = day(30);
+        let seed = |days_ago: i64, bytes: i64, artifacts: i64| {
+            let (pool, date) = (pool.clone(), day(days_ago));
+            async move {
+                sqlx::query(
+                    "INSERT INTO storage_metrics \
+                     (snapshot_date, total_storage_bytes, total_artifacts, total_downloads) \
+                     VALUES ($1, $2, $3, $3)",
+                )
+                .bind(date)
+                .bind(bytes)
+                .bind(artifacts)
+                .execute(&pool)
+                .await
+                .expect("seed snapshot");
+            }
+        };
+        let growth = || async {
+            let g = service.get_growth_summary(from, to).await.expect("growth");
+            assert_eq!(g.period_end, to);
+            assert_eq!(g.downloads_in_period, g.artifacts_added);
+            (
+                g.period_start,
+                g.storage_growth_bytes,
+                g.storage_growth_percent,
+                g.artifacts_added,
+            )
+        };
+        sqlx::query("DELETE FROM storage_metrics")
+            .execute(&pool)
+            .await
+            .expect("start without snapshots");
+
+        assert_eq!(growth().await, (from, 0, 0.0, 0), "no snapshot");
+        seed(0, 300, 30).await;
+        assert_eq!(growth().await, (to, 0, 0.0, 0), "one snapshot");
+        seed(5, 200, 20).await;
+        assert_eq!(growth().await, (day(5), 100, 50.0, 10), "a young instance");
+        seed(40, 100, 10).await;
+        assert_eq!(growth().await, (from, 200, 200.0, 20), "an old baseline");
+        sqlx::query("UPDATE storage_metrics SET total_storage_bytes = 0 WHERE snapshot_date = $1")
+            .bind(day(40))
+            .execute(&pool)
+            .await
+            .expect("empty baseline");
+        assert_eq!(growth().await, (from, 300, 100.0, 20), "a real zero");
     }
 }
