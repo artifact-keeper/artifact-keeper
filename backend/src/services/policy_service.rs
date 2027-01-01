@@ -18,7 +18,6 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::security::{
     CondaPolicyPredicates, OriginPolicyPredicates, PolicyPredicates, PolicyResult, ScanPolicy,
-    Severity,
 };
 use crate::services::artifact_origin::{ArtifactOrigin, ALL_KINDS};
 #[cfg(test)]
@@ -100,10 +99,25 @@ fn post_scan_gates(
 /// constraint in `migrations/022_security_scanning.sql`.
 ///
 /// Note the set deliberately excludes `info` even though the scanner-side
-/// [`Severity`] enum has an `Info` variant: `max_severity` is a blocking
+/// [`Severity`](crate::models::security::Severity) enum has an `Info` variant: `max_severity` is a blocking
 /// threshold, and gating downloads on purely informational findings is never
 /// a meaningful policy, so the schema never allowed it.
 pub const ALLOWED_MAX_SEVERITIES: [&str; 4] = ["critical", "high", "medium", "low"];
+
+/// The severities a policy with this `max_severity` refuses: the threshold and
+/// everything above it, on the download gate and the promotion gate alike
+/// (#7712). A value outside [`ALLOWED_MAX_SEVERITIES`] (which the DB CHECK rules
+/// out) grades against every severity rather than none.
+pub(crate) fn severities_at_or_above(max_severity: &str) -> &'static [&'static str] {
+    const SEVERITIES: &[&str] = &ALLOWED_MAX_SEVERITIES;
+    match SEVERITIES
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(max_severity))
+    {
+        Some(threshold) => &SEVERITIES[..=threshold],
+        None => SEVERITIES,
+    }
+}
 
 /// Normalize and validate a client-supplied `max_severity` value (#2320).
 ///
@@ -891,6 +905,13 @@ impl PolicyService {
         .map_err(|e| AppError::Database(e.to_string()))
     }
 
+    /// [`Self::load_applicable_policies`] on a pool connection, for the
+    /// promotion gate, so both gates answer to the same policies (#7691).
+    pub(crate) async fn applicable_policies(&self, repository_id: Uuid) -> Result<Vec<ScanPolicy>> {
+        let mut conn = self.acquire().await?;
+        Self::load_applicable_policies(&mut conn, repository_id).await
+    }
+
     /// Evaluate ONLY the `scan_policies.predicates` blocks — the #4058 conda
     /// predicates and the #4050 origin predicates — for one artifact under one
     /// repository's applicable policies, returning the violation messages.
@@ -906,12 +927,10 @@ impl PolicyService {
     /// trust level. This entry point exists so the second gate evaluates the
     /// predicate half of the same policy rather than reimplementing it.
     ///
-    /// Note the deliberate scope difference from `PromotionPolicyService`'s
-    /// own `get_scan_policy`, which takes the single most specific enabled
-    /// policy: predicates are evaluated across EVERY applicable policy, repo
-    /// and global, exactly as the download gate does. A global predicate is
-    /// an organisation-wide rule, and honouring it on one gate but not the
-    /// other is the class of split this fix removes.
+    /// Predicates are evaluated across EVERY applicable policy, repo and
+    /// global, exactly as the download gate does. A global predicate is an
+    /// organisation-wide rule, and honouring it on one gate but not the other
+    /// is the class of split this fix removes.
     pub async fn evaluate_predicates(
         &self,
         artifact_id: Uuid,
@@ -1136,16 +1155,9 @@ impl PolicyService {
         // #3142: `block_on_fail` reads the latest row PER `scan_type`, not one
         // global newest row, so a clean scan by engine B cannot mask engine A's
         // crash. "Not applicable" rows are excluded by `any_scanner_failed`.
-        let latest_per_scan_type: Vec<crate::services::scan_state::ScanStateRow> =
-            sqlx::query_as(crate::services::scan_state::LATEST_PER_SCAN_TYPE_SQL)
-                .bind(artifact_id)
-                .bind(checksum)
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
         let gates = post_scan_gates(
-            crate::services::scan_state::any_scanner_failed(&latest_per_scan_type),
+            crate::services::scan_state::any_latest_scan_failed(&mut *conn, artifact_id, checksum)
+                .await?,
             gate_row.has_completed_scan,
             gate_row.has_unacknowledged_findings,
         );
@@ -1220,9 +1232,6 @@ impl PolicyService {
 
             // Check: max_severity threshold (non-acknowledged findings only)
             if gates.severity_applies {
-                let _threshold =
-                    Severity::from_str_loose(&policy.max_severity).unwrap_or(Severity::Critical);
-
                 // Count non-acknowledged findings at or above the threshold, over
                 // the artifact's current scans rather than every scan it ever had
                 // (#5153, `artifact_current_scan_ids` in migration 312). A decision
@@ -1235,26 +1244,11 @@ impl PolicyService {
                       AND scan_result_id IN
                           (SELECT scan_result_id FROM artifact_scan_ids_for($1, $3))
                       AND NOT is_acknowledged
-                      AND severity IN (
-                          SELECT unnest(CASE $2
-                              WHEN 'critical' THEN ARRAY['critical']
-                              WHEN 'high' THEN ARRAY['critical', 'high']
-                              WHEN 'medium' THEN ARRAY['critical', 'high', 'medium']
-                              WHEN 'low' THEN ARRAY['critical', 'high', 'medium', 'low']
-                              -- No ELSE would yield NULL -> unnest(NULL) -> zero
-                              -- rows -> IN (<empty>) is false -> the gate passes
-                              -- an artifact it was asked to block. A value
-                              -- outside the four is unreachable today
-                              -- (scan_policies_max_severity_check), so this is
-                              -- defence in depth: an unknown threshold grades
-                              -- against every severity rather than none.
-                              ELSE ARRAY['critical', 'high', 'medium', 'low']
-                          END)
-                      )
+                      AND severity = ANY($2)
                     "#,
                 )
                 .bind(artifact_id)
-                .bind(&policy.max_severity)
+                .bind(severities_at_or_above(&policy.max_severity))
                 .bind(checksum)
                 .fetch_one(&mut *conn)
                 .await
@@ -1746,18 +1740,17 @@ impl PolicyService {
         Ok(())
     }
 
-    pub async fn delete_policy(&self, id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM scan_policies WHERE id = $1")
-            .bind(id)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("Policy not found".to_string()));
-        }
-
-        Ok(())
+    /// Delete a policy. Returns the repository it applied to, `None` for a
+    /// global one.
+    pub async fn delete_policy(&self, id: Uuid) -> Result<Option<Uuid>> {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "DELETE FROM scan_policies WHERE id = $1 RETURNING repository_id",
+        )
+        .bind(id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("Policy not found".to_string()))
     }
 }
 

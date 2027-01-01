@@ -1707,7 +1707,7 @@ fn api_v1_routes(
         //   * admin_middleware nest (second nest):
         //     - `router`                 : list / create / update / delete /
         //                                  role-management
-        //     - `admin_password_router`  : reset / force-change
+        //     - `admin_password_router`  : reset / force-change / TOTP reset
         //                                  (rate-limited, #1026)
         .nest(
             "/users",

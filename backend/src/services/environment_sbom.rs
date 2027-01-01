@@ -719,7 +719,7 @@ fn spdx_document(name: &str, graph: &ScopeGraph) -> Value {
             uuid::Uuid::new_v4()
         ),
         "creationInfo": {
-            "created": chrono::Utc::now().to_rfc3339(),
+            "created": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "creators": [format!("Tool: artifact-keeper-{}", env!("CARGO_PKG_VERSION"))],
             "comment": format!("Generated from a {} lockfile.{}", graph.lock_format.as_str(), comment),
         },
@@ -1798,7 +1798,12 @@ source = { registry = "https://pypi.org/simple" }
             assert_eq!(doc["SPDXID"].as_str(), Some("SPDXRef-DOCUMENT"));
             assert!(doc["name"].is_string());
             assert!(doc["documentNamespace"].is_string());
-            assert!(doc["creationInfo"]["created"].is_string());
+            // #7683: SPDX 2.3 allows only YYYY-MM-DDThh:mm:ssZ.
+            let created = doc["creationInfo"]["created"].as_str().expect("created");
+            assert!(
+                chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%dT%H:%M:%SZ").is_ok(),
+                "{created}"
+            );
             assert!(doc["creationInfo"]["creators"].is_array());
             // The document describes its environment package…
             let describes = doc["documentDescribes"]

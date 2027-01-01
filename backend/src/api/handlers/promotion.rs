@@ -174,7 +174,8 @@ pub struct PromotionHistoryEntry {
     pub promoted_by: Option<Uuid>,
     pub promoted_by_username: Option<String>,
     /// Null when the caller cannot read the target repository, for which it
-    /// was evaluated.
+    /// was evaluated. On a rejection, `rejected_checksum_sha256` names the
+    /// content that was rejected.
     #[schema(value_type = Option<Object>)]
     pub policy_result: Option<serde_json::Value>,
     pub notes: Option<String>,
@@ -1589,6 +1590,23 @@ fn rule_violations_to_policy_violations(
         .collect()
 }
 
+/// The warnings of promotion rules that passed, as `medium` violations for the
+/// response of a promotion they did not refuse (#7692).
+fn rule_warnings_to_policy_violations(
+    warned: &[crate::services::promotion_rule_service::RuleEvaluationResult],
+) -> Vec<PolicyViolation> {
+    warned
+        .iter()
+        .flat_map(|e| {
+            e.warnings.iter().map(move |w| PolicyViolation {
+                rule: e.rule_name.clone(),
+                severity: "medium".to_string(),
+                message: w.clone(),
+            })
+        })
+        .collect()
+}
+
 /// What the quality gate and the CVE/licence policy decided for one item of a
 /// bulk promotion, before its per-pair promotion_rules are checked.
 #[derive(Debug)]
@@ -2444,7 +2462,7 @@ pub async fn promote_artifact(
     if !req.skip_policy_check {
         let rule_service =
             crate::services::promotion_rule_service::PromotionRuleService::new(state.db.clone());
-        let failing = rule_service
+        let (failing, warned) = rule_service
             .evaluate_for_promotion(
                 artifact_id,
                 source_repo.id,
@@ -2469,6 +2487,7 @@ pub async fn promote_artifact(
             audit.record(artifact_id, &artifact.path, &refusal).await;
             return Ok(Json(refusal));
         }
+        policy_violations.extend(rule_warnings_to_policy_violations(&warned));
     }
 
     // Attach any warn-level gate violations to the response. This uses the
@@ -2979,7 +2998,7 @@ pub async fn promote_artifacts_bulk(
             _ => None,
         };
 
-        let (item_violations, screening_policy_result, item_gate_results) =
+        let (mut item_violations, screening_policy_result, item_gate_results) =
             match screen_bulk_item(gate_outcome, policy) {
                 BulkItemScreening::Proceed {
                     violations,
@@ -3027,7 +3046,7 @@ pub async fn promote_artifacts_bulk(
                 )
                 .await
             {
-                Ok(failing) if !failing.is_empty() => {
+                Ok((failing, _)) if !failing.is_empty() => {
                     failed += 1;
                     let mut resp = failed_response(
                         source_display,
@@ -3044,7 +3063,9 @@ pub async fn promote_artifacts_bulk(
                     results.push(resp);
                     continue;
                 }
-                Ok(_) => {}
+                Ok((_, warned)) => {
+                    item_violations.extend(rule_warnings_to_policy_violations(&warned));
+                }
                 Err(e) => {
                     failed += 1;
                     results.push(failed_response(
@@ -3412,6 +3433,10 @@ pub async fn promote_artifacts_bulk(
     path = "/repositories/{key}/artifacts/{artifact_id}/reject",
     context_path = "/api/v1/promotion",
     tag = "promotion",
+    description = "Reject a staged artifact. The rejection applies to the bytes \
+        the artifact holds: every promotion of them is refused until other \
+        content is uploaded in their place, unless an administrator promotes \
+        them with `skip_policy_check`.",
     params(
         ("key" = String, Path, description = "Source repository key"),
         ("artifact_id" = Uuid, Path, description = "Artifact ID to reject"),
@@ -3469,30 +3494,27 @@ pub async fn reject_artifact(
         ));
     }
 
-    // Verify artifact exists
-    let artifact_exists: bool = sqlx::query_scalar(
-        r#"SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = $1 AND repository_id = $2 AND is_deleted = false)"#,
-    )
-    .bind(artifact_id)
-    .bind(source_repo.id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
-
-    if !artifact_exists {
-        return Err(AppError::NotFound(
-            "Artifact not found in staging repository".to_string(),
-        ));
-    }
-
+    // The rejection names the bytes it was made on: it refuses their promotion
+    // (`standing_rejection`), not that of other bytes uploaded over them. The
+    // row lock waits for a promotion that is recording its copy (which reads
+    // the row `FOR SHARE`); any later one sees the rejection (#7654).
     let rejection_id = Uuid::new_v4();
-    sqlx::query(
+    let rejected = sqlx::query(
         r#"
         INSERT INTO promotion_history (
             id, artifact_id, source_repo_id, target_repo_id,
-            promoted_by, status, rejection_reason, notes
+            promoted_by, status, rejection_reason, notes, policy_result
         )
-        VALUES ($1, $2, $3, $3, $4, 'rejected', $5, $6)
+        SELECT $1::uuid, a.id, a.repository_id, a.repository_id,
+               $4::uuid, 'rejected', $5::text, $6::text,
+               jsonb_build_object(
+                   'passed', false,
+                   'violations', '[]'::jsonb,
+                   'rejected_checksum_sha256', TRIM(a.checksum_sha256)
+               )
+          FROM artifacts a
+         WHERE a.id = $2 AND a.repository_id = $3 AND a.is_deleted = false
+           FOR NO KEY UPDATE OF a
         "#,
     )
     .bind(rejection_id)
@@ -3503,7 +3525,13 @@ pub async fn reject_artifact(
     .bind(&req.notes)
     .execute(&state.db)
     .await
-    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
+    .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
+    .rows_affected();
+    if rejected == 0 {
+        return Err(AppError::NotFound(
+            "Artifact not found in staging repository".to_string(),
+        ));
+    }
 
     tracing::info!(
         source_repo = %repo_key,
@@ -4447,6 +4475,7 @@ mod tests {
             rule_name: name.to_string(),
             passed,
             violations: violations.iter().map(|v| v.to_string()).collect(),
+            warnings: vec![],
         }
     }
 
@@ -9556,7 +9585,7 @@ mod tests {
             make_rule(&pool, src, tgt, None, Some(0)).await;
 
             let svc = PromotionRuleService::new(pool.clone());
-            let failing = svc
+            let (failing, _) = svc
                 .evaluate_for_promotion(artifact, src, tgt, true)
                 .await
                 .expect("evaluate");
@@ -9591,7 +9620,7 @@ mod tests {
             make_rule(&pool, src, tgt, Some("medium"), Some(0)).await;
 
             let svc = PromotionRuleService::new(pool.clone());
-            let failing = svc
+            let (failing, _) = svc
                 .evaluate_for_promotion(artifact, src, tgt, true)
                 .await
                 .expect("evaluate");
@@ -11153,6 +11182,29 @@ mod tests {
                 .expect("count rejections")
             }
 
+            /// Make the fixture's user a global admin and store the object of
+            /// the staged artifact, so a promotion can copy it.
+            async fn make_promotable(&self) {
+                sqlx::query(
+                    "INSERT INTO role_assignments (user_id, role_id) \
+                     SELECT $1, r.id FROM roles r WHERE r.name = 'admin'",
+                )
+                .bind(self.user)
+                .execute(&self.pool)
+                .await
+                .expect("grant global admin role");
+                let staging = RepositoryService::new(self.pool.clone())
+                    .get_by_id(self.staging.0)
+                    .await
+                    .expect("staging repository");
+                self.state
+                    .storage_for_repo(&staging.storage_location())
+                    .expect("staging storage")
+                    .put("ph-4418", bytes::Bytes::from_static(b"x"))
+                    .await
+                    .expect("store the staged object");
+            }
+
             /// A state with an empty permission cache, so a grant made after
             /// an earlier denial is read from the database.
             fn refresh_state(&mut self) {
@@ -11297,6 +11349,373 @@ mod tests {
                 .execute(&f.pool)
                 .await;
             f.teardown().await;
+        }
+
+        /// #7654: a rejected artifact is refused by the single, bulk and
+        /// approval routes and by the rules the automatic path evaluates. An
+        /// administrator's `skip_policy_check` promotes it anyway, and other
+        /// bytes uploaded over it are not rejected.
+        #[tokio::test]
+        async fn rejected_artifact_is_refused_by_every_promote_path_7654() {
+            use crate::api::handlers::approval;
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            let requester = tdh::create_user(&f.pool).await;
+            f.make_promotable().await;
+            let admin = || tdh::admin_auth(f.user, &f.username);
+            let artifact = f.staged_artifact().await;
+            sqlx::query(
+                "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id, is_enabled, \
+                 max_cve_severity, require_signature, auto_promote) \
+                 VALUES ($1, $2, $3, true, NULL, false, true)",
+            )
+            .bind(format!("r7654-{}", f.staging.0))
+            .bind(f.staging.0)
+            .bind(f.release.0)
+            .execute(&f.pool)
+            .await
+            .expect("seed rule");
+            let approval_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO promotion_approvals (artifact_id, source_repo_id, target_repo_id, \
+                 requested_by, status, artifact_checksum_sha256) \
+                 SELECT id, repository_id, $2, $3, 'pending', checksum_sha256 \
+                 FROM artifacts WHERE id = $1 RETURNING id",
+            )
+            .bind(artifact)
+            .bind(f.release.0)
+            .bind(requester.0)
+            .fetch_one(&f.pool)
+            .await
+            .expect("seed approval");
+            let rules =
+                crate::services::promotion_rule_service::PromotionRuleService::new(f.pool.clone());
+            let auto = rules
+                .try_auto_promote(artifact, f.staging.0)
+                .await
+                .expect("rules before the rejection");
+            assert!(auto[0].promoted, "control: {auto:?}");
+
+            let (status, json) = f.reject(artifact, admin()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+
+            let single = |skip: bool| {
+                f.send_json(
+                    "POST",
+                    format!("/repositories/{}/artifacts/{artifact}/promote", f.staging.1),
+                    serde_json::json!({
+                        "target_repository": f.release.1,
+                        "skip_policy_check": skip,
+                    }),
+                    admin(),
+                )
+            };
+            let (status, json) = single(false).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["promoted"], false, "single: {json}");
+            assert_eq!(
+                json["policy_violations"][0]["rule"], "artifact-rejected",
+                "{json}"
+            );
+
+            let (status, json) = f
+                .send_json(
+                    "POST",
+                    format!("/repositories/{}/promote", f.staging.1),
+                    serde_json::json!({
+                        "target_repository": f.release.1,
+                        "artifact_ids": [artifact],
+                    }),
+                    admin(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["promoted"], 0, "bulk: {json}");
+
+            let approved = approval::approve_promotion(
+                State(f.state.clone()),
+                Extension(admin()),
+                Path(approval_id),
+                Json(approval::ReviewRequest {
+                    notes: None,
+                    skip_policy_check: false,
+                    expected_checksum_sha256: None,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(&approved, Err(AppError::Authorization(m)) if m.contains("rejected")),
+                "approval: {:?}",
+                approved.err()
+            );
+
+            let auto = rules
+                .try_auto_promote(artifact, f.staging.0)
+                .await
+                .expect("rules after the rejection");
+            assert!(!auto[0].promoted, "automatic path: {auto:?}");
+
+            let policy = PromotionPolicyService::new(f.pool.clone());
+            let refused = || async {
+                policy
+                    .evaluate_artifact(artifact, f.staging.0)
+                    .await
+                    .expect("evaluate")
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "artifact-rejected")
+            };
+            let set_checksum = |digit: &'static str| {
+                sqlx::query(
+                    "UPDATE artifacts SET checksum_sha256 = repeat($2, 64), updated_at = NOW() \
+                     WHERE id = $1",
+                )
+                .bind(artifact)
+                .bind(digit)
+                .execute(&f.pool)
+            };
+            set_checksum("7").await.expect("upload other bytes");
+            assert!(!refused().await, "other bytes were never rejected");
+            set_checksum("0").await.expect("upload the rejected bytes");
+            assert!(refused().await, "the rejected bytes are still rejected");
+
+            // A rejection from before the checksum was recorded stands until
+            // the row is written again.
+            sqlx::query(
+                "UPDATE promotion_history SET policy_result = NULL, created_at = NOW() \
+                 WHERE artifact_id = $1 AND status = 'rejected'",
+            )
+            .bind(artifact)
+            .execute(&f.pool)
+            .await
+            .expect("strip the checksum");
+            assert!(refused().await, "an older rejection of an unchanged row");
+            set_checksum("0").await.expect("write the row again");
+            assert!(!refused().await, "an older rejection of a rewritten row");
+
+            let (status, json) = f.reject(artifact, admin()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            let (status, json) = single(true).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["promoted"], true, "admin override: {json}");
+
+            for sql in [
+                "DELETE FROM promotion_approvals WHERE source_repo_id = $1",
+                "DELETE FROM promotion_rules WHERE source_repo_id = $1",
+                "DELETE FROM promotion_history WHERE source_repo_id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(f.staging.0).execute(&f.pool).await;
+            }
+            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+                .bind(f.user)
+                .execute(&f.pool)
+                .await;
+            tdh::cleanup_user(&f.pool, requester.0).await;
+            f.teardown().await;
+        }
+
+        /// #7692: an artifact without a known license is promoted with a
+        /// warning, never as "allowed", when the license policy does not allow
+        /// unknown licenses (even with the action "block") and when a rule
+        /// lists the allowed ones. The rule itself still passes.
+        #[tokio::test]
+        async fn unknown_license_is_a_warning_and_not_allowed_7692() {
+            let Some(f) = HistoryFixture::setup().await else {
+                return;
+            };
+            f.make_promotable().await;
+            let admin = || tdh::admin_auth(f.user, &f.username);
+            let artifact = f.staged_artifact().await;
+            sqlx::query(
+                "INSERT INTO license_policies (repository_id, name, allowed_licenses, \
+                 allow_unknown, action) VALUES ($1, $2, ARRAY['MIT'], false, 'block')",
+            )
+            .bind(f.staging.0)
+            .bind(format!("p7692-{}", f.staging.0))
+            .execute(&f.pool)
+            .await
+            .expect("seed license policy");
+            let rule = format!("r7692-{}", f.staging.0);
+            sqlx::query(
+                "INSERT INTO promotion_rules (name, source_repo_id, target_repo_id, is_enabled, \
+                 max_cve_severity, allowed_licenses, require_signature, auto_promote) \
+                 VALUES ($1, $2, $3, true, NULL, ARRAY['MIT'], false, true)",
+            )
+            .bind(&rule)
+            .bind(f.staging.0)
+            .bind(f.release.0)
+            .execute(&f.pool)
+            .await
+            .expect("seed rule");
+
+            let policy = PromotionPolicyService::new(f.pool.clone());
+            let evaluate = || async {
+                policy
+                    .evaluate_artifact(artifact, f.staging.0)
+                    .await
+                    .expect("evaluate")
+            };
+            // No SBOM, then an SBOM without a license.
+            let no_sbom = evaluate().await;
+            sqlx::query(
+                "INSERT INTO sbom_documents (artifact_id, repository_id, format, \
+                 format_version, content, content_hash, licenses) \
+                 VALUES ($1, $2, 'cyclonedx', '1.5', '{}'::jsonb, 'h7692', '{}')",
+            )
+            .bind(artifact)
+            .bind(f.staging.0)
+            .execute(&f.pool)
+            .await
+            .expect("seed SBOM");
+            let no_license = evaluate().await;
+            for result in [&no_sbom, &no_license] {
+                assert_eq!(result.action, PolicyAction::Warn, "{result:?}");
+                let gate = result
+                    .gate_results
+                    .iter()
+                    .find(|g| g.rule == "license-compliance")
+                    .expect("the license policy is reported");
+                assert!(!gate.passed, "{gate:?}");
+                assert!(gate.reason.contains("No license is known"), "{gate:?}");
+            }
+
+            let auto =
+                crate::services::promotion_rule_service::PromotionRuleService::new(f.pool.clone())
+                    .try_auto_promote(artifact, f.staging.0)
+                    .await
+                    .expect("evaluate the rule");
+            assert!(auto[0].promoted, "the rule still passes: {auto:?}");
+            assert_eq!(auto[0].warnings.len(), 1, "{auto:?}");
+
+            // Promoted by the single route, then again by the bulk one.
+            let (status, single) = f
+                .send_json(
+                    "POST",
+                    format!("/repositories/{}/artifacts/{artifact}/promote", f.staging.1),
+                    serde_json::json!({ "target_repository": f.release.1 }),
+                    admin(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{single}");
+            sqlx::query("UPDATE artifacts SET path = 'app/1.0/moved.bin' WHERE repository_id = $1")
+                .bind(f.release.0)
+                .execute(&f.pool)
+                .await
+                .expect("make room for the second copy");
+            let (status, bulk) = f
+                .send_json(
+                    "POST",
+                    format!("/repositories/{}/promote", f.staging.1),
+                    serde_json::json!({
+                        "target_repository": f.release.1,
+                        "artifact_ids": [artifact],
+                    }),
+                    admin(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{bulk}");
+            for response in [&bulk["results"][0], &single] {
+                assert_eq!(response["promoted"], true, "{response}");
+                let warned: Vec<(&str, &str)> = response["policy_violations"]
+                    .as_array()
+                    .expect("violations")
+                    .iter()
+                    .map(|v| {
+                        (
+                            v["rule"].as_str().unwrap_or("?"),
+                            v["severity"].as_str().unwrap_or("?"),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    warned,
+                    [("license-compliance", "medium"), (rule.as_str(), "medium")],
+                    "{response}"
+                );
+            }
+
+            for sql in [
+                "DELETE FROM promotion_rules WHERE source_repo_id = $1",
+                "DELETE FROM license_policies WHERE repository_id = $1",
+                "DELETE FROM promotion_history WHERE source_repo_id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(f.staging.0).execute(&f.pool).await;
+            }
+            let _ = sqlx::query("DELETE FROM role_assignments WHERE user_id = $1")
+                .bind(f.user)
+                .execute(&f.pool)
+                .await;
+            f.teardown().await;
+        }
+
+        /// #7654: a rejection of an image follows its manifest to the other
+        /// tags of the same digest and to an index that carries it, not to
+        /// other images or to identical bytes at an ordinary path.
+        #[tokio::test]
+        async fn rejection_follows_a_manifest_to_its_aliases_7654() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let (user, _) = tdh::create_user(&pool).await;
+            let (repo, key, dir) = tdh::create_repo(&pool, "staging", "docker").await;
+            tdh::grant_repo_access(&pool, repo, user).await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let mut ids = Vec::new();
+            for (path, digit) in [
+                ("v2/app/manifests/v1", "1"),
+                ("v2/app/manifests/latest", "1"),
+                ("v2/app/manifests/multi", "2"),
+                ("v2/app/manifests/other", "3"),
+                ("plain/file.bin", "1"),
+            ] {
+                let id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                     checksum_sha256, content_type, storage_key) \
+                     VALUES ($1, $2, 'app', 1, repeat($3, 64), 'application/json', $2) \
+                     RETURNING id",
+                )
+                .bind(repo)
+                .bind(path)
+                .bind(digit)
+                .fetch_one(&pool)
+                .await
+                .expect("seed manifest row");
+                ids.push(id);
+            }
+            sqlx::query(
+                "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
+                 VALUES ('sha256:' || repeat('2', 64), 'sha256:' || repeat('1', 64), $1)",
+            )
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .expect("seed index edge");
+            let _ = reject_artifact(
+                State(state),
+                Extension(tdh::admin_auth(user, "root")),
+                Path((key, ids[0])),
+                Json(RejectArtifactRequest {
+                    reason: "bad layer".to_string(),
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("reject the tag");
+            let mut standing = Vec::new();
+            for id in &ids {
+                standing.push(
+                    crate::services::promotion_policy_service::standing_rejection(&pool, *id)
+                        .await
+                        .expect("standing rejection")
+                        .is_some(),
+                );
+            }
+            let _ = sqlx::query("DELETE FROM promotion_history WHERE source_repo_id = $1")
+                .bind(repo)
+                .execute(&pool)
+                .await;
+            tdh::cleanup(&pool, repo, user).await;
+            assert_eq!(standing, [true, true, true, false, false]);
         }
 
         #[test]

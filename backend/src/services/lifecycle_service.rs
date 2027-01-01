@@ -3,7 +3,8 @@
 //! Manages artifact retention policies per repository with support for:
 //! - max_age_days: delete artifacts older than N days
 //! - max_versions: keep only the last N versions per package
-//! - no_downloads_days: delete artifacts not downloaded in N days
+//! - no_downloads_days: delete artifacts not downloaded in N days (in a
+//!   Remote repository, not pulled through the proxy either, #7673)
 //! - tag_pattern_keep: delete artifacts whose name does NOT match a regex
 //!   pattern (the SQL inverse of `tag_pattern_delete`). Despite the "keep"
 //!   name this is a *deletion* policy, NOT a protection rule: it does not
@@ -19,6 +20,25 @@
 //! - composite: delete artifacts that meet every one of several conditions
 //!   (`conditions[]`, ANDed), with the same `match`, `exclude` and `min_keep`
 //!   keys; see the `conditions` submodule (#2024).
+//!
+//! In a container repository (the OCI formats) `artifacts.name` is
+//! `image:tag`, so an anchored pattern such as `^release-` can only match the
+//! tag on its own. The two tag pattern types therefore look at the tag as
+//! well as at the name (#7651):
+//!
+//! * `tag_pattern_keep` spares an artifact when its tag *or* its name
+//!   matches. This only ever spares more than matching the name alone.
+//! * `tag_pattern_delete` selects an artifact when its tag or its name
+//!   matches, with two exceptions that stop a pattern written for the name
+//!   from selecting more than it did (`DeleteTagMatch`): a pattern that
+//!   contains `:` or `/`, which no tag can contain, is matched against the
+//!   name only; and a pattern with a negation (`(?!`, `(?<!`, `[^`, `\D`,
+//!   ...) must match both. "Everything but" matches almost any bare tag, so
+//!   under "or" `^(?!.*prod)` would delete `prod-app:1.0` for its tag `1.0`.
+//!
+//! The tag is `artifacts.version`, the column `match.version_pattern` reads.
+//! A manifest stored by digest (`image:sha256:...`) has no tag and is matched
+//! by name only, as is every artifact of the other formats.
 //!
 //! Every policy type additionally accepts an optional `config.exclude` block
 //! naming artifacts the sweep must never delete (#2024):
@@ -352,6 +372,62 @@ WHERE a.id = chosen.id
   AND a.is_deleted = false
   AND a.updated_at = chosen.seen
 "#;
+
+/// The tag of one candidate `a` in repository `r`: `artifacts.version` of a
+/// tagged manifest, NULL for a manifest stored by digest and for every row of
+/// a format whose `name` does not embed the version.
+macro_rules! image_tag {
+    () => {
+        "(CASE WHEN r.format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci') \
+         AND a.version NOT LIKE '%:%' THEN a.version END)"
+    };
+}
+
+/// `tag_pattern_keep`: delete what matches neither by name nor by tag (`$2`
+/// is the pattern). A row without a tag is judged by its name.
+const TAG_PATTERN_KEEP_CONDITION: &str =
+    concat!("a.name !~ $2 AND (", image_tag!(), " !~ $2) IS NOT FALSE");
+
+/// How a `tag_pattern_delete` pattern is applied to a tagged image (#7651).
+/// See the module documentation for the reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteTagMatch {
+    /// The pattern names the image (`:` or `/`): match the name only.
+    NameOnly,
+    /// The pattern has a negation: the name and the tag must both match.
+    Both,
+    /// Any other pattern: the name or the tag matches.
+    Either,
+}
+
+impl DeleteTagMatch {
+    pub(crate) fn of(pattern: &str) -> Self {
+        // The colons of `(?:...)` and `[[:alpha:]]` are syntax.
+        let text = pattern
+            .replace("(?:", "(")
+            .replace("[:", "[")
+            .replace(":]", "]");
+        if text.contains([':', '/']) {
+            return Self::NameOnly;
+        }
+        let negations = ["(?!", "(?<!", "[^", r"\D", r"\S", r"\W", r"\Y"];
+        if negations.iter().any(|n| pattern.contains(n)) {
+            Self::Both
+        } else {
+            Self::Either
+        }
+    }
+
+    /// The deletion condition, `$2` being the pattern. A row without a tag is
+    /// judged by its name in every case.
+    fn condition(self) -> &'static str {
+        match self {
+            Self::NameOnly => "a.name ~ $2",
+            Self::Both => concat!("a.name ~ $2 AND (", image_tag!(), " ~ $2) IS NOT FALSE"),
+            Self::Either => concat!("(a.name ~ $2 OR (", image_tag!(), " ~ $2) IS TRUE)"),
+        }
+    }
+}
 
 /// Bind a [`PolicyFilters`] to the four consecutive parameters a
 /// [`policy_filter_predicate!`] expansion expects. Works for both
@@ -720,6 +796,23 @@ pub(crate) fn max_age_sql(scoped: bool, min_keep: bool) -> &'static str {
 /// inside the window and was itself created before it. Shared by the
 /// `no_downloads_days` policy and the `no_downloads_days` condition of a
 /// `composite` policy, so the two cannot drift apart.
+///
+/// In a Remote repository it must also have no `proxy_download_statistics`
+/// row inside the window (#7673): a pull through an OCI Remote is recorded
+/// only there, while the manifest it caches has `artifacts` rows. Two rows
+/// describe one pulled tag, one at the tag's path and one at the digest's, so
+/// the pull is matched by digest, and by path as well because a serve that
+/// was never cached carries no digest. The pull is recorded under the
+/// upstream path, where Docker Hub's `app` is `library/app`. A pull of the
+/// same digest under another image name also counts; both rules can only
+/// keep an artifact longer.
+///
+/// The two probes are `EXISTS` operands of an `OR`, so each runs as an index
+/// lookup per candidate of a Remote repository, on `idx_proxy_dl_stats_checksum`
+/// `(checksum_sha256, downloaded_at)` and `idx_proxy_dl_stats_repo_path`
+/// `(repository_id, path, downloaded_at)`. The digest is cast to `text`
+/// (`artifacts.checksum_sha256` is `CHAR(64)`) to keep the first one usable.
+/// Other repositories pay only the `repo_type` test.
 macro_rules! no_downloads_idle {
     ($alias:literal, $days_parameter:literal) => {
         concat!(
@@ -727,7 +820,19 @@ macro_rules! no_downloads_idle {
             $alias,
             "id\n          AND ds.downloaded_at > NOW() - make_interval(days => ",
             $days_parameter,
-            "::INT)\n    )\n    AND ",
+            "::INT)\n    )\n    AND NOT EXISTS (\n        SELECT 1 FROM repositories pr\n        WHERE pr.id = ",
+            $alias,
+            "repository_id\n          AND pr.repo_type = 'remote'\n          AND (EXISTS (\n              SELECT 1 FROM proxy_download_statistics pd\n              WHERE pd.repository_id = pr.id\n                AND pd.checksum_sha256 = ",
+            $alias,
+            "checksum_sha256::TEXT\n                AND pd.downloaded_at > NOW() - make_interval(days => ",
+            $days_parameter,
+            "::INT)\n          ) OR EXISTS (\n              SELECT 1 FROM proxy_download_statistics pd\n              WHERE pd.repository_id = pr.id\n                AND pd.path IN (",
+            $alias,
+            "path, 'v2/library/' || substr(",
+            $alias,
+            "path, 4))\n                AND pd.downloaded_at > NOW() - make_interval(days => ",
+            $days_parameter,
+            "::INT)\n          ))\n    )\n    AND ",
             $alias,
             "created_at < NOW() - make_interval(days => ",
             $days_parameter,
@@ -2363,11 +2468,12 @@ impl LifecycleService {
     ) -> Result<PolicyExecutionResult> {
         let pattern =
             parse_pattern_field(&policy.config, PolicyType::TagPatternKeep.as_wire_str())?;
-        // Inverse of tag_pattern_delete: soft-delete artifacts that do NOT
-        // match the pattern (operator `!~`). NOTE: this is a deletion pass, not
-        // a protection mark — artifacts matching the pattern survive only this
-        // policy and remain deletable by other lifecycle policies (#1905).
-        Self::execute_tag_pattern(conn, policy, dry_run, &pattern, "!~").await
+        // Soft-delete artifacts that do NOT match the pattern. NOTE: this is a
+        // deletion pass, not a protection mark — artifacts matching the pattern
+        // survive only this policy and remain deletable by other lifecycle
+        // policies (#1905).
+        let condition = TAG_PATTERN_KEEP_CONDITION;
+        Self::execute_tag_pattern(conn, policy, dry_run, &pattern, condition).await
     }
 
     async fn execute_tag_pattern_delete(
@@ -2377,21 +2483,21 @@ impl LifecycleService {
     ) -> Result<PolicyExecutionResult> {
         let pattern =
             parse_pattern_field(&policy.config, PolicyType::TagPatternDelete.as_wire_str())?;
-        // Soft-delete artifacts that DO match the pattern (operator `~`).
-        Self::execute_tag_pattern(conn, policy, dry_run, &pattern, "~").await
+        // Soft-delete artifacts that DO match the pattern.
+        let condition = DeleteTagMatch::of(&pattern).condition();
+        Self::execute_tag_pattern(conn, policy, dry_run, &pattern, condition).await
     }
 
-    /// Shared body for the two regex-pattern policies. `op` is the Postgres
-    /// regex operator: `~` (tag_pattern_delete: remove matches) or `!~`
-    /// (tag_pattern_keep: remove non-matches). The operator is a fixed literal
-    /// chosen by the caller (never user input), so interpolating it into the
-    /// SQL text is safe; the pattern itself is always a bound parameter.
+    /// Shared body for the two regex-pattern policies. `condition` is the
+    /// deletion condition over `a` and `r`: a fixed literal chosen by the
+    /// caller (never user input), so interpolating it into the SQL text is
+    /// safe; the pattern itself is always a bound parameter (`$2`).
     async fn execute_tag_pattern(
         conn: &mut sqlx::PgConnection,
         policy: &LifecyclePolicy,
         dry_run: bool,
         pattern: &str,
-        op: &str,
+        condition: &'static str,
     ) -> Result<PolicyExecutionResult> {
         let repo_filter = policy.repository_id;
         let filters = parse_policy_filters(&policy.config)?;
@@ -2403,9 +2509,10 @@ impl LifecycleService {
             r#"
             SELECT a.id, a.size_bytes, a.updated_at
             FROM artifacts a
+            JOIN repositories r ON r.id = a.repository_id
             WHERE a.is_deleted = false
               AND ($1::UUID IS NULL OR a.repository_id = $1)
-              AND a.name {op} $2
+              AND {condition}
             {select_exclusion}
             "#
         );

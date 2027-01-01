@@ -8343,6 +8343,31 @@ impl ProxyService {
             .unwrap_or(None))
     }
 
+    /// The SHA-256 the sidecar records for the body cached at `path`, without
+    /// reading the body, for a caller that already holds what it needs from
+    /// those bytes. The origin policy applies as it does to the body read, and
+    /// so does the expiry unless `ignore_expiry`. The sidecar comes through the
+    /// in-process metadata LRU (#2301).
+    pub(crate) async fn cached_digest(
+        &self,
+        repo_key: &str,
+        path: &str,
+        ignore_expiry: bool,
+    ) -> Option<String> {
+        self.ensure_origin_policy_allows_for(RemoteRef::Key(repo_key))
+            .await
+            .ok()?;
+        let keys = CacheKeys::derive(&self.cache_scope, repo_key, path).ok()?;
+        let metadata = self.load_cache_metadata(&keys.metadata).await.ok()??;
+        if !ignore_expiry {
+            let mutability = self.effective_mutability_by_key(repo_key, path).await;
+            if Utc::now() > metadata.expires_under(mutability) {
+                return None;
+            }
+        }
+        (!metadata.checksum_sha256.is_empty()).then_some(metadata.checksum_sha256)
+    }
+
     /// Metadata-only freshness check for a proxy-cached artifact.
     ///
     /// Loads only the cache metadata sidecar (small JSON) and verifies that

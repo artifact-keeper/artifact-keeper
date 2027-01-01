@@ -61,6 +61,19 @@ policy is created or updated, each pattern is compiled by PostgreSQL (with a
 - it is longer than 512 bytes, or `exclude.version_patterns` has more than 64
   entries.
 
+In a container repository (`docker`, `podman`, `buildx`, `oras`, `wasm_oci`,
+`helm_oci`) the `pattern` of the two tag pattern types is matched against the
+tag (`release-1.0`) as well as against `image:tag`:
+
+- `tag_pattern_keep` keeps an artifact if either matches;
+- `tag_pattern_delete` deletes an artifact if either matches, except that a
+  pattern containing `:` or `/` is matched against `image:tag` only, and a
+  pattern with a negation (`(?!`, `(?<!`, `[^`, `\D`, `\S`, `\W`, `\Y`) must
+  match both. `^(?!release-)` therefore spares the release tags of every image.
+
+A manifest stored by digest has no tag and is matched by `image:sha256:...`
+only. In all other formats the pattern is matched against the artifact name.
+
 Policies stored before these checks are not changed. On every start the backend
 logs one WARN per stored policy with a pattern PostgreSQL cannot compile or
 that uses `\b` / `\B`. A preview (`POST /api/v1/admin/lifecycle/{id}/preview`)
