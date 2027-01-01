@@ -27,7 +27,7 @@ Each submission replaces the previous entry for its artifact and source. Hard de
 | `observed_cyclonedx` | Operator-supplied binary inventory. Use nested `components` for containment and `metadata.component.bom-ref` with `dependencies[].dependsOn` for dependency paths. A component property named `artifact-keeper:layer-digest` or `aquasecurity:trivy:LayerDigest` with value `sha256:<64 hex digits>` records its image layer. |
 | `declared_cyclonedx` | Declared component graph. A declaration alone cannot establish that the dependency shipped. |
 | `npm_lock` | Resolved `package-lock.json`. Dependency steps preserve runtime, dev, optional and peer relationships. Versions 2 and 3 can record direct dependencies. Version 1 lacks a project root. |
-| `stored_sbom` | Read-only fallback from existing stored SBOM components. Digest is null because the component index cannot prove revision identity. This row can refer to an earlier revision. |
+| `stored_sbom` | Read-only fallback from existing stored SBOM components. The SHA-256 of the CycloneDX metadata component or sole SPDX package described by the document must match the current artifact. A null digest means the inventory lacks a unique hashed subject and may describe an earlier revision. |
 
 A path starts at the implicit artifact root. One step means direct inclusion. Each step names the relationship from the previous step and a node local to this evidence document. Top-level inventory entries alone establish no path. Missing edges, partial inventory, encountered cycles and truncation have independent flags. A lookup without matches does not prove absence.
 

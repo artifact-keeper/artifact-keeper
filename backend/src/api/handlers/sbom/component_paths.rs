@@ -142,8 +142,8 @@ struct ComponentEvidence {
     path: String,
     evidence_id: Uuid,
     indexed_at: DateTime<Utc>,
-    /// Null for existing SBOM rows. Membership is then in the document,
-    /// and cannot establish the digest of the bytes indexed at that time.
+    /// Null for legacy inventories without a unique hashed subject.
+    /// These prove document membership only.
     checksum_sha256: Option<String>,
     source: String,
     operator_supplied: bool,
@@ -181,13 +181,33 @@ pub(super) async fn lookup_component_paths(
     // Resolve locations through the evidence's own artifact AND repository.
     // Apply scope before the page and load graphs only for returned IDs.
     let mut rows: Vec<EvidenceRow> = sqlx::query_as(
-        "WITH candidates AS (
+        r#"WITH candidates AS (
             SELECT e.artifact_id, e.repository_id, e.id AS evidence_id,
                    e.checksum_sha256, e.source, e.indexed_at, NULL::text AS purl, e.id AS row_id
             FROM component_path_evidence e WHERE e.identities @> ARRAY[$1::text]
             UNION ALL
-            SELECT d.artifact_id, d.repository_id, d.id, NULL, 'stored_sbom', d.generated_at, c.purl, c.id
+            -- Bind only the document subject. Legacy SPDX inventories
+            -- describe every package, and package order carries no meaning.
+            SELECT d.artifact_id, d.repository_id, d.id,
+                   LOWER(CASE d.format
+                     WHEN 'cyclonedx' THEN jsonb_path_query_first(d.content,
+                         '$.metadata.component.hashes[*] ? (@.alg == "SHA-256").content')
+                     WHEN 'spdx' THEN CASE WHEN subject.id IS NOT NULL THEN jsonb_path_query_first(d.content,
+                         '$.packages[*] ? (@.SPDXID == $subject).checksums[*] ? (@.algorithm == "SHA256").checksumValue',
+                         jsonb_build_object('subject', subject.id)) END
+                   END #>> '{}'),
+                   'stored_sbom', d.generated_at, c.purl, c.id
             FROM sbom_components c JOIN sbom_documents d ON d.id = c.sbom_id
+            LEFT JOIN LATERAL (
+                SELECT refs->0 AS id
+                FROM jsonb_path_query_array(d.content,
+                    '$.relationships[*] ? (@.spdxElementId == "SPDXRef-DOCUMENT" && @.relationshipType == "DESCRIBES").relatedSpdxElement') refs
+                WHERE jsonb_array_length(refs) = 1 AND jsonb_typeof(refs->0) = 'string'
+                  -- The legacy generator described all dependencies even
+                  -- when its anonymous inventory contained just one.
+                  AND NOT (COALESCE(d.content->>'name', '') = 'artifact-sbom'
+                           AND jsonb_path_exists(d.content, '$.packages[1]') IS FALSE)
+            ) subject ON d.format = 'spdx'
             WHERE c.name = $2 AND c.version = $3
          ), page AS MATERIALIZED (
             SELECT c.*, a.path FROM candidates c
@@ -201,7 +221,7 @@ pub(super) async fn lookup_component_paths(
          )
          SELECT p.*, e.graph FROM page p
          LEFT JOIN component_path_evidence e ON e.id = p.evidence_id AND p.source <> 'stored_sbom'
-         ORDER BY p.artifact_id, p.source, p.row_id"
+         ORDER BY p.artifact_id, p.source, p.row_id"#
     ).bind(key).bind(&query.name).bind(&query.version)
         .bind(scope.as_allowed_repo_ids()).bind(query.repository_id)
         .bind(PAGE_SIZE as i64 + 1).bind(offset).fetch_all(&state.db).await?;
@@ -285,6 +305,88 @@ mod tests {
         let (status, bytes) = tdh::send(app, tdh::get(uri)).await;
         assert_eq!(status, StatusCode::OK, "{bytes:?}");
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn stored_sboms_follow_the_subject_digest_across_overwrites() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let name = format!("dep-{}", Uuid::new_v4());
+        let digest = "a".repeat(64);
+        let other = "b".repeat(64);
+        let id = seed(&fx, "subject", &digest).await;
+        let cdx = json!({
+            "metadata":{"component":{"name":"widget","version":"1.0",
+                "hashes":[{"alg":"SHA-256","content":digest.to_uppercase()}]}},
+            "components":[{"name":name,"hashes":[{"alg":"SHA-256","content":other}]}]
+        });
+        let spdx = json!({
+            "relationships":[{"spdxElementId":"SPDXRef-DOCUMENT",
+                "relationshipType":"DESCRIBES","relatedSpdxElement":"SPDXRef-root"}],
+            "packages":[
+                {"SPDXID":"SPDXRef-dep","name":name,
+                 "checksums":[{"algorithm":"SHA256","checksumValue":other}]},
+                {"SPDXID":"SPDXRef-root","name":"widget","versionInfo":"1.0",
+                 "checksums":[{"algorithm":"SHA256","checksumValue":digest}]}
+            ]
+        });
+        for (format, version, content) in [("cyclonedx", "1.5", cdx), ("spdx", "2.3", spdx)] {
+            sqlx::query(
+                "WITH doc AS (
+                    INSERT INTO sbom_documents
+                        (artifact_id,repository_id,format,format_version,content,content_hash)
+                    VALUES ($1,$2,$3,$4,$5,'test') RETURNING id
+                 )
+                 INSERT INTO sbom_components (sbom_id,name,version)
+                 SELECT id,$6,'1' FROM doc",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .bind(format)
+            .bind(version)
+            .bind(content)
+            .bind(&name)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        }
+        let app = router(&fx, tdh::admin_auth(fx.user_id, &fx.username));
+        let uri = format!("/component-paths?name={name}&version=1");
+        let page = lookup(app.clone(), uri.clone()).await;
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item["checksum_sha256"], digest);
+            assert_eq!(item["operator_supplied"], false);
+        }
+        sqlx::query("UPDATE artifacts SET checksum_sha256=$2 WHERE id=$1")
+            .bind(id)
+            .bind(other)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        assert_eq!(lookup(app.clone(), uri.clone()).await["items"], json!([]));
+
+        // The previous generator described every dependency. A lone
+        // dependency hash must not be interpreted as the artifact hash.
+        let legacy = json!({
+            "name":"artifact-sbom",
+            "relationships":[{"spdxElementId":"SPDXRef-DOCUMENT",
+                "relationshipType":"DESCRIBES","relatedSpdxElement":"SPDXRef-dep"}],
+            "packages":[{"SPDXID":"SPDXRef-dep","name":name,
+                "checksums":[{"algorithm":"SHA256","checksumValue":digest}]}]
+        });
+        sqlx::query("UPDATE sbom_documents SET content=$2 WHERE artifact_id=$1 AND format='spdx'")
+            .bind(id)
+            .bind(legacy)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let legacy = lookup(app, uri).await;
+        assert_eq!(legacy["items"].as_array().unwrap().len(), 1);
+        assert!(legacy["items"][0]["checksum_sha256"].is_null());
+        fx.teardown().await;
     }
 
     #[tokio::test]
