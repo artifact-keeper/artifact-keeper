@@ -605,6 +605,11 @@ mod tests {
              writes, a generic file in an OCI repository; not a publish path",
         ),
         (
+            "remote_delete_tests.rs",
+            "test-only module (handlers/oci_v2): seeds the row an older server \
+             left in a Remote, which no pull writes; not a publish path",
+        ),
+        (
             "trashed_release_identity_tests.rs",
             "test-only module: seeds the deleted row a concurrent transaction \
              commits while a chunked upload waits for the path; not a publish \
