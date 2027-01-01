@@ -67,10 +67,20 @@ impl MetadataCompletenessChecker {
             "pypi" => [metadata_json, nested("pkg_info"), nested("upload_metadata")],
             _ => [metadata_json, None, None],
         };
+        // The stricter reading goes with the npm and PyPI sources. What the
+        // other formats store keeps earning the points it did.
+        let strict = matches!(format, "npm" | "pypi");
         let present = |keys: &[&str]| {
             sources.iter().flatten().any(|source| {
-                keys.iter()
-                    .any(|key| source.get(key).is_some_and(|v| meaningful_field(key, v)))
+                keys.iter().any(|key| {
+                    source.get(key).is_some_and(|v| {
+                        if strict {
+                            meaningful_field(key, v)
+                        } else {
+                            is_non_empty_value(v)
+                        }
+                    })
+                })
             })
         };
         let mut score: i32 = 0;
@@ -96,8 +106,12 @@ impl MetadataCompletenessChecker {
 
         // 2. Description present (20 pts)
         let has_description = sources.iter().flatten().any(|source| {
-            source.get("description").is_some_and(is_non_empty_string)
-                || (format == "pypi" && source.get("summary").is_some_and(is_non_empty_string))
+            let text = |key: &str| {
+                source.get(key).is_some_and(|v| {
+                    is_non_empty_string(v) && !(strict && is_unknown_placeholder(v))
+                })
+            };
+            text("description") || (format == "pypi" && text("summary"))
         });
         if has_description {
             score += POINTS_DESCRIPTION;
@@ -194,24 +208,37 @@ impl MetadataCompletenessChecker {
 /// Returns `true` if `val` is a non-empty JSON string.
 fn is_non_empty_string(val: &Value) -> bool {
     match val {
-        Value::String(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("unknown"),
+        Value::String(s) => !s.trim().is_empty(),
         _ => false,
+    }
+}
+
+/// Packaging tools write `UNKNOWN` for a field the author left out.
+fn is_unknown_placeholder(val: &Value) -> bool {
+    val.as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("unknown"))
+}
+
+/// Returns `true` for a non-blank string, a non-empty array, an object, a
+/// boolean or a number.
+fn is_non_empty_value(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(_) | Value::Bool(_) | Value::Number(_) => true,
     }
 }
 
 /// Do not give credit for empty arrays or malformed, empty author objects.
 fn meaningful_field(field: &str, value: &Value) -> bool {
+    let text = |v: &Value| is_non_empty_string(v) && !is_unknown_placeholder(v);
     let keys: &[&str] = match field {
         "license" | "licenses" => &["type"],
         "author" | "authors" | "maintainer" | "maintainers" => &["name", "email"],
-        _ => return is_non_empty_string(value),
+        _ => return text(value),
     };
-    let meaningful = |v: &Value| {
-        is_non_empty_string(v)
-            || keys
-                .iter()
-                .any(|key| v.get(key).is_some_and(is_non_empty_string))
-    };
+    let meaningful = |v: &Value| text(v) || keys.iter().any(|key| v.get(key).is_some_and(text));
     match value {
         Value::Array(values) => values.iter().any(meaningful),
         _ => meaningful(value),
@@ -294,6 +321,25 @@ mod tests {
                 20
             );
         }
+    }
+
+    /// Only npm and PyPI are read more strictly: a Maven license is an object
+    /// with a name, and it keeps its points.
+    #[test]
+    fn other_formats_keep_their_points_7664() {
+        let doc = json!({
+            "description": "unknown",
+            "licenses": [{"name": "Apache-2.0"}],
+            "author": {"id": "sam"},
+            "url": "https://example.test",
+        });
+        let score = |format: &str| {
+            checker()
+                .check_for_format(format, "demo", Some("1.0"), Some(&doc))
+                .score
+        };
+        assert_eq!(score("maven"), 100);
+        assert_eq!(score("npm"), 35);
     }
 
     #[test]
