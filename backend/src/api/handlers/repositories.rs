@@ -8551,6 +8551,9 @@ pub struct ArtifactVersionResponse {
     /// (`null` when unknown, e.g. anonymous uploads) so the versions UI can
     /// rely on the key being present.
     pub uploaded_by: Option<Uuid>,
+    /// Username of [`uploaded_by`](Self::uploaded_by) (#7717), as on
+    /// [`ArtifactResponse`]. Always serialized; `null` when unknown.
+    pub uploaded_by_username: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -12434,6 +12437,13 @@ pub async fn list_artifact_versions(
         ));
     }
 
+    // #7717: one lookup for all revisions. The gate above is the one of
+    // `get_artifact_metadata`, which already names the uploader.
+    let uploaders: std::collections::HashSet<Uuid> =
+        versions.iter().filter_map(|v| v.uploaded_by).collect();
+    let uploaders: Vec<Uuid> = uploaders.into_iter().collect();
+    let usernames = fetch_uploader_usernames(&state.db, &uploaders).await;
+
     Ok(Json(ArtifactVersionListResponse {
         repository_key: key,
         path,
@@ -12446,6 +12456,7 @@ pub async fn list_artifact_versions(
                 checksum_sha256: v.checksum_sha256.trim().to_string(),
                 content_type: v.content_type,
                 uploaded_by: v.uploaded_by,
+                uploaded_by_username: v.uploaded_by.and_then(|id| usernames.get(&id)).cloned(),
                 created_at: v.created_at,
             })
             .collect(),
@@ -23357,6 +23368,7 @@ mod tests {
             checksum_sha256: "abc123".to_string(),
             content_type: "application/octet-stream".to_string(),
             uploaded_by: Some(uploader),
+            uploaded_by_username: Some("alice".to_string()),
             created_at: chrono::Utc::now(),
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -23376,11 +23388,91 @@ mod tests {
             checksum_sha256: "def456".to_string(),
             content_type: "application/octet-stream".to_string(),
             uploaded_by: None,
+            uploaded_by_username: None,
             created_at: chrono::Utc::now(),
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"uploaded_by\":null"));
         assert!(!json.contains("version_label"));
+    }
+
+    /// #7717: the versions route names each revision's uploader for every
+    /// reader the artifact itself names one to, and for nobody else.
+    #[tokio::test]
+    async fn version_history_names_the_uploader_7717() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        const PATH: &str = "docs/manual.bin";
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'manual', 1, repeat('a', 64), 'application/octet-stream', $2, $3)",
+        )
+        .bind(fx.repo_id)
+        .bind(PATH)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert artifact");
+        for (revision, uploader) in [(1, Some(fx.user_id)), (2, None), (3, Some(fx.user_id))] {
+            sqlx::query(
+                "INSERT INTO artifact_versions (repository_id, path, revision, name, size_bytes, \
+                                                checksum_sha256, content_type, storage_key, \
+                                                uploaded_by) \
+                 VALUES ($1, $2, $3, 'manual', 1, repeat('a', 64), \
+                         'application/octet-stream', $2, $4)",
+            )
+            .bind(fx.repo_id)
+            .bind(PATH)
+            .bind(revision)
+            .bind(uploader)
+            .execute(&fx.pool)
+            .await
+            .expect("insert revision");
+        }
+        let get = |app: axum::Router, route: &str| {
+            let uri = format!("/{}/{route}/{PATH}", fx.repo_key);
+            async move {
+                let (status, body) = tdh::send(app, tdh::get(uri)).await;
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        let by_reader = get(fx.router_with_auth(super::router()), "versions").await;
+        let hidden = get(fx.router_anon(super::router()), "versions").await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let public = get(fx.router_anon(super::router()), "versions").await;
+        let public_artifact = get(fx.router_anon(super::router()), "artifacts").await;
+        fx.teardown().await;
+
+        for (who, (status, json)) in [("reader", &by_reader), ("anonymous", &public)] {
+            assert_eq!(*status, StatusCode::OK, "{who}: {json}");
+            let uploaders: Vec<_> = json["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|i| (&i["uploaded_by"], &i["uploaded_by_username"]))
+                .collect();
+            let id = serde_json::json!(fx.user_id);
+            let name = serde_json::json!(fx.username);
+            let null = serde_json::Value::Null;
+            assert_eq!(
+                uploaders,
+                [(&id, &name), (&null, &null), (&id, &name)],
+                "{who}: {json}"
+            );
+        }
+        assert_eq!(
+            public_artifact.1["uploaded_by_username"],
+            fx.username.as_str(),
+            "the same reader sees the name on the artifact: {}",
+            public_artifact.1
+        );
+        assert!(!hidden.0.is_success(), "a private repository: {}", hidden.0);
+        assert!(!hidden.1.to_string().contains(&fx.username));
     }
 
     #[test]
