@@ -2,11 +2,15 @@
 //!
 //! Given a CVE id (or a single artifact), report **who is exposed**: the
 //! users — or anonymous clients — that downloaded an affected artifact,
-//! plus a bounded per-repository classification of how widely each affected
-//! repository is reachable. Read-only; joins the existing CVE seam
+//! **which** hosted affected artifacts were downloaded (#5494), and a bounded
+//! per-repository classification of how widely each affected repository is
+//! reachable. Read-only; joins the existing CVE seam
 //! (`scan_findings.cve_id` / `scan_findings.artifact_id`) to the per-user
 //! download attribution shipped in #2365 (`download_statistics.user_id` /
-//! `ip_address`).
+//! `ip_address`). Hosted downloads are correlated with the bytes the finding
+//! was recorded on via `artifact_versions` / `artifacts.updated_at`; when the
+//! served bytes cannot be established, the report flags the attribution as
+//! ambiguous rather than claiming a confident match.
 //!
 //! Phase 1 answers "who **downloaded** the vulnerable artifact". Phase 2
 //! (#2386) adds the latent blast radius: the principals who *can read* an
@@ -178,6 +182,10 @@ const MAX_IPS_PER_DOWNLOADER: u32 = 50;
 /// Cap on the `affected_repos` block. `summary.affected_repo_count` remains
 /// the true total even when the list is truncated.
 const MAX_AFFECTED_REPOS: u32 = 200;
+/// Cap on the distinct-username sample per affected artifact (#5494): at most
+/// 20 names, not the full downloader list. The download and downloader counts
+/// stay exact.
+const MAX_DOWNLOADERS_PER_ARTIFACT: u32 = 20;
 /// Fraction of active users (the same population the enumeration draws from —
 /// including admins and service accounts) at/above which a restricted repo's
 /// accessible set is treated as "effectively everyone" — the page body is
@@ -257,20 +265,49 @@ impl BlastRadiusTarget {
 /// target. Deduplication matters: one artifact can carry several
 /// `scan_findings` rows for the same CVE (one per affected component), and a
 /// naive join would multiply every download count by the number of findings.
+/// `checksum_sha256` is the bytes the finding was recorded on (stamped on
+/// `scan_results` by #486/#492), so download attribution can tell the scanned
+/// bytes apart from an earlier or later revision at the same path.
 fn push_affected_artifacts(
     builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     target: &BlastRadiusTarget,
 ) {
-    builder.push("(SELECT DISTINCT artifact_id FROM scan_findings WHERE ");
+    builder.push(
+        "(SELECT DISTINCT sf.artifact_id, LOWER(sr.checksum_sha256) AS checksum_sha256 \
+         FROM scan_findings sf JOIN scan_results sr ON sr.id = sf.scan_result_id WHERE ",
+    );
     match target {
         BlastRadiusTarget::Cve(cve_id) => {
-            builder.push("cve_id = ").push_bind(cve_id.as_str());
+            builder.push("sf.cve_id = ").push_bind(cve_id.as_str());
         }
         BlastRadiusTarget::Artifact(artifact_id) => {
-            builder.push("artifact_id = ").push_bind(*artifact_id);
+            builder.push("sf.artifact_id = ").push_bind(*artifact_id);
         }
     }
     builder.push(") f");
+}
+
+/// The bytes a download was served with, resolved from immutable revision
+/// history when the repository keeps it (`artifact_versions`) and from the
+/// artifact row's last write otherwise. NULL means the served bytes cannot be
+/// established from the stored data, so attribution is ambiguous.
+fn served_checksum_sql() -> &'static str {
+    "COALESCE(LOWER(rev.checksum_sha256), \
+     CASE WHEN d.downloaded_at >= a.updated_at THEN LOWER(a.checksum_sha256) END)"
+}
+
+/// Predicate for downloads that may carry the finding: served bytes matching
+/// the scanned bytes, or unknown served/finding bytes (ambiguous). Downloads
+/// proven to have served different bytes are excluded from hosted counts.
+fn attributable_download_sql() -> String {
+    let served = served_checksum_sql();
+    format!("(f.checksum_sha256 IS NULL OR {served} IS NULL OR {served} = f.checksum_sha256)")
+}
+
+/// Predicate for downloads whose attribution is explicitly ambiguous.
+fn ambiguous_download_sql() -> String {
+    let served = served_checksum_sql();
+    format!("(f.checksum_sha256 IS NULL OR {served} IS NULL)")
 }
 
 /// Append the optional `downloaded_at` window to a query that has already
@@ -288,6 +325,162 @@ fn push_download_window(
     }
 }
 
+/// Append the joins, attribution correlation and filters shared by every
+/// hosted download count in the report (#5494, #7557 review). A user filter
+/// narrows both which artifacts appear and the counts attributed to them.
+fn push_affected_downloads(
+    builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+    repository_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+) {
+    builder.push(
+        " JOIN artifacts a ON a.id = f.artifact_id \
+         JOIN repositories r ON r.id = a.repository_id \
+         JOIN download_statistics d ON d.artifact_id = f.artifact_id \
+         LEFT JOIN LATERAL ( \
+             SELECT v.checksum_sha256 \
+             FROM artifact_versions v \
+             WHERE v.repository_id = a.repository_id AND v.path = a.path \
+               AND v.created_at <= d.downloaded_at \
+             ORDER BY v.revision DESC LIMIT 1 \
+         ) rev ON TRUE \
+         LEFT JOIN users u ON u.id = d.user_id WHERE TRUE",
+    );
+    push_download_window(builder, from, to);
+    if let Some(repository_id) = repository_id {
+        builder
+            .push(" AND a.repository_id = ")
+            .push_bind(repository_id);
+    }
+    if let Some(user_id) = user_id {
+        builder.push(" AND d.user_id = ").push_bind(user_id);
+    }
+    builder.push(" AND ").push(attributable_download_sql());
+}
+
+/// `ORDER BY` for the affected-artifacts page (#5494), validated against a
+/// fixed allowlist so no request text reaches SQL. Direction applies to every
+/// sort expression, not just the last one, and `a.id` is the unique last sort
+/// key, keeping pages disjoint when rows tie (#6794).
+fn affected_artifacts_order(sort_by: Option<&str>, sort_order: Option<&str>) -> Result<String> {
+    let columns: &[&str] = match sort_by {
+        None | Some("repository") => &["r.key", "a.name", "a.version", "a.path"],
+        Some("name") => &["a.name", "a.version", "r.key", "a.path"],
+        Some("downloads") => &["download_count"],
+        Some("last_download") => &["last_download"],
+        Some(other) => {
+            return Err(AppError::Validation(format!(
+                "invalid sort_by '{other}': expected repository, name, downloads or last_download"
+            )));
+        }
+    };
+    let direction = match sort_order {
+        None | Some("asc") => "ASC",
+        Some("desc") => "DESC",
+        Some(other) => {
+            return Err(AppError::Validation(format!(
+                "invalid sort_order '{other}': expected asc or desc"
+            )));
+        }
+    };
+    let mut order = columns
+        .iter()
+        .map(|column| format!("{column} {direction} NULLS LAST"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    order.push_str(&format!(", a.id {direction}"));
+    Ok(order)
+}
+
+/// One page of affected artifacts and the exact total matching the filters
+/// (#5494).
+async fn affected_artifacts_page(
+    db: &sqlx::PgPool,
+    target: &BlastRadiusTarget,
+    query: &BlastRadiusQuery,
+    order: &str,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(Vec<AffectedArtifact>, i64, u32, u32)> {
+    let (offset, limit, page, per_page) =
+        blast_page_bounds(query.artifact_page, query.artifact_per_page);
+
+    let mut count_builder = sqlx::QueryBuilder::new("SELECT COUNT(DISTINCT a.id) FROM ");
+    push_affected_artifacts(&mut count_builder, target);
+    push_affected_downloads(
+        &mut count_builder,
+        from,
+        to,
+        query.repository_id,
+        query.user_id,
+    );
+    let total: i64 = count_builder
+        .build_query_scalar()
+        .fetch_one(db)
+        .await
+        .map_err(db_err)?;
+
+    // One row per affected artifact: the DISTINCT findings CTE prevents
+    // multiple findings for the same CVE from multiplying its downloads.
+    let mut page_builder = sqlx::QueryBuilder::new(format!(
+        "SELECT a.id AS artifact_id, a.repository_id, r.key AS repository_key, \
+         a.name, a.version, a.path, COUNT(*) AS download_count, \
+         COUNT(*) FILTER (WHERE {}) AS ambiguous_download_count, \
+         COUNT(DISTINCT d.user_id) AS downloader_user_count, \
+         bool_or(d.user_id IS NULL) AS anonymous_download_present, \
+         (COALESCE(ARRAY_AGG(DISTINCT u.username) \
+          FILTER (WHERE u.username IS NOT NULL), ARRAY[]::varchar[]))[1:{}] \
+          AS downloader_usernames, \
+         MIN(d.downloaded_at) AS first_download, \
+         MAX(d.downloaded_at) AS last_download FROM ",
+        ambiguous_download_sql(),
+        MAX_DOWNLOADERS_PER_ARTIFACT
+    ));
+    push_affected_artifacts(&mut page_builder, target);
+    push_affected_downloads(
+        &mut page_builder,
+        from,
+        to,
+        query.repository_id,
+        query.user_id,
+    );
+    page_builder
+        .push(" GROUP BY a.id, a.repository_id, r.key, a.name, a.version, a.path ORDER BY ")
+        .push(order)
+        .push(" LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows: Vec<BlastArtifactRow> = page_builder
+        .build_query_as()
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+
+    let items = rows
+        .into_iter()
+        .map(|r| AffectedArtifact {
+            artifact_id: r.artifact_id,
+            repository_id: r.repository_id,
+            repository_key: r.repository_key,
+            name: r.name,
+            version: r.version,
+            path: r.path,
+            download_count: r.download_count,
+            ambiguous_download_count: r.ambiguous_download_count,
+            attribution_ambiguous: r.ambiguous_download_count > 0,
+            downloader_user_count: r.downloader_user_count,
+            anonymous_download_present: r.anonymous_download_present.unwrap_or(false),
+            downloader_usernames: r.downloader_usernames,
+            first_download: r.first_download,
+            last_download: r.last_download,
+        })
+        .collect();
+    Ok((items, total, page, per_page))
+}
+
 /// Query parameters shared by the blast-radius endpoints.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct BlastRadiusQuery {
@@ -299,6 +492,29 @@ pub struct BlastRadiusQuery {
     pub page: Option<u32>,
     /// Downloaders per page (1..=100, default 20).
     pub per_page: Option<u32>,
+    /// Filter `affected_artifacts` (and its total) to one repository (#5494).
+    /// The target-wide `summary`, `affected_repos` and `downloaders` are
+    /// unaffected by this filter.
+    pub repository_id: Option<Uuid>,
+    /// Filter `affected_artifacts` (and its total) to artifacts downloaded by
+    /// this user, counting only that user's downloads for them (#5494). This
+    /// is distinct from sorting by downloader; the target-wide `summary`,
+    /// `affected_repos` and `downloaders` are unaffected.
+    pub user_id: Option<Uuid>,
+    /// Order of `affected_artifacts`: `repository` (default), `name`,
+    /// `downloads` or `last_download` (#5494). There is no `downloader` sort:
+    /// an artifact can have multiple downloaders, so such a sort would need
+    /// aggregation semantics that are not part of this report. Unknown values
+    /// answer 400.
+    pub sort_by: Option<String>,
+    /// `asc` (default) or `desc` for `affected_artifacts` (#5494). Unknown
+    /// values answer 400.
+    pub sort_order: Option<String>,
+    /// 1-based page over the affected-artifacts list (#5494), independent of
+    /// `page` / `per_page` for `downloaders`.
+    pub artifact_page: Option<u32>,
+    /// Affected artifacts per page (1..=100, default 20; #5494).
+    pub artifact_per_page: Option<u32>,
 }
 
 /// Echo of what the blast radius was computed for.
@@ -325,6 +541,9 @@ pub struct BlastRadiusSummary {
     pub distinct_ip_count: i64,
     /// Total download events of affected artifacts in the window.
     pub total_download_count: i64,
+    /// Downloads in `total_download_count` whose served bytes could not be
+    /// confirmed to match the scanned bytes (ambiguous attribution).
+    pub ambiguous_download_count: i64,
 }
 
 /// Internal row shape for the summary aggregate. `bool_or` yields NULL over
@@ -337,6 +556,7 @@ struct SummaryRow {
     anonymous_download_present: Option<bool>,
     distinct_ip_count: i64,
     total_download_count: i64,
+    ambiguous_download_count: i64,
 }
 
 /// One repository containing an affected artifact, with its access exposure.
@@ -377,6 +597,55 @@ pub struct BlastDownloader {
     pub last_download: chrono::DateTime<chrono::Utc>,
     /// Sample of distinct client IPs (bounded; counts stay exact).
     pub ip_addresses: Vec<String>,
+}
+
+/// One affected artifact and its download exposure in the requested window
+/// (#5494): the artifact list the blast-radius report was missing.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AffectedArtifact {
+    pub artifact_id: Uuid,
+    pub repository_id: Uuid,
+    pub repository_key: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub path: String,
+    /// Download events in the window (or of the filtered user) that either
+    /// match the scanned bytes or cannot be ruled out.
+    pub download_count: i64,
+    /// Downloads in `download_count` whose served bytes could not be confirmed
+    /// against the scanned bytes (hosted-only; see `attribution_ambiguous`).
+    pub ambiguous_download_count: i64,
+    /// True when `ambiguous_download_count > 0`: these downloads may have been
+    /// served different bytes than the ones carrying the finding.
+    pub attribution_ambiguous: bool,
+    /// Distinct authenticated users who downloaded it in the window.
+    pub downloader_user_count: i64,
+    /// Whether any download in the window was anonymous.
+    pub anonymous_download_present: bool,
+    /// Sample of at most 20 distinct usernames who downloaded it (bounded;
+    /// counts stay exact). `None` users (anonymous or deleted) are omitted.
+    pub downloader_usernames: Vec<String>,
+    pub first_download: chrono::DateTime<chrono::Utc>,
+    pub last_download: chrono::DateTime<chrono::Utc>,
+}
+
+/// Internal row shape for the affected-artifacts query. `bool_or` yields NULL
+/// over an empty set, exactly as in [`SummaryRow`].
+#[derive(sqlx::FromRow)]
+struct BlastArtifactRow {
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    repository_key: String,
+    name: String,
+    version: Option<String>,
+    path: String,
+    download_count: i64,
+    ambiguous_download_count: i64,
+    downloader_user_count: i64,
+    anonymous_download_present: Option<bool>,
+    downloader_usernames: Vec<String>,
+    first_download: chrono::DateTime<chrono::Utc>,
+    last_download: chrono::DateTime<chrono::Utc>,
 }
 
 /// Coverage token: proxy-cached content WAS searched for this target.
@@ -450,7 +719,10 @@ struct ProxySummaryRow {
 pub struct BlastRadiusResponse {
     pub target: BlastRadiusTargetInfo,
     /// **Hosted content only.** Every field here is artifact-keyed; see
-    /// [`ProxyBlastRadius`] for proxy-cached exposure.
+    /// [`ProxyBlastRadius`] for proxy-cached exposure. `ambiguous_download_count`
+    /// flags downloads whose served bytes cannot be confirmed to match the
+    /// scanned bytes; the same correlation applies to `downloaders` and
+    /// `affected_artifacts`.
     pub summary: BlastRadiusSummary,
     /// Exposure through proxy-cached content (#3397).
     pub proxy_exposure: ProxyBlastRadius,
@@ -464,6 +736,18 @@ pub struct BlastRadiusResponse {
     pub total_downloaders: i64,
     pub page: u32,
     pub per_page: u32,
+    /// Hosted affected artifacts that were downloaded in the window, with
+    /// their per-artifact download attribution (#5494). Proxy-cached content
+    /// has no `artifacts` row and is reported in `proxy_exposure` instead.
+    /// Ordered by `sort_by` / `sort_order`; `repository_id` and `user_id`
+    /// filter this list and `total_affected_artifacts` without changing the
+    /// target-wide `summary`, `affected_repos` or `downloaders`.
+    pub affected_artifacts: Vec<AffectedArtifact>,
+    /// Total affected artifacts matching the filters and window — the
+    /// pagination total for `affected_artifacts`.
+    pub total_affected_artifacts: i64,
+    pub artifact_page: u32,
+    pub artifact_per_page: u32,
 }
 
 fn require_admin(auth: &AuthExtension) -> Result<()> {
@@ -589,23 +873,23 @@ async fn blast_radius_core(
     let (offset, limit, page, per_page) = blast_page_bounds(query.page, query.per_page);
     let from = parse_rfc3339_bound(query.from.as_deref(), "from")?;
     let to = parse_rfc3339_bound(query.to.as_deref(), "to")?;
+    let artifact_order =
+        affected_artifacts_order(query.sort_by.as_deref(), query.sort_order.as_deref())?;
 
     // Aggregate exposure counts over the (deduped artifacts × downloads)
     // join. Single bounded aggregate; acceptable for an admin-only report.
-    let mut summary_builder = sqlx::QueryBuilder::new(
+    let mut summary_builder = sqlx::QueryBuilder::new(format!(
         "SELECT COUNT(DISTINCT f.artifact_id) AS affected_artifact_count, \
          COUNT(DISTINCT a.repository_id) AS affected_repo_count, \
          COUNT(DISTINCT d.user_id) AS downloader_user_count, \
          bool_or(d.user_id IS NULL) AS anonymous_download_present, \
          COUNT(DISTINCT d.ip_address) AS distinct_ip_count, \
-         COUNT(*) AS total_download_count FROM ",
-    );
+         COUNT(*) AS total_download_count, \
+         COUNT(*) FILTER (WHERE {}) AS ambiguous_download_count FROM ",
+        ambiguous_download_sql()
+    ));
     push_affected_artifacts(&mut summary_builder, &target);
-    summary_builder.push(
-        " JOIN download_statistics d ON d.artifact_id = f.artifact_id \
-         JOIN artifacts a ON a.id = f.artifact_id WHERE TRUE",
-    );
-    push_download_window(&mut summary_builder, from, to);
+    push_affected_downloads(&mut summary_builder, from, to, None, None);
     let summary: SummaryRow = summary_builder
         .build_query_as()
         .fetch_one(db)
@@ -617,8 +901,7 @@ async fn blast_radius_core(
     let mut total_builder =
         sqlx::QueryBuilder::new("SELECT COUNT(*) FROM (SELECT DISTINCT d.user_id FROM ");
     push_affected_artifacts(&mut total_builder, &target);
-    total_builder.push(" JOIN download_statistics d ON d.artifact_id = f.artifact_id WHERE TRUE");
-    push_download_window(&mut total_builder, from, to);
+    push_affected_downloads(&mut total_builder, from, to, None, None);
     total_builder.push(") t");
     let total_downloaders: i64 = total_builder
         .build_query_scalar()
@@ -638,11 +921,7 @@ async fn blast_radius_core(
         MAX_IPS_PER_DOWNLOADER
     ));
     push_affected_artifacts(&mut page_builder, &target);
-    page_builder.push(
-        " JOIN download_statistics d ON d.artifact_id = f.artifact_id \
-         LEFT JOIN users u ON u.id = d.user_id WHERE TRUE",
-    );
-    push_download_window(&mut page_builder, from, to);
+    push_affected_downloads(&mut page_builder, from, to, None, None);
     page_builder
         .push(
             " GROUP BY d.user_id, u.username ORDER BY MAX(d.downloaded_at) DESC, d.user_id LIMIT ",
@@ -687,6 +966,8 @@ async fn blast_radius_core(
         .collect();
 
     let proxy_exposure = proxy_blast_radius(db, &target, from, to).await?;
+    let (affected_artifacts, total_affected_artifacts, artifact_page, artifact_per_page) =
+        affected_artifacts_page(db, &target, query, &artifact_order, from, to).await?;
 
     Ok(BlastRadiusResponse {
         target: BlastRadiusTargetInfo {
@@ -700,6 +981,7 @@ async fn blast_radius_core(
             anonymous_download_present: summary.anonymous_download_present.unwrap_or(false),
             distinct_ip_count: summary.distinct_ip_count,
             total_download_count: summary.total_download_count,
+            ambiguous_download_count: summary.ambiguous_download_count,
         },
         proxy_exposure,
         affected_repos,
@@ -707,6 +989,10 @@ async fn blast_radius_core(
         total_downloaders,
         page,
         per_page,
+        affected_artifacts,
+        total_affected_artifacts,
+        artifact_page,
+        artifact_per_page,
     })
 }
 
@@ -1464,6 +1750,7 @@ pub async fn list_cve_findings(
         ProxyBlastRadius,
         AffectedRepo,
         BlastDownloader,
+        AffectedArtifact,
         AccessibleUsersResponse,
         RepoExposure,
         AccessibleUser,
@@ -1491,6 +1778,34 @@ mod tests {
     // -----------------------------------------------------------------------
     // Pure helpers — no DB required.
     // -----------------------------------------------------------------------
+
+    /// Regression for #5494 review: `DESC` must qualify every expression in a
+    /// multi-column `ORDER BY`, not only the one before the `a.id` tie-breaker.
+    #[test]
+    fn affected_artifacts_order_applies_direction_to_every_expression() {
+        let asc = affected_artifacts_order(Some("repository"), None).expect("asc");
+        assert_eq!(
+            asc,
+            "r.key ASC NULLS LAST, a.name ASC NULLS LAST, a.version ASC NULLS LAST, \
+             a.path ASC NULLS LAST, a.id ASC"
+        );
+        let desc = affected_artifacts_order(Some("repository"), Some("desc")).expect("desc");
+        assert_eq!(
+            desc,
+            "r.key DESC NULLS LAST, a.name DESC NULLS LAST, a.version DESC NULLS LAST, \
+             a.path DESC NULLS LAST, a.id DESC"
+        );
+        let name_desc = affected_artifacts_order(Some("name"), Some("desc")).expect("name desc");
+        assert_eq!(
+            name_desc,
+            "a.name DESC NULLS LAST, a.version DESC NULLS LAST, r.key DESC NULLS LAST, \
+             a.path DESC NULLS LAST, a.id DESC"
+        );
+        assert_eq!(
+            affected_artifacts_order(Some("downloads"), Some("desc")).expect("downloads"),
+            "download_count DESC NULLS LAST, a.id DESC"
+        );
+    }
 
     #[tokio::test]
     async fn conda_alias_map_handlers_report_to_unscoped_admins() {
@@ -2147,6 +2462,30 @@ mod tests {
         assert_eq!(resp.affected_repos.len(), 1);
         assert_eq!(resp.affected_repos[0].repository_id, repo_id);
         assert_eq!(resp.affected_repos[0].access_scope, "restricted_roles");
+        // Both downloaded versions are named, with their own attribution.
+        assert_eq!(resp.total_affected_artifacts, 2);
+        assert_eq!(resp.affected_artifacts.len(), 2);
+        assert_eq!(resp.artifact_page, 1);
+        assert_eq!(resp.artifact_per_page, 20);
+        let art_v1 = resp
+            .affected_artifacts
+            .iter()
+            .find(|a| a.artifact_id == v1)
+            .expect("v1 in affected_artifacts");
+        assert_eq!(art_v1.version.as_deref(), Some("1.0.0"));
+        assert_eq!(art_v1.download_count, 3);
+        assert_eq!(art_v1.downloader_user_count, 1);
+        assert!(art_v1.anonymous_download_present);
+        assert_eq!(art_v1.downloader_usernames, vec![name1.clone()]);
+        assert_eq!(art_v1.repository_key, resp.affected_repos[0].repository_key);
+        let art_v2 = resp
+            .affected_artifacts
+            .iter()
+            .find(|a| a.artifact_id == v2)
+            .expect("v2 in affected_artifacts");
+        assert_eq!(art_v2.download_count, 1);
+        assert_eq!(art_v2.downloader_user_count, 1);
+        assert!(!art_v2.anonymous_download_present);
 
         // per_page=1 -> one row per page, total unchanged.
         let paged = blast_radius_core(
@@ -2182,6 +2521,8 @@ mod tests {
         assert_eq!(windowed.summary.total_download_count, 0);
         assert!(!windowed.summary.anonymous_download_present);
         assert_eq!(windowed.affected_repos.len(), 1);
+        assert!(windowed.affected_artifacts.is_empty());
+        assert_eq!(windowed.total_affected_artifacts, 0);
 
         // Artifact scope: only v1's downloads (user1 x2 + anonymous).
         let scoped = blast_radius_core(
@@ -2195,6 +2536,9 @@ mod tests {
         assert_eq!(scoped.summary.affected_artifact_count, 1);
         assert_eq!(scoped.summary.total_download_count, 3);
         assert_eq!(scoped.total_downloaders, 2);
+        assert_eq!(scoped.total_affected_artifacts, 1);
+        assert_eq!(scoped.affected_artifacts.len(), 1);
+        assert_eq!(scoped.affected_artifacts[0].artifact_id, v1);
 
         // Malformed time bound -> validation error.
         let err = blast_radius_core(
@@ -2211,6 +2555,466 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, user1).await;
         tdh::cleanup_user(&pool, user2).await;
+    }
+
+    /// #5494: the blast-radius report must name the affected artifacts that
+    /// were downloaded, filterable by repository / downloading user and
+    /// sortable, rather than only showing repositories and downloaders.
+    /// Driven through the HTTP route so the JSON contract itself is asserted.
+    #[tokio::test]
+    async fn test_blast_radius_report_includes_affected_artifacts_5494_db() {
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-5494-{}", &Uuid::new_v4().to_string()[..8]);
+        let (user1, name1) = tdh::create_user(&pool).await;
+        let (user2, name2) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+
+        let a_v1 = seed_artifact_version(&pool, repo_a, "1.0.0").await;
+        let a_v2 = seed_artifact_version(&pool, repo_a, "2.0.0").await;
+        let b_v1 = seed_artifact_version(&pool, repo_b, "1.0.0").await;
+        let undownloaded = seed_artifact_version(&pool, repo_b, "9.9.9").await;
+        for (repo, art) in [
+            (repo_a, a_v1),
+            (repo_a, a_v2),
+            (repo_b, b_v1),
+            (repo_b, undownloaded),
+        ] {
+            seed_cve_finding(&pool, repo, art, &cve).await;
+        }
+        // a_v1: user1 x2 + anonymous; a_v2: user2; b_v1: user1; 9.9.9: none.
+        seed_download(&pool, a_v1, Some(user1), "203.0.113.40").await;
+        seed_download(&pool, a_v1, Some(user1), "203.0.113.41").await;
+        seed_download(&pool, a_v1, None, "203.0.113.42").await;
+        seed_download(&pool, a_v2, Some(user2), "203.0.113.43").await;
+        seed_download(&pool, b_v1, Some(user1), "203.0.113.44").await;
+
+        let mut admin = tdh::make_auth(user1, &name1);
+        admin.is_admin = true;
+        let app =
+            tdh::router_with_auth_ext(router(), tdh::build_state(pool.clone(), "/tmp"), admin);
+        let fetch = |qs: String| {
+            let app = app.clone();
+            let cve = cve.clone();
+            async move {
+                let (status, body) =
+                    tdh::send(app, tdh::get(format!("/cve/{cve}/blast-radius{qs}"))).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "body: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                serde_json::from_slice::<serde_json::Value>(&body).expect("json body")
+            }
+        };
+
+        let report = fetch(String::new()).await;
+        assert_eq!(report["summary"]["ambiguous_download_count"], 0);
+        assert_eq!(report["summary"]["affected_artifact_count"], 3);
+        assert_eq!(report["total_affected_artifacts"], 3);
+        assert_eq!(report["artifact_page"], 1);
+        assert_eq!(report["artifact_per_page"], 20);
+        let items = report["affected_artifacts"]
+            .as_array()
+            .expect("affected_artifacts array");
+        assert_eq!(items.len(), 3, "only downloaded affected artifacts appear");
+        assert!(
+            !items.iter().any(|i| i["version"] == "9.9.9"),
+            "an affected but undownloaded artifact is not in the downloaded list"
+        );
+        // Default `repository` order is (repository_key, name, version, path).
+        let keys: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i["repository_key"].as_str().unwrap(),
+                    i["version"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        let find = |items: &[serde_json::Value], key: &str, version: &str| {
+            items
+                .iter()
+                .find(|i| i["repository_key"] == key && i["version"] == version)
+                .expect("affected artifact row")
+                .clone()
+        };
+        let row_a1 = find(items, &key_a, "1.0.0");
+        assert_eq!(row_a1["artifact_id"], a_v1.to_string());
+        assert_eq!(row_a1["repository_id"], repo_a.to_string());
+        assert_eq!(row_a1["name"], "blast-radius");
+        assert!(row_a1["path"].as_str().unwrap().contains("1.0.0"));
+        assert_eq!(row_a1["download_count"], 3);
+        assert_eq!(row_a1["ambiguous_download_count"], 0);
+        assert_eq!(row_a1["attribution_ambiguous"], false);
+        assert_eq!(row_a1["downloader_user_count"], 1);
+        assert_eq!(row_a1["anonymous_download_present"], true);
+        assert_eq!(row_a1["downloader_usernames"], serde_json::json!([name1]));
+        assert!(row_a1["first_download"].is_string());
+        assert!(row_a1["last_download"].is_string());
+        assert_eq!(find(items, &key_a, "2.0.0")["download_count"], 1);
+        assert_eq!(
+            find(items, &key_a, "2.0.0")["downloader_usernames"],
+            serde_json::json!([name2])
+        );
+        assert_eq!(find(items, &key_b, "1.0.0")["download_count"], 1);
+
+        // Filter by repository.
+        let by_repo = fetch(format!("?repository_id={repo_a}")).await;
+        assert_eq!(by_repo["total_affected_artifacts"], 2);
+        assert_eq!(by_repo["affected_artifacts"].as_array().unwrap().len(), 2);
+        assert!(by_repo["affected_artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["repository_key"] == key_a));
+        // The target-wide summary, repos and downloaders are unchanged.
+        assert_eq!(by_repo["summary"]["affected_artifact_count"], 3);
+        assert_eq!(by_repo["affected_repos"].as_array().unwrap().len(), 2);
+
+        // Filter by downloading user: only their downloads are attributed.
+        let by_user = fetch(format!("?user_id={user1}")).await;
+        assert_eq!(by_user["total_affected_artifacts"], 2);
+        let user_items = by_user["affected_artifacts"].as_array().unwrap();
+        assert_eq!(find(user_items, &key_a, "1.0.0")["download_count"], 2);
+        assert_eq!(
+            find(user_items, &key_a, "1.0.0")["downloader_user_count"],
+            1
+        );
+        assert_eq!(
+            find(user_items, &key_a, "1.0.0")["anonymous_download_present"],
+            false
+        );
+        assert_eq!(
+            find(user_items, &key_a, "1.0.0")["downloader_usernames"],
+            serde_json::json!([name1])
+        );
+        assert_eq!(find(user_items, &key_b, "1.0.0")["download_count"], 1);
+        assert_eq!(by_user["summary"]["total_download_count"], 5);
+
+        // Both filters combine.
+        let both = fetch(format!("?repository_id={repo_a}&user_id={user1}")).await;
+        assert_eq!(both["total_affected_artifacts"], 1);
+        assert_eq!(both["affected_artifacts"][0]["version"], "1.0.0");
+        assert_eq!(both["affected_artifacts"][0]["download_count"], 2);
+
+        // Sort and paginate the affected-artifacts list independently of
+        // `downloaders` (`page` / `per_page`).
+        let sorted_downloads = fetch("?sort_by=downloads&sort_order=desc".into()).await;
+        let counts: Vec<i64> = sorted_downloads["affected_artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["download_count"].as_i64().unwrap())
+            .collect();
+        assert_eq!(counts, vec![3, 1, 1]);
+        let paged = fetch(
+            "?sort_by=downloads&sort_order=desc&artifact_page=2&artifact_per_page=1&per_page=5"
+                .into(),
+        )
+        .await;
+        assert_eq!(paged["total_affected_artifacts"], 3);
+        assert_eq!(paged["artifact_page"], 2);
+        assert_eq!(paged["artifact_per_page"], 1);
+        assert_eq!(paged["downloaders"].as_array().unwrap().len(), 3);
+        assert_eq!(paged["affected_artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["affected_artifacts"][0]["download_count"], 1);
+
+        // The download window applies to the list, while exposure stays.
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let windowed = fetch(format!("?from={}", urlencoding::encode(&future))).await;
+        assert_eq!(windowed["total_affected_artifacts"], 0);
+        assert!(windowed["affected_artifacts"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(windowed["affected_repos"].as_array().unwrap().len(), 2);
+
+        // Invalid sort values are rejected rather than silently ignored.
+        let (status, _) = tdh::send(
+            app.clone(),
+            tdh::get(format!("/cve/{cve}/blast-radius?sort_by=nope")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = tdh::send(
+            app.clone(),
+            tdh::get(format!("/cve/{cve}/blast-radius?sort_order=up")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The artifact-target endpoint reports the same shape for one artifact.
+        let (status, body) =
+            tdh::send(app, tdh::get(format!("/artifact/{a_v1}/blast-radius"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let single: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(single["total_affected_artifacts"], 1);
+        assert_eq!(
+            single["affected_artifacts"][0]["artifact_id"],
+            a_v1.to_string()
+        );
+        assert_eq!(single["affected_artifacts"][0]["download_count"], 3);
+
+        tdh::cleanup(&pool, repo_a, user1).await;
+        tdh::cleanup(&pool, repo_b, user2).await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// #5494 / #7557 review: a versioned Generic path keeps the artifact row
+    /// id across revisions. A download of clean revision A must not be
+    /// attributed to a CVE found only in revision B when nobody pulled B.
+    #[tokio::test]
+    async fn test_blast_radius_does_not_attribute_a_download_to_a_later_revision_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-5494-REV-{}", &Uuid::new_v4().to_string()[..8]);
+        let (user, _name) = tdh::create_user(&pool).await;
+        let (repo, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await
+            .expect("enable versioning");
+        let path = "versioned/blast.bin";
+        let clean: String = "a".repeat(64);
+        let vulnerable: String = "b".repeat(64);
+
+        let artifact = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, created_at, updated_at) \
+             VALUES ($1, $2, 'blast', '1.0.0', 4, $3, 'application/octet-stream', $2, \
+                     NOW() - INTERVAL '20 seconds', NOW() - INTERVAL '20 seconds') \
+             RETURNING id",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(&clean)
+        .fetch_one(&pool)
+        .await
+        .expect("seed clean revision HEAD");
+        sqlx::query(
+            "INSERT INTO artifact_versions (repository_id, path, revision, name, size_bytes, \
+             checksum_sha256, content_type, storage_key, created_at) \
+             VALUES ($1, $2, 1, 'blast', 4, $3, 'application/octet-stream', $2, \
+                     NOW() - INTERVAL '20 seconds')",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(&clean)
+        .execute(&pool)
+        .await
+        .expect("seed revision 1");
+        seed_download(&pool, artifact, Some(user), "203.0.113.60").await;
+        sqlx::query(
+            "UPDATE download_statistics SET downloaded_at = NOW() - INTERVAL '10 seconds' \
+                     WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .execute(&pool)
+        .await
+        .expect("place download between revisions");
+
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2, updated_at = NOW() WHERE id = $1")
+            .bind(artifact)
+            .bind(&vulnerable)
+            .execute(&pool)
+            .await
+            .expect("replace HEAD with vulnerable revision");
+        sqlx::query(
+            "INSERT INTO artifact_versions (repository_id, path, revision, name, size_bytes, \
+             checksum_sha256, content_type, storage_key, created_at) \
+             VALUES ($1, $2, 2, 'blast', 4, $3, 'application/octet-stream', $2, NOW())",
+        )
+        .bind(repo)
+        .bind(path)
+        .bind(&vulnerable)
+        .execute(&pool)
+        .await
+        .expect("seed revision 2");
+        seed_cve_finding(&pool, repo, artifact, &cve).await;
+
+        let resp = blast_radius_core(
+            &pool,
+            BlastRadiusTarget::Cve(cve.clone()),
+            &BlastRadiusQuery::default(),
+        )
+        .await
+        .expect("cve blast radius");
+        assert_eq!(resp.summary.affected_artifact_count, 0);
+        assert_eq!(resp.summary.total_download_count, 0);
+        assert_eq!(resp.summary.ambiguous_download_count, 0);
+        assert_eq!(resp.total_downloaders, 0);
+        assert_eq!(resp.total_affected_artifacts, 0);
+        assert!(resp.affected_artifacts.is_empty());
+
+        tdh::cleanup_member_repo(&pool, repo, &dir).await;
+        tdh::cleanup_user(&pool, user).await;
+    }
+
+    /// #5494 / #7557 review: without revision history a pre-overwrite download
+    /// cannot be correlated with the bytes carrying the finding. Keep it in the
+    /// over-approximated counts but mark the attribution ambiguous explicitly.
+    #[tokio::test]
+    async fn test_blast_radius_marks_ambiguous_attribution_after_overwrite_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-5494-AMB-{}", &Uuid::new_v4().to_string()[..8]);
+        let (user, _name) = tdh::create_user(&pool).await;
+        let (repo, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let clean: String = "a".repeat(64);
+        let vulnerable: String = "b".repeat(64);
+
+        let artifact = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, created_at, updated_at) \
+             VALUES ($1, 'mutable/blast.bin', 'blast', '1.0.0', 4, $2, \
+                     'application/octet-stream', 'mutable/blast.bin', \
+                     NOW() - INTERVAL '20 seconds', NOW() - INTERVAL '20 seconds') \
+             RETURNING id",
+        )
+        .bind(repo)
+        .bind(&clean)
+        .fetch_one(&pool)
+        .await
+        .expect("seed clean bytes");
+        seed_download(&pool, artifact, Some(user), "203.0.113.61").await;
+        sqlx::query(
+            "UPDATE download_statistics SET downloaded_at = NOW() - INTERVAL '10 seconds' \
+                     WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .execute(&pool)
+        .await
+        .expect("place download before overwrite");
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2, updated_at = NOW() WHERE id = $1")
+            .bind(artifact)
+            .bind(&vulnerable)
+            .execute(&pool)
+            .await
+            .expect("overwrite bytes");
+        seed_cve_finding(&pool, repo, artifact, &cve).await;
+
+        let resp = blast_radius_core(
+            &pool,
+            BlastRadiusTarget::Cve(cve.clone()),
+            &BlastRadiusQuery::default(),
+        )
+        .await
+        .expect("cve blast radius");
+        assert_eq!(resp.summary.total_download_count, 1);
+        assert_eq!(resp.summary.ambiguous_download_count, 1);
+        assert_eq!(resp.total_downloaders, 1);
+        assert_eq!(resp.total_affected_artifacts, 1);
+        let item = &resp.affected_artifacts[0];
+        assert_eq!(item.artifact_id, artifact);
+        assert_eq!(item.download_count, 1);
+        assert_eq!(item.ambiguous_download_count, 1);
+        assert!(item.attribution_ambiguous);
+
+        tdh::cleanup_member_repo(&pool, repo, &dir).await;
+        tdh::cleanup_user(&pool, user).await;
+    }
+
+    /// #5494 review: `sort_order=desc` must reverse multi-column repository
+    /// and name sorts across every key, verified through one-row pages.
+    #[tokio::test]
+    async fn test_blast_radius_affected_artifacts_sort_direction_pages_db() {
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-5494-SORT-{}", &Uuid::new_v4().to_string()[..8]);
+        let (user, name) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+        let art_a = seed_artifact_version(&pool, repo_a, "1.0.0").await;
+        let art_b = seed_artifact_version(&pool, repo_b, "1.0.0").await;
+        // Align name order with repository key order so ASC and DESC both
+        // reverse the full multi-column key; appending DESC to the last column
+        // only would return the same order in both directions.
+        let (first, second) = if key_a < key_b {
+            (art_a, art_b)
+        } else {
+            (art_b, art_a)
+        };
+        sqlx::query("UPDATE artifacts SET name = 'alpha' WHERE id = $1")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .expect("name first artifact");
+        sqlx::query("UPDATE artifacts SET name = 'zulu' WHERE id = $1")
+            .bind(second)
+            .execute(&pool)
+            .await
+            .expect("name second artifact");
+        seed_cve_finding(&pool, repo_a, art_a, &cve).await;
+        seed_cve_finding(&pool, repo_b, art_b, &cve).await;
+        seed_download(&pool, art_a, Some(user), "203.0.113.50").await;
+        seed_download(&pool, art_b, Some(user), "203.0.113.51").await;
+
+        let mut admin = tdh::make_auth(user, &name);
+        admin.is_admin = true;
+        let app =
+            tdh::router_with_auth_ext(router(), tdh::build_state(pool.clone(), "/tmp"), admin);
+
+        for sort_by in ["repository", "name"] {
+            for (sort_order, reverse) in [("asc", false), ("desc", true)] {
+                let mut got = Vec::new();
+                for page in 1..=2 {
+                    let qs = format!(
+                        "?sort_by={sort_by}&sort_order={sort_order}\
+                         &artifact_page={page}&artifact_per_page=1"
+                    );
+                    let (status, body) = tdh::send(
+                        app.clone(),
+                        tdh::get(format!("/cve/{cve}/blast-radius{qs}")),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK);
+                    let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(report["total_affected_artifacts"], 2);
+                    let items = report["affected_artifacts"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    got.push((
+                        items[0]["repository_key"].as_str().unwrap().to_string(),
+                        items[0]["name"].as_str().unwrap().to_string(),
+                    ));
+                }
+                let mut expected = vec![
+                    (
+                        key_a.clone(),
+                        if art_a == first { "alpha" } else { "zulu" }.to_string(),
+                    ),
+                    (
+                        key_b.clone(),
+                        if art_b == first { "alpha" } else { "zulu" }.to_string(),
+                    ),
+                ];
+                expected.sort();
+                if reverse {
+                    expected.reverse();
+                }
+                assert_eq!(got, expected, "{sort_by} {sort_order} across one-row pages");
+            }
+        }
+
+        tdh::cleanup(&pool, repo_a, user).await;
+        tdh::cleanup(&pool, repo_b, user).await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     /// #6794: downloads written by one INSERT share `downloaded_at`, so the
