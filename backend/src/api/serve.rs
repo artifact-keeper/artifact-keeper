@@ -431,6 +431,7 @@ async fn serve_connection<S>(
         phase: Phase::WaitingHead,
         head_scan: HeadScan::default(),
         deadline: None,
+        timer: None,
         closed: false,
     });
 
@@ -593,8 +594,9 @@ enum DeadlineKind {
     KeepAlive,
 }
 
+#[derive(Clone, Copy)]
 struct Deadline {
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    at: tokio::time::Instant,
     kind: DeadlineKind,
 }
 
@@ -615,15 +617,39 @@ struct RequestHeadTracker {
     phase: Phase,
     head_scan: HeadScan,
     deadline: Option<Deadline>,
+    /// The one timer behind `deadline`. Registering a timer for every request
+    /// costs throughput, so it stays registered across requests and is moved
+    /// only when it fires early or a deadline before it is waited for.
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
     closed: bool,
 }
 
 impl RequestHeadTracker {
     fn arm_deadline(&mut self, timeout: Option<Duration>, kind: DeadlineKind) {
         self.deadline = timeout.map(|timeout| Deadline {
-            sleep: Box::pin(tokio::time::sleep(timeout)),
+            at: tokio::time::Instant::now() + timeout,
             kind,
         });
+    }
+
+    /// The kind of the current deadline once it has passed. Otherwise makes
+    /// sure the connection is woken for it.
+    fn deadline_passed(&mut self, cx: &mut Context<'_>) -> Option<DeadlineKind> {
+        let Deadline { at, kind } = self.deadline?;
+        let timer = self
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if timer.deadline() > at {
+            timer.as_mut().reset(at);
+        }
+        while timer.as_mut().poll(cx).is_ready() {
+            if timer.deadline() >= at {
+                return Some(kind);
+            }
+            // Set for an earlier request: move it on to this deadline.
+            timer.as_mut().reset(at);
+        }
+        None
     }
 
     fn start_head(&mut self) {
@@ -677,14 +703,9 @@ impl RequestHeadTracker {
     }
 
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Option<DeadlineKind> {
-        let deadline = self.deadline.as_mut()?;
-        if deadline.sleep.as_mut().poll(cx).is_ready() {
-            let kind = deadline.kind;
-            self.deadline = None;
-            Some(kind)
-        } else {
-            None
-        }
+        let kind = self.deadline_passed(cx)?;
+        self.deadline = None;
+        Some(kind)
     }
 }
 
@@ -790,10 +811,8 @@ impl AsyncWrite for RequestHeadTracker {
             self.sync_phase();
             // hyper may not read again before the deadline, so it has to be
             // polled here to wake the connection.
-            if let Some(deadline) = self.deadline.as_mut() {
-                if deadline.sleep.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
-                }
+            if self.deadline_passed(cx).is_some() {
+                cx.waker().wake_by_ref();
             }
         }
         poll
@@ -1147,6 +1166,58 @@ mod tests {
             .unwrap();
         let second = read_response(&mut stream).await;
         assert!(second.starts_with("HTTP/1.1 200"), "got {second}");
+        token.cancel();
+    }
+
+    /// The timer registered after the first request also serves the later
+    /// ones: the idle time runs from the last response, not from the first.
+    #[tokio::test]
+    async fn the_idle_time_runs_from_the_last_response_7509() {
+        let keep_alive = TIMEOUT * 4;
+        let (addr, token) = start_with(Some(TIMEOUT), Some(keep_alive)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        for request in 0..4 {
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let response = read_response(&mut stream).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "{request}: {response}"
+            );
+            if request < 3 {
+                tokio::time::sleep(keep_alive / 2).await;
+            }
+        }
+        let (elapsed, _) = time_until_closed(&mut stream)
+            .await
+            .expect("closed once idle");
+        assert!(elapsed >= keep_alive * 3 / 4, "closed early: {elapsed:?}");
+        token.cancel();
+    }
+
+    /// A half-sent head on a reused connection gets the header timeout,
+    /// although the timer is already registered for the longer idle time.
+    #[tokio::test]
+    async fn a_half_sent_second_request_is_closed_within_the_header_timeout_7509() {
+        let (addr, token) = start_with(Some(TIMEOUT), Some(Duration::from_secs(300))).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let first = read_response(&mut stream).await;
+        assert!(first.starts_with("HTTP/1.1 200"), "got {first}");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+            .await
+            .unwrap();
+        let (elapsed, _) = time_until_closed(&mut stream)
+            .await
+            .expect("a half-sent second head must be closed by the server");
+        assert!(elapsed >= TIMEOUT / 2, "closed too early: {elapsed:?}");
         token.cancel();
     }
 
