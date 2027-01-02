@@ -40,8 +40,8 @@ use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::services::auth_config_service::{
-    encryption_key, plan_provider_reconcile, AuthConfigService, CreateLdapConfigRequest,
-    LdapConfigRow, ReconcileAction,
+    encryption_key, optional_text, plan_provider_reconcile, AuthConfigService,
+    CreateLdapConfigRequest, LdapConfigRow, ReconcileAction,
 };
 use crate::services::encryption::encrypt_credentials;
 
@@ -466,7 +466,8 @@ pub fn warn_discarded_fields(provider_name: &str, discarded: &[DiscardedField]) 
 }
 
 /// The env-derivable fields an admin-API update changes (#3904): each one
-/// present in the request with a value different from the stored one. The
+/// present in the request with a value different from the stored one. Empty
+/// text clears a nullable field, so it is a change only if one is stored. The
 /// bind password cannot be compared (stored encrypted), so sending one counts
 /// as a change.
 pub fn admin_changed_fields(
@@ -477,7 +478,7 @@ pub fn admin_changed_fields(
         new.as_ref().is_some_and(|n| n != old)
     }
     fn differs_opt(new: &Option<String>, old: &Option<String>) -> bool {
-        new.as_ref().is_some_and(|n| Some(n) != old.as_ref())
+        new.is_some() && optional_text(new.clone()) != *old
     }
     let changed = [
         ("server_url", differs(&req.server_url, &current.server_url)),
@@ -1305,6 +1306,19 @@ mod tests {
         assert_eq!(
             admin_changed_fields(&current, &req),
             owned(&["bind_password", "group_filter", "use_starttls"])
+        );
+    }
+
+    #[test]
+    fn test_admin_changed_fields_counts_empty_text_as_a_clear() {
+        let mut current = row();
+        current.group_filter = Some("(member={0})".into());
+        let mut req = empty_update();
+        req.group_filter = Some(String::new());
+        req.group_base_dn = Some(String::new()); // nothing stored to clear
+        assert_eq!(
+            admin_changed_fields(&current, &req),
+            owned(&["group_filter"])
         );
     }
 
