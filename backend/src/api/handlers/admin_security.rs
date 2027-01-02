@@ -321,14 +321,15 @@ fn push_affected_artifacts_downloads(
 }
 
 /// `ORDER BY` for the affected-artifacts page (#5494), validated against a
-/// fixed allowlist so no request text reaches SQL. `a.id` is the unique last
-/// sort key, keeping pages disjoint when rows tie (#6794).
+/// fixed allowlist so no request text reaches SQL. Direction applies to every
+/// sort expression, not just the last one, and `a.id` is the unique last sort
+/// key, keeping pages disjoint when rows tie (#6794).
 fn affected_artifacts_order(sort_by: Option<&str>, sort_order: Option<&str>) -> Result<String> {
-    let column = match sort_by {
-        None | Some("repository") => "r.key, a.name, a.version, a.path",
-        Some("name") => "a.name, a.version, r.key, a.path",
-        Some("downloads") => "download_count",
-        Some("last_download") => "last_download",
+    let columns: &[&str] = match sort_by {
+        None | Some("repository") => &["r.key", "a.name", "a.version", "a.path"],
+        Some("name") => &["a.name", "a.version", "r.key", "a.path"],
+        Some("downloads") => &["download_count"],
+        Some("last_download") => &["last_download"],
         Some(other) => {
             return Err(AppError::Validation(format!(
                 "invalid sort_by '{other}': expected repository, name, downloads or last_download"
@@ -344,7 +345,13 @@ fn affected_artifacts_order(sort_by: Option<&str>, sort_order: Option<&str>) -> 
             )));
         }
     };
-    Ok(format!("{column} {direction} NULLS LAST, a.id {direction}"))
+    let mut order = columns
+        .iter()
+        .map(|column| format!("{column} {direction} NULLS LAST"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    order.push_str(&format!(", a.id {direction}"));
+    Ok(order)
 }
 
 /// One page of affected artifacts and the exact total matching the filters
@@ -1708,6 +1715,34 @@ mod tests {
     // Pure helpers — no DB required.
     // -----------------------------------------------------------------------
 
+    /// Regression for #5494 review: `DESC` must qualify every expression in a
+    /// multi-column `ORDER BY`, not only the one before the `a.id` tie-breaker.
+    #[test]
+    fn affected_artifacts_order_applies_direction_to_every_expression() {
+        let asc = affected_artifacts_order(Some("repository"), None).expect("asc");
+        assert_eq!(
+            asc,
+            "r.key ASC NULLS LAST, a.name ASC NULLS LAST, a.version ASC NULLS LAST, \
+             a.path ASC NULLS LAST, a.id ASC"
+        );
+        let desc = affected_artifacts_order(Some("repository"), Some("desc")).expect("desc");
+        assert_eq!(
+            desc,
+            "r.key DESC NULLS LAST, a.name DESC NULLS LAST, a.version DESC NULLS LAST, \
+             a.path DESC NULLS LAST, a.id DESC"
+        );
+        let name_desc = affected_artifacts_order(Some("name"), Some("desc")).expect("name desc");
+        assert_eq!(
+            name_desc,
+            "a.name DESC NULLS LAST, a.version DESC NULLS LAST, r.key DESC NULLS LAST, \
+             a.path DESC NULLS LAST, a.id DESC"
+        );
+        assert_eq!(
+            affected_artifacts_order(Some("downloads"), Some("desc")).expect("downloads"),
+            "download_count DESC NULLS LAST, a.id DESC"
+        );
+    }
+
     #[tokio::test]
     async fn conda_alias_map_handlers_report_to_unscoped_admins() {
         let _guard = crate::services::conda_identity::runtime_test_lock()
@@ -2664,6 +2699,96 @@ mod tests {
 
         tdh::cleanup(&pool, repo_a, user1).await;
         tdh::cleanup(&pool, repo_b, user2).await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// #5494 review: `sort_order=desc` must reverse multi-column repository
+    /// and name sorts across every key, verified through one-row pages.
+    #[tokio::test]
+    async fn test_blast_radius_affected_artifacts_sort_direction_pages_db() {
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-5494-SORT-{}", &Uuid::new_v4().to_string()[..8]);
+        let (user, name) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+        let art_a = seed_artifact_version(&pool, repo_a, "1.0.0").await;
+        let art_b = seed_artifact_version(&pool, repo_b, "1.0.0").await;
+        // Align name order with repository key order so ASC and DESC both
+        // reverse the full multi-column key; appending DESC to the last column
+        // only would return the same order in both directions.
+        let (first, second) = if key_a < key_b {
+            (art_a, art_b)
+        } else {
+            (art_b, art_a)
+        };
+        sqlx::query("UPDATE artifacts SET name = 'alpha' WHERE id = $1")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .expect("name first artifact");
+        sqlx::query("UPDATE artifacts SET name = 'zulu' WHERE id = $1")
+            .bind(second)
+            .execute(&pool)
+            .await
+            .expect("name second artifact");
+        seed_cve_finding(&pool, repo_a, art_a, &cve).await;
+        seed_cve_finding(&pool, repo_b, art_b, &cve).await;
+        seed_download(&pool, art_a, Some(user), "203.0.113.50").await;
+        seed_download(&pool, art_b, Some(user), "203.0.113.51").await;
+
+        let mut admin = tdh::make_auth(user, &name);
+        admin.is_admin = true;
+        let app =
+            tdh::router_with_auth_ext(router(), tdh::build_state(pool.clone(), "/tmp"), admin);
+
+        for sort_by in ["repository", "name"] {
+            for (sort_order, reverse) in [("asc", false), ("desc", true)] {
+                let mut got = Vec::new();
+                for page in 1..=2 {
+                    let qs = format!(
+                        "?sort_by={sort_by}&sort_order={sort_order}\
+                         &artifact_page={page}&artifact_per_page=1"
+                    );
+                    let (status, body) = tdh::send(
+                        app.clone(),
+                        tdh::get(format!("/cve/{cve}/blast-radius{qs}")),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK);
+                    let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(report["total_affected_artifacts"], 2);
+                    let items = report["affected_artifacts"].as_array().unwrap();
+                    assert_eq!(items.len(), 1);
+                    got.push((
+                        items[0]["repository_key"].as_str().unwrap().to_string(),
+                        items[0]["name"].as_str().unwrap().to_string(),
+                    ));
+                }
+                let mut expected = vec![
+                    (
+                        key_a.clone(),
+                        if art_a == first { "alpha" } else { "zulu" }.to_string(),
+                    ),
+                    (
+                        key_b.clone(),
+                        if art_b == first { "alpha" } else { "zulu" }.to_string(),
+                    ),
+                ];
+                expected.sort();
+                if reverse {
+                    expected.reverse();
+                }
+                assert_eq!(got, expected, "{sort_by} {sort_order} across one-row pages");
+            }
+        }
+
+        tdh::cleanup(&pool, repo_a, user).await;
+        tdh::cleanup(&pool, repo_b, user).await;
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
     }
