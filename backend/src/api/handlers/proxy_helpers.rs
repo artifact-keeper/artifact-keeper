@@ -6518,7 +6518,7 @@ pub struct VirtualMetadata<T> {
 /// the members; the strict 502 naming each member and its cause when a
 /// member's document did not parse and the virtual did not opt in; or the
 /// retryable 503 when nothing `contributed` and a member was unavailable.
-async fn apply_virtual_member_failures(
+pub(crate) async fn apply_virtual_member_failures(
     db: &PgPool,
     virtual_repo_id: Uuid,
     format: &str,
