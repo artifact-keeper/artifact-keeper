@@ -246,6 +246,7 @@ route GET /api/v1/admin/security/conda-alias-map admin
 route POST /api/v1/admin/security/conda-alias-map/reload admin
 route GET /api/v1/admin/security/cve/:cve_id/accessible-users admin
 route GET /api/v1/admin/security/cve/:cve_id/blast-radius admin
+route GET /api/v1/admin/security/cve/:cve_id/observations admin
 route GET /api/v1/admin/security/findings admin
 route GET /api/v1/admin/security/scan-queue admin
 route GET /api/v1/admin/security/vuln-db admin
