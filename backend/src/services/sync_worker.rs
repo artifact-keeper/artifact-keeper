@@ -11937,6 +11937,9 @@ mod tests {
         .execute(&f.pool)
         .await
         .expect("manifest artifact");
+        // One transaction, as a push records them: between two statements the
+        // blob GC of a parallel test prunes the refs of an untagged manifest.
+        let mut tx = f.pool.begin().await.expect("begin oci refs");
         for (sql, a, b) in [
             (
                 "INSERT INTO manifest_blob_refs (repository_id, manifest_digest, blob_digest, kind) \
@@ -11962,10 +11965,11 @@ mod tests {
                 .bind(f.repo_id)
                 .bind(a)
                 .bind(b)
-                .execute(&f.pool)
+                .execute(&mut *tx)
                 .await
                 .expect("oci refs");
         }
+        tx.commit().await.expect("commit oci refs");
         image
     }
 
