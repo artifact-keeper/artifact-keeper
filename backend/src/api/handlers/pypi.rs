@@ -2675,7 +2675,8 @@ async fn metadata_gate_for_cached_file(
             // No usable verdict: the distribution's own scan gate decides,
             // on the cached bytes, fresh or stale (#6444).
             let body =
-                read_cached_distribution(proxy, repo_key, &cache_path, filename, &cached).await?;
+                read_cached_distribution(state, proxy, repo_key, &cache_path, filename, &cached)
+                    .await?;
             metadata_gate_on_cached_bytes(
                 state,
                 proxy,
@@ -2699,7 +2700,9 @@ async fn metadata_gate_for_cached_file(
     }
     let body = match passes {
         Some(body) => body,
-        None => read_cached_distribution(proxy, repo_key, &cache_path, filename, &cached).await?,
+        None => {
+            read_cached_distribution(state, proxy, repo_key, &cache_path, filename, &cached).await?
+        }
     };
     let metadata = metadata_from_cached_distribution(filename, body).await?;
     // Served only where the index the client resolved from advertises exactly
@@ -2855,6 +2858,7 @@ fn core_metadata_sha256_in_simple_index(body: &[u8], filename: &str) -> Option<S
 /// distribution gets under fail-closed, and the sidecar's size is checked
 /// before anything is read.
 async fn read_cached_distribution(
+    state: &SharedState,
     proxy: &crate::services::proxy_service::ProxyService,
     repo_key: &str,
     cache_path: &str,
@@ -2868,11 +2872,13 @@ async fn read_cached_distribution(
     if size > CAP {
         return Err(proxy_helpers::scan_pending_locked_response(filename));
     }
-    let body = proxy
-        .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
-        .await
-        .map_err(|e| metadata_gate_unavailable(WHAT, &e))?
-        .ok_or_else(|| metadata_gate_unavailable(WHAT, &"its body could not be read"))?;
+    let body = crate::services::proxy_service::with_large_bodies_on_disk(
+        &state.config.scan_workspace_path,
+        proxy.get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path),
+    )
+    .await
+    .map_err(|e| metadata_gate_unavailable(WHAT, &e))?
+    .ok_or_else(|| metadata_gate_unavailable(WHAT, &"its body could not be read"))?;
     if body.content.len() > CAP {
         return Err(proxy_helpers::scan_pending_locked_response(filename));
     }
@@ -26630,6 +26636,59 @@ mod tests {
         .execute(pool)
         .await
         .expect("scan config");
+    }
+
+    /// #7495: the metadata gate holds a large cached distribution on disk, here
+    /// from a cache that hands out streams, not files.
+    #[tokio::test]
+    async fn test_large_cached_distribution_is_held_on_disk_7495() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let (proxy, backend) = tdh::build_scoped_presign_proxy(
+            fx.pool.clone(),
+            crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        );
+        let dir = fx.storage_dir.to_str().unwrap();
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), dir, proxy.clone());
+        let (path, file) = ("simple/big/big-1.0.whl", "big-1.0.whl");
+        let wheel = Bytes::from(vec![b'w'; 9 * 1024 * 1024]);
+        let now = chrono::Utc::now();
+        let sidecar = crate::services::proxy_service::CacheMetadata {
+            cached_at: now,
+            upstream_etag: None,
+            storage_etag: None,
+            last_modified: None,
+            negative_cached_until: None,
+            quarantine_until: None,
+            expires_at: now + chrono::Duration::hours(1),
+            content_type: None,
+            content_encoding: None,
+            upstream_commit_sha: None,
+            size_bytes: wheel.len() as i64,
+            checksum_sha256: proxy_helpers::sha256_hex(&wheel),
+        };
+        let prefix = format!("proxy-cache/{}/{path}", fx.repo_key);
+        let json = Bytes::from(serde_json::to_vec(&sidecar).unwrap());
+        {
+            let mut objects = backend.objects.lock().unwrap();
+            objects.insert(format!("{prefix}/__content__"), wheel.clone());
+            objects.insert(format!("{prefix}/__cache_meta__.json"), json);
+        }
+        let body =
+            super::read_cached_distribution(&state, &proxy, &fx.repo_key, path, file, &sidecar)
+                .await
+                .map(|body| body.content)
+                .map_err(|refused| refused.status());
+        fx.teardown().await;
+        let body = body.expect("the cached wheel");
+        assert!(body == wheel, "bytes differ");
+        assert!(crate::services::proxy_service::is_held_on_disk(
+            &body,
+            &std::env::temp_dir()
+        ));
     }
 
     /// #6439: through a virtual whose stricter-of-two policy scans (#3023)

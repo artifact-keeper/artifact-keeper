@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::{Read, Seek, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +45,11 @@ use crate::services::proxy_scan_service::{
     decide_cache_scan_gate, CacheScanGate, StoredProxyVerdict,
 };
 use crate::services::quarantine_service;
+use crate::services::quota::disk;
+use crate::services::scanner_service::{
+    max_concurrent_scan_extractions, max_scan_extracted_bytes, PROXY_SCAN_MAX_BYTES,
+    SCAN_MMAP_THRESHOLD_BYTES,
+};
 use crate::services::storage_service::StorageService;
 use crate::services::upstream_fetch_audit::{
     UpstreamAuditTarget, UpstreamCaller, UpstreamFetchAuditMode,
@@ -1085,6 +1091,285 @@ impl UpstreamByteMeter {
     pub(crate) async fn scope<F: Future>(meter: Self, future: F) -> F::Output {
         UPSTREAM_BYTE_METER.scope(meter, future).await
     }
+}
+
+tokio::task_local! {
+    /// Where the fetch in scope keeps a large body: see
+    /// [`with_large_bodies_on_disk`].
+    static LARGE_BODY_DIR: std::path::PathBuf;
+}
+
+/// Run `fetch` with every body it buffers past [`SCAN_MMAP_THRESHOLD_BYTES`]
+/// held in a file under `dir` instead of in memory (#7495). For the scan gate,
+/// which holds a whole file until its verdict: the kernel can take back the
+/// pages of a mapped file, not those of the heap.
+pub(crate) async fn with_large_bodies_on_disk<F: Future>(dir: &str, fetch: F) -> F::Output {
+    LARGE_BODY_DIR.scope(dir.into(), fetch).await
+}
+
+/// How much of a large body is written to disk at a time.
+const SPILL_WRITE_BYTES: usize = 1024 * 1024;
+
+/// A body being read. With a `dir`, one over the threshold moves to a file
+/// there, which has no name, so a killed process leaves nothing behind. A
+/// directory that cannot be written or runs out of room is not an error: the
+/// body ends up in memory.
+#[derive(Default)]
+struct BodyBuffer {
+    dir: Option<std::path::PathBuf>,
+    /// How large the body will be, or may be, to claim its room on disk.
+    size: u64,
+    file: Option<(std::fs::File, WorkspaceRoom)>,
+    /// How much of the body is in `file`. What follows it is in `buf`.
+    written: usize,
+    buf: Vec<u8>,
+}
+
+impl BodyBuffer {
+    fn len(&self) -> usize {
+        self.written + self.buf.len()
+    }
+
+    async fn push(&mut self, chunk: &[u8]) -> Result<()> {
+        self.buf.extend_from_slice(chunk);
+        let keep = match self.file {
+            Some(_) => SPILL_WRITE_BYTES,
+            None => SCAN_MMAP_THRESHOLD_BYTES as usize,
+        };
+        if self.dir.is_some() && self.buf.len() > keep {
+            self.spill().await?;
+        }
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<Bytes> {
+        if self.file.is_none() {
+            return Ok(Bytes::from(self.buf));
+        }
+        tokio::task::spawn_blocking(move || self.into_mapped())
+            .await
+            .map_err(|e| AppError::Internal(format!("scan workspace write failed: {e}")))?
+            .map_err(|e| AppError::Storage(format!("scan workspace read failed: {e}")))
+    }
+
+    /// The body mapped from its file, or read back to memory if that fails.
+    fn into_mapped(mut self) -> std::io::Result<Bytes> {
+        let mapped = self.write().and_then(|()| {
+            let file = self.file.as_ref().map(|(file, _)| map_unnamed(file));
+            file.transpose()
+        });
+        match mapped {
+            Ok(Some(body)) => return Ok(body),
+            Ok(None) => {}
+            Err(e) => {
+                warn_kept_in_memory(&e);
+                self.read_back()?;
+            }
+        }
+        Ok(Bytes::from(self.buf))
+    }
+
+    /// Move `buf` to the file, or everything back to memory if that fails.
+    async fn spill(&mut self) -> Result<()> {
+        let mut body = std::mem::take(self);
+        *self = tokio::task::spawn_blocking(move || {
+            if let Err(e) = body.write() {
+                warn_kept_in_memory(&e);
+                body.read_back()?;
+            }
+            Ok(body)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("scan workspace write failed: {e}")))?
+        .map_err(|e: std::io::Error| {
+            AppError::Storage(format!("scan workspace read failed: {e}"))
+        })?;
+        Ok(())
+    }
+
+    fn write(&mut self) -> std::io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let (file, room) = match &mut self.file {
+            Some(file) => file,
+            None => {
+                let file = unnamed_file(dir)?;
+                let room = WorkspaceRoom::claim(|| disk::measure(dir), self.size)?;
+                self.file.insert((file, room))
+            }
+        };
+        file.write_all(&self.buf)?;
+        room.filled(self.buf.len() as u64);
+        self.written += self.buf.len();
+        self.buf.clear();
+        self.buf.shrink_to(SPILL_WRITE_BYTES);
+        Ok(())
+    }
+
+    fn read_back(&mut self) -> std::io::Result<()> {
+        self.dir = None;
+        if let Some((mut file, _)) = self.file.take() {
+            let mut all = vec![0; self.written];
+            file.rewind()?;
+            file.read_exact(&mut all)?;
+            all.append(&mut self.buf);
+            self.buf = all;
+            self.written = 0;
+        }
+        Ok(())
+    }
+}
+
+fn warn_kept_in_memory(error: &std::io::Error) {
+    tracing::warn!(
+        error = %error,
+        "scan workspace cannot take a large proxied file; keeping it in memory"
+    );
+}
+
+fn unnamed_file(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    tempfile::tempfile_in(dir)
+}
+
+/// Map a file from [`unnamed_file`] that is written in full.
+fn map_unnamed(file: &std::fs::File) -> std::io::Result<Bytes> {
+    // SAFETY: the file has no name and the caller holds its only handle, so
+    // nothing can write to it or truncate it while it is mapped.
+    Ok(Bytes::from_owner(unsafe { memmap2::Mmap::map(file) }?))
+}
+
+/// What files on their way to the scan workspace have claimed and not written.
+static CLAIMED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// Room for one file on the scan workspace's volume, claimed once for all of
+/// it. Files that each asked for more as they grew would run out together, and
+/// all go back to memory. Holds what the file has not written yet; the rest
+/// shows in the volume's own numbers.
+struct WorkspaceRoom(u64);
+
+impl WorkspaceRoom {
+    fn claim(
+        measure: impl FnOnce() -> std::io::Result<disk::DiskReading>,
+        len: u64,
+    ) -> std::io::Result<Self> {
+        let mut claimed = Self::claimed();
+        // Measured with the claims locked: a write in between is then counted
+        // twice, not missed.
+        if !leaves_room_for_scans(measure(), claimed.saturating_add(len)) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        *claimed += len;
+        Ok(Self(len))
+    }
+
+    fn filled(&mut self, len: u64) {
+        let len = len.min(self.0);
+        self.0 -= len;
+        *Self::claimed() -= len;
+    }
+
+    fn claimed() -> std::sync::MutexGuard<'static, u64> {
+        CLAIMED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for WorkspaceRoom {
+    fn drop(&mut self) {
+        self.filled(self.0);
+    }
+}
+
+/// Whether `len` more bytes on the scan workspace's volume leave room for the
+/// scans that may unpack there at once, or half of the volume where that is
+/// less. A volume that cannot be measured counts as having room.
+fn leaves_room_for_scans(volume: std::io::Result<disk::DiskReading>, len: u64) -> bool {
+    let Ok(volume) = volume else { return true };
+    let scans = max_scan_extracted_bytes().saturating_mul(max_concurrent_scan_extractions() as u64);
+    let kept = scans.min(volume.total_bytes / 2);
+    volume.free_bytes >= kept.saturating_add(len)
+}
+
+/// Whether `body` is mapped from a file, for tests. Where that cannot be told,
+/// off Linux or on a volume too full for it, whether it is large enough to be.
+#[cfg(test)]
+pub(crate) fn is_held_on_disk(body: &Bytes, dir: &std::path::Path) -> bool {
+    let len = body.len() as u64;
+    let maps = std::fs::read_to_string("/proc/self/maps");
+    let (Ok(maps), true) = (maps, leaves_room_for_scans(disk::measure(dir), 2 * len)) else {
+        return len > SCAN_MMAP_THRESHOLD_BYTES;
+    };
+    let at = body.as_ptr() as usize;
+    maps.lines().any(|line| {
+        let (start, rest) = line.split_once('-').unwrap();
+        let (end, _) = rest.split_once(' ').unwrap();
+        let address = |hex| usize::from_str_radix(hex, 16).unwrap();
+        (address(start)..address(end)).contains(&at) && line.ends_with("(deleted)")
+    })
+}
+
+/// Read `stream`, of `size` bytes, to its end, a large body into a file under
+/// `dir`.
+pub(crate) async fn buffer_stream(
+    mut stream: BoxStream<'static, Result<Bytes>>,
+    size: u64,
+    dir: std::path::PathBuf,
+) -> Result<Bytes> {
+    let mut body = BodyBuffer {
+        dir: Some(dir),
+        size,
+        ..Default::default()
+    };
+    while let Some(chunk) = stream.next().await {
+        body.push(&chunk?).await?;
+    }
+    body.finish().await
+}
+
+/// The cached body at `key`, held where the scope says. `size` is what its
+/// sidecar records; a backend that keeps files has the file's own.
+async fn read_cached_body(storage: &StorageService, key: &str, size: Option<i64>) -> Result<Bytes> {
+    let Ok(dir) = LARGE_BODY_DIR.try_with(Clone::clone) else {
+        return storage.get(key).await;
+    };
+    let Some(file) = storage.open_file(key).await? else {
+        let size = size.and_then(|size| u64::try_from(size).ok());
+        let size = size.unwrap_or(PROXY_SCAN_MAX_BYTES as u64);
+        return buffer_stream(storage.get_stream(key).await?, size, dir).await;
+    };
+    tokio::task::spawn_blocking(move || read_cached_file(file, &dir))
+        .await
+        .map_err(|e| AppError::Internal(format!("cached file read failed: {e}")))?
+        .map_err(|e| AppError::Storage(format!("cached file read failed: {e}")))
+}
+
+/// A large cached file is copied to `dir` by the kernel, which takes less time
+/// than reading it into memory. It is not mapped where it is: on a shared volume
+/// another replica can remove it, and that kills a process that has it mapped.
+fn read_cached_file(mut file: std::fs::File, dir: &std::path::Path) -> std::io::Result<Bytes> {
+    let len = file.metadata()?.len();
+    if len > SCAN_MMAP_THRESHOLD_BYTES {
+        let copied = unnamed_file(dir).and_then(|mut copy| {
+            let mut room = WorkspaceRoom::claim(|| disk::measure(dir), len)?;
+            // In steps, so that what is written stops counting as claimed.
+            let step = SPILL_WRITE_BYTES as u64;
+            loop {
+                match std::io::copy(&mut (&file).take(step), &mut copy)? {
+                    0 => break map_unnamed(&copy),
+                    copied => room.filled(copied),
+                }
+            }
+        });
+        match copied {
+            Ok(body) => return Ok(body),
+            Err(e) => warn_kept_in_memory(&e),
+        }
+        file.rewind()?;
+    }
+    let mut body = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut body)?;
+    Ok(Bytes::from(body))
 }
 
 /// A streaming leader's body that finishes its cache fill when the client
@@ -4388,7 +4673,7 @@ impl CacheStore {
         // Try to get cached content (#4331: unless the caller already did).
         let body = match prefetched_body {
             Some(body) => body,
-            None => self.storage.get(cache_key).await,
+            None => read_cached_body(&self.storage, cache_key, Some(metadata.size_bytes)).await,
         };
         match body {
             Ok(content) => {
@@ -6666,9 +6951,14 @@ impl UpstreamClient {
         // Running-bounded accumulation: pull one body frame at a time and
         // reject the moment the total would exceed `max`. No un-bounded
         // full-body read (`response.bytes()`) is ever issued.
+        let size = response.content_length().unwrap_or(max as u64);
         let mut stream = response.bytes_stream();
         let warm_meter = UpstreamByteMeter::current();
-        let mut buf = bytes::BytesMut::new();
+        let mut buf = BodyBuffer {
+            dir: LARGE_BODY_DIR.try_with(Clone::clone).ok(),
+            size,
+            ..Default::default()
+        };
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
                 AppError::Storage(format!(
@@ -6685,9 +6975,9 @@ impl UpstreamClient {
             if buf.len().saturating_add(chunk.len()) > max {
                 return Err(over_ceiling());
             }
-            buf.extend_from_slice(&chunk);
+            buf.push(&chunk).await?;
         }
-        let content = buf.freeze();
+        let content = buf.finish().await?;
 
         tracing::info!(
             "Fetched {} bytes from upstream (content_type: {:?}, etag: {:?}, link: {:?})",
@@ -13603,7 +13893,7 @@ impl ProxyService {
             self.load_cache_metadata_awaiting_publish(metadata_key, mutability),
             async {
                 if self.speculative_cache_reads() {
-                    Some(self.storage.get(cache_key).await)
+                    Some(read_cached_body(&self.storage, cache_key, None).await)
                 } else {
                     None
                 }
@@ -28605,6 +28895,204 @@ mod tests {
                 "{label}: {err:?}",
             );
         }
+    }
+
+    /// #7495: a body the scan gate buffers stays in memory up to the staging
+    /// threshold and goes to an unlinked file past it, from the upstream and
+    /// from the cache alike.
+    #[tokio::test]
+    async fn test_large_gate_bodies_are_held_on_disk_7495() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageService::new(Arc::new(
+            crate::services::storage_service::FilesystemBackend::new(root.path().join("cache")),
+        )));
+        let store = CacheStore::new(Arc::clone(&storage), ProxyCacheScope::unscoped());
+        let large = SCAN_MMAP_THRESHOLD_BYTES as usize + 1;
+        for (label, len, on_disk) in [("small", 4096, false), ("large", large, true)] {
+            let body = Bytes::from(vec![b'p'; len]);
+            let staged = |from: &str| root.path().join(format!("{label}-{from}"));
+
+            let (url, _) = spawn_short_body_upstream(len, len).await;
+            let response = Client::new().get(&url).send().await.expect("response head");
+            let fetched = with_large_bodies_on_disk(
+                staged("upstream").to_str().unwrap(),
+                UpstreamClient::read_upstream_response_capped(
+                    response,
+                    &url,
+                    len,
+                    crate::services::upstream_limits::UpstreamMeter::none(),
+                ),
+            )
+            .await
+            .expect("a body at the ceiling is accepted");
+            assert!(fetched.content == body, "{label}: upstream bytes differ");
+
+            storage.put(label, body.clone()).await.unwrap();
+            let now = Utc::now();
+            let sidecar = CacheMetadata {
+                upstream_commit_sha: None,
+                content_encoding: None,
+                cached_at: now,
+                upstream_etag: None,
+                storage_etag: None,
+                last_modified: None,
+                negative_cached_until: None,
+                quarantine_until: None,
+                expires_at: now + chrono::Duration::hours(1),
+                content_type: None,
+                size_bytes: len as i64,
+                checksum_sha256: StorageService::calculate_hash(&body),
+            };
+            let cached = with_large_bodies_on_disk(
+                staged("cache").to_str().unwrap(),
+                store.get(label, "unused", false, Some(sidecar), None),
+            )
+            .await
+            .unwrap()
+            .expect("a fresh entry is a hit");
+            assert!(cached.content == body, "{label}: cached bytes differ");
+
+            let stream = storage.get_stream(label).await.unwrap();
+            let streamed = buffer_stream(stream, len as u64, staged("stream"))
+                .await
+                .unwrap();
+            assert!(streamed == body, "{label}: streamed bytes differ");
+
+            for (from, held) in [
+                ("upstream", &fetched.content),
+                ("cache", &cached.content),
+                ("stream", &streamed),
+            ] {
+                let dir = staged(from);
+                let held = is_held_on_disk(held, root.path());
+                assert_eq!(held, on_disk, "{label} body from {from}");
+                let left = std::fs::read_dir(&dir).map_or(0, |entries| entries.count());
+                assert_eq!(left, 0, "{label} body from {from} left a file behind");
+            }
+        }
+    }
+
+    /// #7495: with large bodies kept on disk, one over the ceiling is still the
+    /// over-cap error the gate acts on, and a directory that cannot be written
+    /// (an API replica whose scans run on a worker) keeps the body in memory.
+    #[tokio::test]
+    async fn test_large_gate_body_keeps_its_errors_and_falls_back_7495() {
+        let root = tempfile::tempdir().unwrap();
+        let large = SCAN_MMAP_THRESHOLD_BYTES as usize + 1;
+        let read = |url: String, max: usize, dir: std::path::PathBuf| async move {
+            let response = Client::new().get(&url).send().await.expect("response head");
+            with_large_bodies_on_disk(
+                dir.to_str().unwrap(),
+                UpstreamClient::read_upstream_response_capped(
+                    response,
+                    &url,
+                    max,
+                    crate::services::upstream_limits::UpstreamMeter::none(),
+                ),
+            )
+            .await
+            .map(|r| r.content)
+        };
+
+        let (undeclared, _) = spawn_stalled_chunked_upstream(large + 4096).await;
+        let err = read(undeclared, large, root.path().join("ws")).await;
+        assert!(
+            matches!(&err, Err(e) if is_metadata_over_cap_error(e)),
+            "{err:?}"
+        );
+
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let (url, _) = spawn_short_body_upstream(large, large).await;
+        let body = read(url, large, file.join("ws"))
+            .await
+            .expect("kept in memory");
+        assert!(body == vec![b'p'; large], "bytes differ");
+
+        let storage = StorageService::new(Arc::new(
+            crate::services::storage_service::FilesystemBackend::new(root.path().join("cache")),
+        ));
+        storage.put("large", body.clone()).await.unwrap();
+        let cached = with_large_bodies_on_disk(
+            file.join("ws").to_str().unwrap(),
+            read_cached_body(&storage, "large", None),
+        )
+        .await
+        .expect("kept in memory");
+        assert!(cached == body, "cached bytes differ");
+    }
+
+    /// #7495: a scan workspace that fails once the body is partly in it, here
+    /// halfway through a write and at the last one, loses nothing of the body.
+    #[test]
+    fn test_spilled_body_is_read_back_7495() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("body");
+        std::fs::write(&path, [1; 4096]).unwrap();
+        let spilled = |file: std::fs::File| BodyBuffer {
+            dir: Some(root.path().into()),
+            file: Some((file, WorkspaceRoom(0))),
+            written: 4096,
+            buf: vec![2; 30],
+            ..Default::default()
+        };
+        let whole = [vec![1; 4096], vec![2; 30]].concat();
+
+        let unwritable = std::fs::File::open(&path).unwrap();
+        assert_eq!(spilled(unwritable).into_mapped().unwrap(), whole);
+
+        let mut file = std::fs::File::options()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&[2; 10]).unwrap();
+        let mut body = spilled(file);
+        body.read_back().unwrap();
+        assert_eq!(body.buf, whole);
+        assert_eq!(body.len(), 4096 + 30);
+    }
+
+    /// #7495: the scan gate's files stop short of the space scans unpack into.
+    #[test]
+    fn test_gate_files_leave_room_for_scans_7495() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let fits = |total_bytes, free_bytes| {
+            let volume = disk::DiskReading {
+                total_bytes,
+                used_bytes: total_bytes - free_bytes,
+                free_bytes,
+            };
+            leaves_room_for_scans(Ok(volume), 1)
+        };
+        // Half of a 2 GiB workspace, the Helm chart's default.
+        assert!(fits(2 * GIB, GIB + 1));
+        assert!(!fits(2 * GIB, GIB));
+        // Four scans of 2 GiB on a large volume, not half of it.
+        assert!(fits(1000 * GIB, 8 * GIB + 1));
+        assert!(!fits(1000 * GIB, 8 * GIB));
+    }
+
+    /// #7495: a file's room is claimed for all of it before it is written, so
+    /// one that does not fit leaves those already on their way where they are.
+    #[test]
+    fn test_gate_files_claim_their_room_up_front_7495() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // 10 GiB more than scans keep: room for one file of 6 GiB, not two.
+        let claim = |written| {
+            let volume = disk::DiskReading {
+                total_bytes: 1000 * GIB,
+                used_bytes: 982 * GIB + written,
+                free_bytes: 18 * GIB - written,
+            };
+            WorkspaceRoom::claim(|| Ok(volume), 6 * GIB)
+        };
+        let mut first = claim(0).unwrap();
+        assert!(claim(0).is_err(), "nothing of the first is written yet");
+        first.filled(5 * GIB);
+        assert!(claim(5 * GIB).is_err(), "5 GiB written and 1 GiB to come");
+        drop(first);
+        assert!(claim(0).is_ok(), "the first is gone");
     }
 
     #[tokio::test]

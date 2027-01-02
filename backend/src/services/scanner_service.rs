@@ -1994,7 +1994,9 @@ impl ScanWorkspace {
         let safe_filename = sanitize_artifact_filename(original_filename);
         let artifact_path = extract_root.join(&safe_filename);
 
-        tokio::fs::write(&artifact_path, content)
+        // An owned `Bytes` is written as is; a borrowed one is copied to the
+        // heap first (#7495).
+        tokio::fs::write(&artifact_path, content.clone())
             .await
             .map_err(|e| {
                 AppError::Internal(format!("Failed to write artifact to workspace: {}", e))
@@ -2655,7 +2657,7 @@ impl ScanWorkspace {
         tokio::fs::create_dir_all(workspace)
             .await
             .map_err(|e| AppError::Internal(format!("Failed to recreate scan workspace: {}", e)))?;
-        tokio::fs::write(artifact_path, content)
+        tokio::fs::write(artifact_path, content.clone())
             .await
             .map_err(|e| {
                 AppError::Internal(format!("Failed to re-write artifact to workspace: {}", e))
