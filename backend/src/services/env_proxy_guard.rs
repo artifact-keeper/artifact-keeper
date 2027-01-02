@@ -32,6 +32,16 @@
 //! AK's lookup and the proxy's is for the proxy's own destination policy to
 //! refuse; `AK_UPSTREAM_ENV_PROXY=ignore` keeps the upstream clients off the
 //! environment proxy altogether.
+//!
+//! Where the backend has no DNS for external names and the proxy resolves
+//! them (#6747, #7226), `AK_ENV_PROXY_RESOLVES_DESTINATIONS=true` hands a
+//! proxied host name that does not resolve here to the proxy instead of
+//! refusing it. IP literals in refused ranges and the blocked host names are
+//! still refused without a lookup, a name that resolves here is still
+//! checked against its addresses, a lookup that times out is still a
+//! refusal, and a single-label name or one under a private suffix
+//! (`.internal`, `.local`, `.svc`) that does not resolve stays refused.
+//! `NO_PROXY` destinations connect directly and keep the connect-time check.
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -110,6 +120,86 @@ pub fn upstream_env_proxy_mode() -> UpstreamEnvProxyMode {
     }
 }
 
+/// Environment variable that, when `true`, lets the guarded clients hand a
+/// proxied host name that does not resolve here to the environment proxy
+/// (see the module docs). Off by default.
+pub const ENV_PROXY_RESOLVES_DESTINATIONS_VAR: &str = "AK_ENV_PROXY_RESOLVES_DESTINATIONS";
+
+/// Read [`ENV_PROXY_RESOLVES_DESTINATIONS_VAR`]: `true` or `1` turns it on,
+/// unset, empty, `false` or `0` leaves it off. Any other value is reported
+/// once and read as off.
+pub fn env_proxy_resolves_destinations() -> bool {
+    let raw = std::env::var(ENV_PROXY_RESOLVES_DESTINATIONS_VAR).unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => true,
+        "" | "false" | "0" => false,
+        _ => {
+            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            WARN_ONCE.call_once(|| {
+                tracing::warn!(
+                    value = %raw,
+                    "{ENV_PROXY_RESOLVES_DESTINATIONS_VAR} must be `true` or `false`, using `false`"
+                );
+            });
+            false
+        }
+    }
+}
+
+/// Suffixes of private names (reserved ones like `.internal`, mDNS `.local`,
+/// RFC 8375 `.home.arpa`, and common internal zones such as Kubernetes
+/// `.svc` or Consul). A name under one is never a public upstream, so it is
+/// not left to the proxy.
+const PRIVATE_USE_SUFFIXES: &[&str] = &[
+    "internal",
+    "local",
+    "localdomain",
+    "home.arpa",
+    "svc",
+    "consul",
+    "lan",
+    "corp",
+    "home",
+    "intranet",
+    "private",
+    "test",
+];
+
+/// Whether the first set of `names` holds a proxy URL, as the matcher reads
+/// it: empty or blank counts as unset, and the matcher ignores every variable
+/// in a CGI process.
+fn env_proxy_var_set(names: [&str; 2]) -> bool {
+    std::env::var_os("REQUEST_METHOD").is_none() && !first_set_env(names).trim().is_empty()
+}
+
+/// Whether `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` holds a proxy URL.
+pub(crate) fn env_proxy_configured() -> bool {
+    [
+        ["HTTP_PROXY", "http_proxy"],
+        ["HTTPS_PROXY", "https_proxy"],
+        ["ALL_PROXY", "all_proxy"],
+    ]
+    .into_iter()
+    .any(env_proxy_var_set)
+}
+
+/// Whether a host name the local resolver could not answer may be left to
+/// the proxy. A single-label name is an internal host the proxy would find
+/// through its own search domains, so it stays refused, like a name under
+/// [`PRIVATE_USE_SUFFIXES`] or one whose last label is not a TLD (numeric
+/// or hex, an IP spelling that was not parsed as one).
+fn delegable_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let Some((_, tld)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let ip_like = tld.starts_with("0x") || tld.bytes().all(|b| b.is_ascii_digit());
+    !ip_like
+        && !PRIVATE_USE_SUFFIXES
+            .iter()
+            .any(|suffix| name == *suffix || name.ends_with(&format!(".{suffix}")))
+}
+
 /// Resolve a host name to its addresses. Injectable so tests can pin
 /// answers; production uses [`system_lookup`].
 pub(crate) type Lookup = Arc<
@@ -123,6 +213,14 @@ pub(crate) type Lookup = Arc<
 /// blocking-pool thread keeps running until the resolver gives up, so this
 /// bounds the lookups in flight within the budget, not those threads.
 const MAX_CONCURRENT_LOOKUPS: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// Test override of the resolver [`EnvProxyGuard::from_env`] uses, for a
+    /// client built on this thread.
+    pub(crate) static TEST_LOOKUP: std::cell::RefCell<Option<Lookup>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// The system resolver, bounded by [`MAX_CONCURRENT_LOOKUPS`]. The check
 /// bounds it by [`LOOKUP_TIMEOUT`], so a lookup still waiting for a slot
@@ -152,28 +250,33 @@ pub(crate) struct EnvProxyGuard {
     configured: bool,
     /// Whether a variable that covers `http://` is set.
     plain_http: bool,
+    /// [`ENV_PROXY_RESOLVES_DESTINATIONS_VAR`] as read when the guard was
+    /// built.
+    delegate_unresolved: bool,
 }
 
 impl EnvProxyGuard {
     /// The environment proxy as `reqwest` would read it now, for the trust
     /// class `ctx`.
     pub(crate) fn from_env(ctx: OutboundUrlContext) -> Self {
+        #[cfg(test)]
+        if let Some(lookup) = TEST_LOOKUP.with(|l| l.borrow().clone()) {
+            return Self::with_lookup(ctx, lookup);
+        }
         Self::with_lookup(ctx, system_lookup())
     }
 
     /// [`Self::from_env`] with `lookup` in place of the system resolver.
     pub(crate) fn with_lookup(ctx: OutboundUrlContext, lookup: Lookup) -> Self {
-        // The matcher ignores every variable in a CGI process.
-        let cgi = std::env::var_os("REQUEST_METHOD").is_some();
-        let set = |names| !cgi && !first_set_env(names).trim().is_empty();
-        let all = set(["ALL_PROXY", "all_proxy"]);
-        let plain_http = all || set(["HTTP_PROXY", "http_proxy"]);
+        let plain_http = env_proxy_var_set(["ALL_PROXY", "all_proxy"])
+            || env_proxy_var_set(["HTTP_PROXY", "http_proxy"]);
         Self {
             matcher: Arc::new(Matcher::from_system()),
             ctx,
             lookup,
-            configured: plain_http || set(["HTTPS_PROXY", "https_proxy"]),
+            configured: plain_http || env_proxy_var_set(["HTTPS_PROXY", "https_proxy"]),
             plain_http,
+            delegate_unresolved: env_proxy_resolves_destinations(),
         }
     }
 
@@ -215,7 +318,8 @@ impl EnvProxyGuard {
 
     /// Check `host` (a name or IP literal, possibly bracketed) as a
     /// destination about to be handed to the proxy: refused when the policy
-    /// refuses the name or any address, or when it does not resolve.
+    /// refuses the name or any address, or when it does not resolve (unless
+    /// [`Self::delegates`] leaves it to the proxy).
     pub(crate) async fn check(&self, host: &str) -> Result<(), BlockReason> {
         let name = match validation::host_verdict(host, self.ctx) {
             HostVerdict::Blocked(reason) => return Err(reason),
@@ -233,7 +337,46 @@ impl EnvProxyGuard {
             Ok(Ok(_)) => UnresolvedCause::NoAddresses,
             Ok(Err(err)) => UnresolvedCause::ResolverError(err.to_string()),
         };
-        Err(BlockReason::Unresolved(host.to_string(), Some(cause)))
+        let reason = BlockReason::Unresolved(host.to_string(), Some(cause));
+        if self.delegates(&reason) {
+            return Ok(());
+        }
+        Err(reason)
+    }
+
+    /// Whether `reason` is a name the resolver here answered without an
+    /// address and [`ENV_PROXY_RESOLVES_DESTINATIONS_VAR`] leaves it to the
+    /// proxy.
+    fn delegates(&self, reason: &BlockReason) -> bool {
+        let BlockReason::Unresolved(host, Some(cause)) = reason else {
+            return false;
+        };
+        // A lookup that runs past LOOKUP_TIMEOUT is no answer at all, so a
+        // slow or saturated resolver does not turn a name into one the proxy
+        // carries. A resolver that gives up sooner on its own (`options
+        // timeout:1` in resolv.conf) reports an error and the name is
+        // delegated, even one that normally resolves here to a refused
+        // address, so the proxy's policy must cover those names too.
+        if !self.delegate_unresolved || *cause == UnresolvedCause::TimedOut || !delegable_name(host)
+        {
+            return false;
+        }
+        tracing::debug!(
+            target: "security",
+            destination = %host,
+            cause = %cause,
+            surface = self.ctx.ssrf_surface(),
+            "{ENV_PROXY_RESOLVES_DESTINATIONS_VAR}: leaving a destination that does not resolve here to the environment proxy"
+        );
+        crate::services::metrics_service::record_env_proxy_delegated(self.ctx.ssrf_surface());
+        true
+    }
+
+    /// The redirect policy's check of a hop the proxy would carry: like
+    /// [`Self::check`], with the lookup done in place.
+    pub(crate) fn check_redirect(&self, url: &reqwest::Url) -> Option<BlockReason> {
+        validation::is_blocked_url_fail_closed(url, self.ctx)
+            .filter(|reason| !self.delegates(reason))
     }
 
     /// Log and count one refused proxied destination.
@@ -267,11 +410,6 @@ impl EnvProxyGuard {
             self.record_refusal(&redacted_origin(url), reason);
         }
         result
-    }
-
-    /// The trust class this guard checks against.
-    pub(crate) fn ctx(&self) -> OutboundUrlContext {
-        self.ctx
     }
 }
 

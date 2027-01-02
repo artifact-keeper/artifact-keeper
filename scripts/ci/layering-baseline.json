@@ -62,7 +62,7 @@
    "api": 1
   },
   "services/http_client.rs": {
-   "api": 11
+   "api": 10
   },
   "services/ldap_basic_auth.rs": {
    "api": 2
