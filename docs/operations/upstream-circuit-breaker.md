@@ -20,9 +20,9 @@ failing, requests stop contacting it for a while and are answered as
 |---|---|
 | Closed (normal) | Contacts the upstream. `AK_UPSTREAM_CIRCUIT_FAILURES` failures in a row, each within `AK_UPSTREAM_CIRCUIT_WINDOW_SECS` of the one before, open the circuit. |
 | Open | Does not contact the upstream. It is answered as unavailable at once (below). |
-| Half-open | Once the open period has passed, one request goes to the upstream as a probe. The others are still answered as unavailable. If the probe gets an answer the circuit closes; if it fails, the circuit opens again for a longer period. |
+| Half-open | Once the open period has passed, one request goes to the upstream as a probe. The others are still answered as unavailable. A successful probe closes the circuit. Another `429` renews the cooldown; an outage probe failure increases the outage backoff. |
 
-The first open period is `AK_UPSTREAM_CIRCUIT_OPEN_SECS`. It doubles after
+For outages, the first open period is `AK_UPSTREAM_CIRCUIT_OPEN_SECS`. It doubles after
 every failed probe, up to `AK_UPSTREAM_CIRCUIT_MAX_OPEN_SECS`, and returns to
 the first period once the circuit closes. Every period is jittered by ±20 %, so
 replicas and repositories do not all probe at the same moment.
@@ -36,13 +36,16 @@ replicas and repositories do not all probe at the same moment.
 | Given up on by one of this server's own deadlines (the virtual member deadlines, the fetch or fill deadline) after waiting `AK_UPSTREAM_CIRCUIT_SLOW_CALL_SECS` for response headers | Failure |
 | Dropped because the client went away (it timed out or disconnected), however long it had waited | Neither |
 | Any other answer: `2xx`, `3xx`, `404`, `410`, `401`, `403`, other `4xx` | Success: closes the circuit and resets the count |
-| `429`, `500`, `501` and other `5xx`; a refusal by this server's own outbound policy (SSRF, egress proxy) | Neither |
+| `429` | Pause that upstream for its `Retry-After` delay (seconds or HTTP date), without counting an outage failure. |
+| `500`, `501` and other `5xx`; a refusal by this server's own outbound policy (SSRF, egress proxy) | Neither |
 
 A `404` or `410` is an answer: the upstream is reachable and does not have the
 object. It never trips the circuit, and while the circuit is closed it is
-still served as a miss. A `429` is a request to slow down and a `500` is
-usually about one object, so neither cuts off every other path of the
-upstream.
+still served as a miss. A `429` pauses new requests to the same Remote and
+host, including different paths. If the upstream sends no usable
+`Retry-After`, the cooldown uses `AK_UPSTREAM_RATE_LIMIT_FALLBACK_SECS`. The
+same half-open probe rule applies after the delay. A `500` is usually about
+one object and does not pause other paths.
 
 ## What an open circuit answers
 
@@ -104,7 +107,7 @@ handles it the same way:
   `502`, `503` or `504` five times in a row for a single path (with no other
   answer in between) opens the circuit for every path of that host for the
   open period.
-- The state is bounded: only upstreams that are failing are kept, an entry
+- The state is bounded: only failing or rate-limited upstreams are kept, an entry
   is dropped once it has had no failure for a window (and no open period is
   still running), and at most 10,000 upstreams are tracked per replica; past
   that, a new upstream is not tracked (it behaves as closed) until room is
@@ -116,12 +119,10 @@ handles it the same way:
 |---|---|---|
 | `AK_UPSTREAM_CIRCUIT_FAILURES` | `5` | Failures in a row that open the circuit (at least 1). |
 | `AK_UPSTREAM_CIRCUIT_WINDOW_SECS` | `120` | A failure more than this long after the previous one starts a new count. |
-| `AK_UPSTREAM_CIRCUIT_OPEN_SECS` | `10` | First open period. `0` disables the breaker. |
+| `AK_UPSTREAM_CIRCUIT_OPEN_SECS` | `10` | First outage open period. `0` disables the outage breaker, not the `429` cooldown. |
 | `AK_UPSTREAM_CIRCUIT_MAX_OPEN_SECS` | `300` | Longest open period the backoff reaches. |
 | `AK_UPSTREAM_CIRCUIT_SLOW_CALL_SECS` | `10` | A request one of this server's own deadlines gave up on after it waited this long for response headers counts as a failure. A client disconnect never counts. `0`: never. |
-
-To keep the behaviour of 1.12 (every request contacts the upstream), set
-`AK_UPSTREAM_CIRCUIT_OPEN_SECS=0`.
+| `AK_UPSTREAM_RATE_LIMIT_FALLBACK_SECS` | `10` | Cooldown in seconds after a `429` without a usable `Retry-After`. |
 
 ## Metrics and logs
 

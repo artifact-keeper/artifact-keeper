@@ -46,10 +46,12 @@
 //! * a **success** is any other HTTP answer: `2xx`, `3xx`, `404`, `410`,
 //!   `401`, `403` and the other `4xx`. The upstream answered, so a real miss
 //!   stays a miss and a credentials refusal stays a refusal;
-//! * **neither**: `429` and `500`/`501`/other `5xx` (a rate limit and an
-//!   application error about one object say nothing about whether the
-//!   upstream is reachable, and must not cut off every other path), and a
-//!   refusal by this server's own outbound policy (SSRF, egress proxy).
+//! * a **rate limit** (`429`) pauses the upstream until its `Retry-After`
+//!   expires, or for [`RATE_LIMIT_FALLBACK_SECS_ENV`] if no usable delay was
+//!   sent. This does not count as a transport failure;
+//! * **neither**: `500`/`501`/other `5xx` (an application error about one
+//!   object says nothing about the other paths), and a refusal by this
+//!   server's own outbound policy (SSRF, egress proxy).
 //!
 //! The state is in memory, per replica. Nothing about the circuit is a
 //! correctness decision: open only turns "wait for the upstream" into "the
@@ -61,16 +63,17 @@
 //! egress is broken also ought to open on its own.
 //!
 //! The table is bounded: hosts can come from upstream content, so only
-//! failing upstreams are kept, an entry with no failure for a window (and no
-//! open period still running) is pruned, and past
+//! failing or rate-limited upstreams are kept. An entry with no activity for
+//! a window after its last failure or pause can be pruned, and past
 //! [`DEFAULT_CIRCUIT_MAX_TRACKED`] entries a new upstream is simply not
 //! tracked (it behaves as closed) until pruning makes room.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rand::RngExt;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::StatusCode;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -85,7 +88,7 @@ pub const CIRCUIT_FAILURES_ENV: &str = "AK_UPSTREAM_CIRCUIT_FAILURES";
 /// read as 1.
 pub const CIRCUIT_WINDOW_SECS_ENV: &str = "AK_UPSTREAM_CIRCUIT_WINDOW_SECS";
 /// The first open period, in seconds. Default [`DEFAULT_CIRCUIT_OPEN_SECS`];
-/// `0` disables the breaker.
+/// `0` disables the outage breaker, not the rate-limit cooldown.
 pub const CIRCUIT_OPEN_SECS_ENV: &str = "AK_UPSTREAM_CIRCUIT_OPEN_SECS";
 /// The longest open period the backoff grows to, in seconds. Default
 /// [`DEFAULT_CIRCUIT_MAX_OPEN_SECS`]; never below the first period.
@@ -95,6 +98,8 @@ pub const CIRCUIT_MAX_OPEN_SECS_ENV: &str = "AK_UPSTREAM_CIRCUIT_MAX_OPEN_SECS";
 /// never does). Default [`DEFAULT_CIRCUIT_SLOW_CALL_SECS`];
 /// `0` never counts an abandoned request.
 pub const CIRCUIT_SLOW_CALL_SECS_ENV: &str = "AK_UPSTREAM_CIRCUIT_SLOW_CALL_SECS";
+/// Delay after a `429` without a usable `Retry-After`.
+pub const RATE_LIMIT_FALLBACK_SECS_ENV: &str = "AK_UPSTREAM_RATE_LIMIT_FALLBACK_SECS";
 
 /// Default for [`CIRCUIT_FAILURES_ENV`].
 pub const DEFAULT_CIRCUIT_FAILURES: u32 = 5;
@@ -108,6 +113,8 @@ pub const DEFAULT_CIRCUIT_OPEN_SECS: u64 = 10;
 pub const DEFAULT_CIRCUIT_MAX_OPEN_SECS: u64 = 300;
 /// Default for [`CIRCUIT_SLOW_CALL_SECS_ENV`]: the default connect timeout.
 pub const DEFAULT_CIRCUIT_SLOW_CALL_SECS: u64 = 10;
+/// Default for [`RATE_LIMIT_FALLBACK_SECS_ENV`].
+pub const DEFAULT_RATE_LIMIT_FALLBACK_SECS: u64 = 10;
 /// Most upstreams tracked at once per proxy service.
 pub const DEFAULT_CIRCUIT_MAX_TRACKED: usize = 10_000;
 /// Least time between two prunes of a full table.
@@ -133,18 +140,19 @@ const JITTER: f64 = 0.2;
 pub struct CircuitSettings {
     pub failures: u32,
     pub window: Duration,
-    /// `None`: disabled.
+    /// `None`: the outage breaker is disabled.
     pub open_base: Option<Duration>,
     pub open_max: Duration,
     /// `None`: an abandoned request never counts.
     pub slow_call: Option<Duration>,
+    pub rate_limit_fallback: Duration,
     /// Most upstreams tracked at once.
     pub max_tracked: usize,
 }
 
 impl Default for CircuitSettings {
     fn default() -> Self {
-        Self::from_values(None, None, None, None, None)
+        Self::from_values(None, None, None, None, None, None)
     }
 }
 
@@ -158,6 +166,7 @@ impl CircuitSettings {
             var(CIRCUIT_OPEN_SECS_ENV).as_deref(),
             var(CIRCUIT_MAX_OPEN_SECS_ENV).as_deref(),
             var(CIRCUIT_SLOW_CALL_SECS_ENV).as_deref(),
+            var(RATE_LIMIT_FALLBACK_SECS_ENV).as_deref(),
         )
     }
 
@@ -167,6 +176,7 @@ impl CircuitSettings {
         open_secs: Option<&str>,
         max_open_secs: Option<&str>,
         slow_call_secs: Option<&str>,
+        rate_limit_fallback_secs: Option<&str>,
     ) -> Self {
         fn num<T: std::str::FromStr>(raw: Option<&str>, default: T) -> T {
             raw.and_then(|v| v.trim().parse::<T>().ok())
@@ -181,6 +191,10 @@ impl CircuitSettings {
             open_base: (open > 0).then(|| Duration::from_secs(open)),
             open_max: Duration::from_secs(max_open),
             slow_call: (slow > 0).then(|| Duration::from_secs(slow)),
+            rate_limit_fallback: Duration::from_secs(num(
+                rate_limit_fallback_secs,
+                DEFAULT_RATE_LIMIT_FALLBACK_SECS,
+            )),
             max_tracked: DEFAULT_CIRCUIT_MAX_TRACKED,
         }
     }
@@ -201,18 +215,26 @@ pub enum CallOutcome {
     Success,
     /// The upstream could not answer; the reason is for the log.
     Failure(&'static str),
+    /// The upstream answered with HTTP 429 and an optional retry delay.
+    RateLimited(Option<Duration>),
     /// Says nothing about the upstream's availability.
     Neutral,
 }
 
 impl CallOutcome {
-    /// The outcome of an upstream answer with `status`.
-    pub fn of_status(status: StatusCode) -> Self {
+    /// The outcome of an upstream answer.
+    pub fn of_response(status: StatusCode, headers: &HeaderMap) -> Self {
         match status {
             StatusCode::BAD_GATEWAY => Self::Failure("upstream 502"),
             StatusCode::SERVICE_UNAVAILABLE => Self::Failure("upstream 503"),
             StatusCode::GATEWAY_TIMEOUT => Self::Failure("upstream 504"),
-            s if s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS => Self::Neutral,
+            StatusCode::TOO_MANY_REQUESTS => Self::RateLimited(
+                headers
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| retry_after_delay(value, SystemTime::now())),
+            ),
+            s if s.is_server_error() => Self::Neutral,
             _ => Self::Success,
         }
     }
@@ -230,6 +252,16 @@ impl CallOutcome {
         } else {
             Self::Failure("transport error")
         }
+    }
+}
+
+fn retry_after_delay(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse::<u64>().ok().map(Duration::from_secs)
+    } else {
+        let at = httpdate::parse_http_date(value).ok()?;
+        Some(at.duration_since(now).unwrap_or_default())
     }
 }
 
@@ -265,6 +297,7 @@ struct CircuitState {
     last_failure_at: Option<Instant>,
     /// Set while open (and half-open, once the instant has passed).
     open_until: Option<Instant>,
+    rate_limited_until: Option<Instant>,
     /// Consecutive openings without a success; drives the backoff.
     opens: u32,
     /// The half-open probe is out.
@@ -272,6 +305,10 @@ struct CircuitState {
 }
 
 impl CircuitState {
+    fn paused_until(&self) -> Option<Instant> {
+        self.open_until.max(self.rate_limited_until)
+    }
+
     /// Whether the entry no longer carries anything worth keeping: closed
     /// with its last failure a window ago (the next failure would start a new
     /// count anyway), or open with its period over for a window and no probe
@@ -280,7 +317,7 @@ impl CircuitState {
         if self.probing {
             return false;
         }
-        match self.open_until {
+        match self.paused_until() {
             None => self
                 .last_failure_at
                 .is_none_or(|last| now.saturating_duration_since(last) > window),
@@ -359,8 +396,8 @@ impl CircuitOpen {
     /// virtual walks' `503`, never a miss).
     pub fn into_app_error(self) -> AppError {
         AppError::ServiceUnavailable(format!(
-            "{CIRCUIT_OPEN_MESSAGE_PREFIX} for {}: it failed repeatedly, so it is not \
-             contacted for another {} s",
+            "{CIRCUIT_OPEN_MESSAGE_PREFIX} for {}: upstream requests are paused \
+             (next probe in {} s)",
             self.host,
             self.retry_in.as_secs()
         ))
@@ -392,7 +429,7 @@ impl Default for UpstreamCircuits {
 #[must_use]
 pub struct CircuitCall<'a> {
     circuits: &'a UpstreamCircuits,
-    /// `None`: the breaker is disabled, nothing is recorded.
+    /// `None` after the outcome has been recorded.
     key: Option<CircuitKey>,
     probe: bool,
     started: Instant,
@@ -461,18 +498,10 @@ impl UpstreamCircuits {
     /// is admitted as the probe.
     pub fn admit(&self, repo: Uuid, url: &reqwest::Url) -> Result<CircuitCall<'_>, CircuitOpen> {
         let started = Instant::now();
-        if self.settings.open_base.is_none() {
-            return Ok(CircuitCall {
-                circuits: self,
-                key: None,
-                probe: false,
-                started,
-            });
-        }
         let key = CircuitKey::of(repo, url);
         let mut table = self.lock();
         let states = &mut table.states;
-        let open_until = states.get(&key).and_then(|s| s.open_until);
+        let open_until = states.get(&key).and_then(CircuitState::paused_until);
         let Some(open_until) = open_until else {
             drop(table);
             return Ok(CircuitCall {
@@ -482,7 +511,9 @@ impl UpstreamCircuits {
                 started,
             });
         };
-        let state = states.get_mut(&key).expect("present: open_until was read");
+        let state = states
+            .get_mut(&key)
+            .expect("present: pause deadline was read");
         if started < open_until || state.probing {
             let retry_in = open_until.saturating_duration_since(started);
             drop(table);
@@ -511,6 +542,10 @@ impl UpstreamCircuits {
     fn record(&self, key: &CircuitKey, outcome: CallOutcome, probe: bool) {
         let now = Instant::now();
         let mut table = self.lock();
+        let outcome = match outcome {
+            CallOutcome::Failure(_) if self.settings.open_base.is_none() => CallOutcome::Neutral,
+            other => other,
+        };
         match outcome {
             CallOutcome::Neutral => {
                 if probe {
@@ -521,11 +556,24 @@ impl UpstreamCircuits {
                 }
             }
             CallOutcome::Success => {
+                if let Some(state) = table.states.get_mut(key) {
+                    // A response to a request already on the wire cannot
+                    // cancel a cooldown set by another response.
+                    if state
+                        .rate_limited_until
+                        .is_some_and(|until| !probe || now < until)
+                    {
+                        if probe {
+                            state.probing = false;
+                        }
+                        return;
+                    }
+                }
                 let Some(state) = table.states.remove(key) else {
                     return;
                 };
                 drop(table);
-                if state.open_until.is_some() {
+                if state.paused_until().is_some() {
                     metrics::gauge!(CIRCUIT_STATE_GAUGE, &key.labels()).set(0.0);
                     tracing::info!(
                         repository_id = %key.repo,
@@ -533,6 +581,32 @@ impl UpstreamCircuits {
                         "upstream answered again; its circuit is closed"
                     );
                 }
+            }
+            CallOutcome::RateLimited(delay) => {
+                if !table.states.contains_key(key) && !self.make_room(&mut table, now) {
+                    return;
+                }
+                let state = table.states.entry(key.clone()).or_default();
+                let until = delay
+                    .and_then(|delay| now.checked_add(delay))
+                    .or_else(|| now.checked_add(self.settings.rate_limit_fallback))
+                    .unwrap_or_else(|| now + Duration::from_secs(DEFAULT_RATE_LIMIT_FALLBACK_SECS));
+                if probe {
+                    state.probing = false;
+                }
+                if state.rate_limited_until.is_some_and(|prior| prior >= until) {
+                    return;
+                }
+                state.rate_limited_until = Some(until);
+                drop(table);
+                metrics::gauge!(CIRCUIT_STATE_GAUGE, &key.labels()).set(1.0);
+                metrics::counter!(CIRCUIT_OPENS_COUNTER, &key.labels()).increment(1);
+                tracing::warn!(
+                    repository_id = %key.repo,
+                    host = %key.host,
+                    cooldown_secs = until.duration_since(now).as_secs_f64(),
+                    "upstream returned 429; pausing requests to it"
+                );
             }
             CallOutcome::Failure(reason) => {
                 if !table.states.contains_key(key) && !self.make_room(&mut table, now) {
@@ -546,7 +620,10 @@ impl UpstreamCircuits {
                     // late: already counted by the opening.
                     return;
                 }
-                if !probe {
+                if probe {
+                    state.probing = false;
+                }
+                if state.open_until.is_none() {
                     let in_window = state
                         .last_failure_at
                         .is_some_and(|last| now.duration_since(last) <= self.settings.window);
@@ -565,7 +642,6 @@ impl UpstreamCircuits {
                 };
                 let period = jittered(period);
                 state.open_until = Some(now + period);
-                state.probing = false;
                 let (failures, opens) = (state.failures, state.opens);
                 drop(table);
                 metrics::gauge!(CIRCUIT_STATE_GAUGE, &key.labels()).set(1.0);
@@ -602,7 +678,7 @@ impl UpstreamCircuits {
             let window = self.settings.window;
             table.states.retain(|key, state| {
                 let stale = state.is_stale(now, window);
-                if stale && state.open_until.is_some() {
+                if stale && state.paused_until().is_some() {
                     metrics::gauge!(CIRCUIT_STATE_GAUGE, &key.labels()).set(0.0);
                 }
                 !stale
@@ -653,8 +729,13 @@ mod tests {
             open_base: Some(OPEN),
             open_max: Duration::from_secs(300),
             slow_call: Some(Duration::from_secs(10)),
+            rate_limit_fallback: Duration::from_secs(DEFAULT_RATE_LIMIT_FALLBACK_SECS),
             max_tracked: DEFAULT_CIRCUIT_MAX_TRACKED,
         }
+    }
+
+    fn response(code: u16) -> CallOutcome {
+        CallOutcome::of_response(StatusCode::from_u16(code).unwrap(), &HeaderMap::new())
     }
 
     /// Hold `call` in a request that never answers, under this server's own
@@ -727,7 +808,7 @@ mod tests {
         let (repo, u) = (Uuid::new_v4(), url("http://up.example/a"));
         for status in [200u16, 404, 410, 401, 403] {
             fail(&c, repo, &u, 2);
-            let outcome = CallOutcome::of_status(StatusCode::from_u16(status).unwrap());
+            let outcome = response(status);
             assert_eq!(outcome, CallOutcome::Success, "{status}");
             c.admit(repo, &u).unwrap().finish(outcome);
         }
@@ -928,8 +1009,8 @@ mod tests {
         let c = UpstreamCircuits::new(settings(2));
         let (repo, u) = (Uuid::new_v4(), url("http://up.example/a"));
         fail(&c, repo, &u, 1);
-        for status in [429u16, 500, 501] {
-            let outcome = CallOutcome::of_status(StatusCode::from_u16(status).unwrap());
+        for status in [500, 501] {
+            let outcome = response(status);
             assert_eq!(outcome, CallOutcome::Neutral, "{status}");
             c.admit(repo, &u).unwrap().finish(outcome);
         }
@@ -941,29 +1022,103 @@ mod tests {
     #[test]
     fn status_outcomes_5013() {
         for code in [502u16, 503, 504] {
-            assert!(matches!(
-                CallOutcome::of_status(StatusCode::from_u16(code).unwrap()),
-                CallOutcome::Failure(_)
-            ));
+            assert!(matches!(response(code), CallOutcome::Failure(_)));
         }
         for code in [200u16, 204, 304, 400, 401, 403, 404, 410, 451] {
-            assert_eq!(
-                CallOutcome::of_status(StatusCode::from_u16(code).unwrap()),
-                CallOutcome::Success,
-                "{code}"
-            );
+            assert_eq!(response(code), CallOutcome::Success, "{code}");
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn disabled_never_refuses_5013() {
-        let s = CircuitSettings::from_values(Some("1"), None, Some("0"), None, None);
+    async fn disabled_outage_breaker_still_honors_rate_limits_7490() {
+        let s = CircuitSettings::from_values(Some("1"), None, Some("0"), None, None, Some("7"));
         assert_eq!(s.open_base, None);
         let c = UpstreamCircuits::new(s);
         let (repo, u) = (Uuid::new_v4(), url("http://up.example/a"));
         fail(&c, repo, &u, 10);
         assert!(c.admit(repo, &u).is_ok());
-        assert_eq!(c.tracked(), 0, "nothing is tracked while disabled");
+        assert_eq!(c.tracked(), 0, "no outage is tracked while disabled");
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "invalid".parse().unwrap());
+        c.admit(repo, &u).unwrap().finish(CallOutcome::of_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+        ));
+        assert_eq!(
+            c.admit(repo, &u).err().unwrap().retry_in,
+            Duration::from_secs(7)
+        );
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates_7490() {
+        let now = httpdate::parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        for value in [" 30 ", "Wed, 21 Oct 2015 07:28:30 GMT"] {
+            assert_eq!(retry_after_delay(value, now), Some(Duration::from_secs(30)));
+        }
+        for value in ["0", "Wed, 21 Oct 2015 07:27:30 GMT"] {
+            assert_eq!(retry_after_delay(value, now), Some(Duration::ZERO));
+        }
+        for value in ["", "later", "-1", "+2", "18446744073709551616"] {
+            assert_eq!(retry_after_delay(value, now), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_pauses_all_paths_and_allows_one_probe_7490() {
+        let c = UpstreamCircuits::new(settings(5));
+        let repo = Uuid::new_v4();
+        let first = url("https://up.example/a");
+        let second = url("https://up.example/b");
+        let late_success = c.admit(repo, &second).unwrap();
+        let late_limit = c.admit(repo, &second).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "30".parse().unwrap());
+        c.admit(repo, &first)
+            .unwrap()
+            .finish(CallOutcome::of_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+            ));
+        late_success.finish(CallOutcome::Success);
+        late_limit.finish(CallOutcome::RateLimited(Some(Duration::from_secs(2))));
+        assert_eq!(
+            c.admit(repo, &second).err().unwrap().retry_in,
+            Duration::from_secs(30)
+        );
+        assert!(c.admit(repo, &url("https://other.example/a")).is_ok());
+        assert!(c.admit(Uuid::new_v4(), &first).is_ok());
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(c.admit(repo, &second).is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let probe = c.admit(repo, &second).unwrap();
+        assert!(probe.is_probe());
+        assert!(c.admit(repo, &first).is_err());
+        probe.finish(response(429));
+        assert_eq!(
+            c.admit(repo, &first).err().unwrap().retry_in,
+            Duration::from_secs(DEFAULT_RATE_LIMIT_FALLBACK_SECS)
+        );
+        tokio::time::advance(Duration::from_secs(DEFAULT_RATE_LIMIT_FALLBACK_SECS)).await;
+        c.admit(repo, &second).unwrap().finish(response(404));
+        assert!(!c.admit(repo, &first).unwrap().is_probe());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_probe_does_not_bypass_outage_threshold_7490() {
+        let c = UpstreamCircuits::new(settings(2));
+        let (repo, u) = (Uuid::new_v4(), url("https://up.example/a"));
+        c.admit(repo, &u)
+            .unwrap()
+            .finish(CallOutcome::RateLimited(Some(Duration::ZERO)));
+        let probe = c.admit(repo, &u).unwrap();
+        assert!(probe.is_probe());
+        probe.finish(response(503));
+        let probe = c.admit(repo, &u).unwrap();
+        assert!(probe.is_probe());
+        probe.finish(response(503));
+        assert!(c.admit(repo, &u).is_err());
     }
 
     #[test]
@@ -983,13 +1138,19 @@ mod tests {
             d.slow_call,
             Some(Duration::from_secs(DEFAULT_CIRCUIT_SLOW_CALL_SECS))
         );
-        let s =
-            CircuitSettings::from_values(Some("0"), Some("0"), Some("30"), Some("5"), Some("0"));
+        let s = CircuitSettings::from_values(
+            Some("0"),
+            Some("0"),
+            Some("30"),
+            Some("5"),
+            Some("0"),
+            None,
+        );
         assert_eq!(s.failures, 1);
         assert_eq!(s.window, Duration::from_secs(1));
         assert_eq!(s.open_max, Duration::from_secs(30), "never below the base");
         assert_eq!(s.slow_call, None);
-        let junk = CircuitSettings::from_values(Some("x"), Some("y"), Some("z"), None, None);
+        let junk = CircuitSettings::from_values(Some("x"), Some("y"), Some("z"), None, None, None);
         assert_eq!(junk, CircuitSettings::default());
     }
 
