@@ -1956,6 +1956,8 @@ fn build_cargo_metadata(
         "vers": crate_version,
         "deps": get_or("deps", serde_json::json!([])),
         "features": get_or("features", serde_json::json!({})),
+        "authors": get_or("authors", serde_json::json!([])),
+        "homepage": metadata.get("homepage").and_then(|v| v.as_str()),
         "description": metadata.get("description").and_then(|v| v.as_str()).unwrap_or(""),
         "license": metadata.get("license").and_then(|v| v.as_str()).unwrap_or(""),
         "keywords": get_or("keywords", serde_json::json!([])),

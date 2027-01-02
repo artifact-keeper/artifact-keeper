@@ -825,7 +825,58 @@ async fn with_live_latest(
             row.size_bytes = newest.size_bytes;
         }
     }
+    fill_catalog_metadata(&state.db, &mut rows).await?;
     Ok(rows)
+}
+
+/// Use the visible version *after* applying the liveness fallback. One
+/// lookup per page also fixes packages published before the catalog knew
+/// about metadata. Never use another repository's document for shared bytes.
+async fn fill_catalog_metadata(db: &sqlx::PgPool, rows: &mut [PackageRow]) -> Result<()> {
+    use crate::services::catalog_metadata;
+    let (ids, versions): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .filter(|row| catalog_metadata::supported(&row.format))
+        .map(|row| (row.id, row.version.clone()))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let documents: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+        r#"SELECT requested.id, picked.metadata
+           FROM UNNEST($1::uuid[], $2::text[]) requested(id, version)
+           JOIN packages p ON p.id = requested.id
+           JOIN repositories r ON r.id = p.repository_id AND r.repo_type = 'local'
+           JOIN package_versions pv ON pv.package_id = p.id AND pv.version = requested.version
+           CROSS JOIN LATERAL (
+              SELECT am.metadata
+              FROM artifacts a
+              JOIN artifact_metadata am ON am.artifact_id = a.id
+              WHERE a.repository_id = p.repository_id AND NOT a.is_deleted
+                AND a.version = pv.version
+                AND (a.name = p.name OR (r.format = 'nuget' AND a.name = LOWER(p.name)))
+                AND NOT (r.format = 'helm' AND a.path LIKE '%.prov')
+                AND (a.quarantine_status IS NULL
+                     OR a.quarantine_status IN ('released','clean','unscanned','flagged')
+                     OR (a.quarantine_status = 'quarantined' AND a.quarantine_until <= NOW()))
+              ORDER BY (a.checksum_sha256 = pv.checksum_sha256) DESC, a.path, a.id
+              LIMIT 1
+           ) picked"#,
+    )
+    .bind(&ids)
+    .bind(&versions)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let documents = documents
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    for row in rows {
+        if let Some(doc) = documents.get(&row.id) {
+            catalog_metadata::project(&row.format, &mut row.metadata, doc);
+        }
+    }
+    Ok(())
 }
 
 /// Fill each row's `download_count` from the recorded download history
@@ -2236,6 +2287,38 @@ mod tests {
             .expect("seed package version");
 
             (package_id, checksum)
+        }
+
+        #[tokio::test]
+        async fn package_metadata_follows_visible_version_7700() {
+            let Some(f) = tdh::Fixture::setup("local", "npm").await else {
+                return;
+            };
+            let (pkg, _) = seed_backed_package(&f.pool, f.repo_id, "demo", "1.0.0").await;
+            let (_, latest) = seed_backed_package(&f.pool, f.repo_id, "demo", "2.0.0").await;
+            sqlx::query("INSERT INTO artifact_metadata (artifact_id, format, metadata)
+                SELECT id,'npm',jsonb_build_object('version_data', jsonb_build_object(
+                    'author', version, 'license','MIT','dependencies',jsonb_build_object('lib','^1'),
+                    'scripts',jsonb_build_object('postinstall','hidden')))
+                FROM artifacts WHERE repository_id=$1")
+                .bind(f.repo_id).execute(&f.pool).await.unwrap();
+            for (deleted, expected) in [(false, "2.0.0"), (true, "1.0.0")] {
+                set_deleted(&f.pool, f.repo_id, &latest, deleted).await;
+                for path in [
+                    format!("/{pkg}"),
+                    format!("/?repository_key={}", f.repo_key),
+                ] {
+                    let (status, body) = tdh::send(app(&f), tdh::get(path)).await;
+                    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let row = doc.pointer("/items/0").unwrap_or(&doc);
+                    assert_eq!(row["version"], expected);
+                    assert_eq!(row["metadata"]["author"], expected);
+                    assert_eq!(row["metadata"]["dependencies"]["lib"], "^1");
+                    assert!(row["metadata"].get("scripts").is_none());
+                }
+            }
+            f.teardown().await;
         }
 
         async fn set_deleted(pool: &sqlx::PgPool, repo_id: Uuid, checksum: &str, deleted: bool) {

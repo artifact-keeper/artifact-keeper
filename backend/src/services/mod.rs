@@ -23,6 +23,7 @@ pub mod build_service;
 pub mod bundle;
 pub mod cache_classifier;
 pub mod cache_invalidation;
+pub(crate) mod catalog_metadata;
 pub mod ci_oidc_service;
 pub mod cluster_lock;
 pub mod cluster_work;
