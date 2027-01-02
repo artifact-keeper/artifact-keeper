@@ -34,11 +34,12 @@ use crate::models::security::{RawFinding, RawPackage, Severity, VulnDbProvenance
 use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
-    cached_cli_version, capture_cli_version, fail_scan, format_grype_version,
-    is_oci_image_artifact, is_oci_manifest, join_oci_image_ref, own_scan_digest,
-    parse_grype_db_status, parse_oci_manifest_path, resolve_scan_reference, target_is_oci_manifest,
-    validate_trivy_purl, CatalogedComponent, ScanOutput, ScanReferenceResolution, ScanTarget,
-    ScanWorkspace, Scanner, VersionCache, WorkspaceGuard, VERSION_CACHE_MISS_TTL,
+    cached_cli_version, capture_cli_version, fail_scan, format_grype_db_build,
+    format_grype_version, is_oci_image_artifact, is_oci_manifest, join_oci_image_ref,
+    own_scan_digest, parse_grype_db_status, parse_oci_manifest_path, resolve_scan_reference,
+    target_is_oci_manifest, validate_trivy_purl, CatalogedComponent, ScanOutput,
+    ScanReferenceResolution, ScanTarget, ScanWorkspace, Scanner, VersionCache, WorkspaceGuard,
+    VERSION_CACHE_MISS_TTL,
 };
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 use crate::storage::StorageBackend;
@@ -752,15 +753,14 @@ pub struct GrypeScanner {
     /// does not pay an extra subprocess; failed probes expire after 60s so
     /// the field starts populating once the binary becomes available.
     cached_version: VersionCache,
-    /// CVE-DB build date from `grype db status`, e.g. `2026-08-10`, cached on
-    /// the same TTLs as [`Self::cached_version`] but apart from it: a failed
-    /// DB probe is retried after 60s instead of pinning a token without the
-    /// date for an hour.
-    cached_db_build: VersionCache,
+    /// Cache the build date and scan provenance against the same file
+    /// metadata, but independently: a short serve-path probe timing out
+    /// must not suppress the longer provenance check at scan time.
+    cached_db_build: GrypeDbStatusCache<String>,
     /// The last DB build date a probe returned, so a failed probe does not
     /// drop the date from the version token (see [`remember_db_build`]).
     last_db_build: std::sync::Mutex<Option<String>>,
-    cached_db_status: GrypeDbStatusCache,
+    cached_db_status: GrypeDbStatusCache<VulnDbProvenance>,
     /// Optional token minter for private-repo registry pulls (#2093). When
     /// wired, a registry-mode scan of a known repository injects a short-lived,
     /// single-repo-scoped JWT into grype's child process via
@@ -1020,20 +1020,20 @@ fn grype_db_env() -> Vec<(&'static str, String)> {
 }
 
 // Grype checks the database checksum when it reports status. A stat lets
-// scans share the checked provenance until the database changes. Retain the
-// short refresh window if Grype does not report a usable path.
+// callers reuse the build date or provenance until the database changes.
+// Keep a short refresh window if Grype does not report a usable path.
 const GRYPE_DB_STATUS_TTL: Duration = Duration::from_secs(300);
 const GRYPE_DB_STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
-struct GrypeDbStatusCache {
-    entry: tokio::sync::Mutex<Option<GrypeDbStatus>>,
+struct GrypeDbStatusCache<T> {
+    entry: tokio::sync::Mutex<Option<GrypeDbStatus<T>>>,
+    parse: fn(&str) -> Option<T>,
 }
 
-struct GrypeDbStatus {
+struct GrypeDbStatus<T> {
     checked_at: Instant,
     ttl: Option<Duration>,
-    provenance: Option<VulnDbProvenance>,
+    value: Option<T>,
     file: Option<GrypeDbFile>,
 }
 
@@ -1079,13 +1079,16 @@ fn grype_db_status_path(raw: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-impl GrypeDbStatusCache {
-    async fn provenance(
-        &self,
-        probe: impl Future<Output = Option<String>>,
-    ) -> Option<VulnDbProvenance> {
-        // Hold the lock through a refresh so concurrent scans never run the
-        // expensive status command for the same database at the same time.
+impl<T: Clone> GrypeDbStatusCache<T> {
+    fn new(parse: fn(&str) -> Option<T>) -> Self {
+        Self {
+            entry: tokio::sync::Mutex::new(None),
+            parse,
+        }
+    }
+
+    async fn get(&self, probe: impl Future<Output = Option<String>>) -> Option<T> {
+        // Hold the lock through a refresh so concurrent callers share a probe.
         let mut entry = self.entry.lock().await;
         let previous_file = entry.as_ref().and_then(|cached| cached.file.as_ref());
         let before = match previous_file {
@@ -1098,39 +1101,39 @@ impl GrypeDbStatusCache {
                     .ttl
                     .is_none_or(|ttl| cached.checked_at.elapsed() < ttl)
             {
-                return cached.provenance.clone();
+                return cached.value.clone();
             }
         }
 
         let started_at = SystemTime::now();
         let raw = probe.await;
-        let provenance = raw.as_deref().and_then(parse_grype_db_status);
+        let value = raw.as_deref().and_then(self.parse);
         let mut ttl = Some(VERSION_CACHE_MISS_TTL);
         let mut file = None;
-        if provenance.is_some() {
+        if value.is_some() {
             ttl = Some(GRYPE_DB_STATUS_TTL);
             if let Some(path) = raw.as_deref().and_then(grype_db_status_path) {
                 if let Some(after) = GrypeDbFile::read(path).await {
-                    let changed_during_probe = after.modified > started_at
-                        || previous_file.is_some_and(|previous| {
-                            previous.path == after.path && before.as_ref() != Some(&after)
-                        });
-                    if changed_during_probe {
-                        ttl = Some(VERSION_CACHE_MISS_TTL);
+                    // On the first probe or a new path, a prebuilt DB can
+                    // replace the one Grype read without a newer mtime.
+                    // Watch the file immediately, but only trust the result
+                    // indefinitely after matching stats bracket a probe.
+                    ttl = if before.as_ref() == Some(&after) && after.modified <= started_at {
+                        None
                     } else {
-                        file = Some(after);
-                        ttl = None;
-                    }
+                        Some(VERSION_CACHE_MISS_TTL)
+                    };
+                    file = Some(after);
                 }
             }
         }
         *entry = Some(GrypeDbStatus {
             checked_at: Instant::now(),
             ttl,
-            provenance: provenance.clone(),
+            value: value.clone(),
             file,
         });
-        provenance
+        value
     }
 }
 
@@ -1199,9 +1202,9 @@ impl GrypeScanner {
         Self {
             scan_workspace,
             cached_version: VersionCache::new(),
-            cached_db_build: VersionCache::new(),
+            cached_db_build: GrypeDbStatusCache::new(format_grype_db_build),
             last_db_build: std::sync::Mutex::new(None),
-            cached_db_status: GrypeDbStatusCache::default(),
+            cached_db_status: GrypeDbStatusCache::new(parse_grype_db_status),
             auth: None,
             scan_identity: None,
             scan_token_ttl_seconds: 300,
@@ -2273,16 +2276,17 @@ impl Scanner for GrypeScanner {
             format_grype_version(&raw)
         })
         .await?;
-        let probed = cached_cli_version(&self.cached_db_build, || async {
-            let status = crate::services::scanner_service::capture_cli_output_with_env(
-                &binary,
-                &["db", "status"],
-                &grype_db_env(),
-            )
-            .await?;
-            crate::services::scanner_service::format_grype_db_build(&status)
-        })
-        .await;
+        let probed = self
+            .cached_db_build
+            .get(async {
+                crate::services::scanner_service::capture_cli_output_with_env(
+                    &binary,
+                    &["db", "status"],
+                    &grype_db_env(),
+                )
+                .await
+            })
+            .await;
         let db_build = remember_db_build(&self.last_db_build, probed);
         Some(crate::services::scanner_service::compose_scanner_version(
             cli, db_build,
@@ -2298,7 +2302,7 @@ impl Scanner for GrypeScanner {
         use crate::services::scanner_service::capture_cli_output_with_timeout;
 
         self.cached_db_status
-            .provenance(async {
+            .get(async {
                 let env = grype_db_env();
                 match capture_cli_output_with_timeout(
                     &binary,
@@ -2492,12 +2496,18 @@ mod tests {
     use super::*;
     use crate::services::scanner_service::test_helpers::make_test_artifact;
 
+    impl<T> GrypeDbStatusCache<T> {
+        async fn age_by(&self, duration: Duration) {
+            self.entry.lock().await.as_mut().unwrap().checked_at -= duration;
+        }
+    }
+
     #[tokio::test]
     async fn test_grype_db_status_reuses_provenance_until_import_6937() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vulnerability.db");
         tokio::fs::write(&path, b"old database").await.unwrap();
-        let cache = GrypeDbStatusCache::default();
+        let cache = GrypeDbStatusCache::new(parse_grype_db_status);
         let probe = |schema| {
             let path = &path;
             async move {
@@ -2507,14 +2517,17 @@ mod tests {
                 )
             }
         };
-        let initial = cache.provenance(probe("v6.0.1")).await.unwrap();
+        let initial = cache.get(probe("v6.0.1")).await.unwrap();
         assert_eq!(initial.version, "grype-db-v6.0.1");
 
-        // Simulate an entry older than the previous five-minute refresh
-        // interval so the assertion proves the database stamp is used.
-        cache.entry.lock().await.as_mut().unwrap().checked_at -= GRYPE_DB_STATUS_TTL;
+        // Confirm the newly discovered path with a second, stable probe.
+        cache.age_by(VERSION_CACHE_MISS_TTL).await;
+        assert_eq!(cache.get(probe("v6.0.1")).await.as_ref(), Some(&initial));
+
+        // Once confirmed, an unchanged file outlives the refresh interval.
+        cache.age_by(GRYPE_DB_STATUS_TTL).await;
         let warm = cache
-            .provenance(async { panic!("unchanged database must not be checked again") })
+            .get(async { panic!("unchanged database must not be checked again") })
             .await;
         assert_eq!(warm, Some(initial));
 
@@ -2523,21 +2536,52 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::rename(replacement, &path).await.unwrap();
-        let imported = cache.provenance(probe("v6.0.2")).await.unwrap();
+        let imported = cache.get(probe("v6.0.2")).await.unwrap();
         assert_eq!(imported.version, "grype-db-v6.0.2");
 
         tokio::fs::remove_file(path).await.unwrap();
-        assert!(cache.provenance(async { None }).await.is_none());
+        assert!(cache.get(async { None }).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn grype_db_build_rechecks_prebuilt_imports_during_path_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = GrypeDbStatusCache::new(format_grype_db_build);
+        for name in ["first.db", "different.db"] {
+            let path = dir.path().join(name);
+            let replacement = dir.path().join("import.db");
+            std::fs::write(&path, "old").unwrap();
+            std::fs::write(&replacement, "new").unwrap();
+            let status = |day| {
+                Some(format!(
+                    "Path: {}\nBuilt: 2026-12-{day}T01:31:31Z",
+                    path.display()
+                ))
+            };
+            let initial = cache
+                .get(async {
+                    // Grype read the old DB, but our first stat sees its replacement.
+                    let old = status(11);
+                    std::fs::rename(&replacement, &path).unwrap();
+                    old
+                })
+                .await;
+            assert_eq!(initial.as_deref(), Some("2026-12-11"));
+            cache.age_by(VERSION_CACHE_MISS_TTL).await;
+            let confirmed = cache.get(async { status(12) }).await;
+            assert_eq!(confirmed.as_deref(), Some("2026-12-12"));
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[tokio::test]
     async fn test_grype_db_status_without_path_expires_6937() {
-        let cache = GrypeDbStatusCache::default();
+        let cache = GrypeDbStatusCache::new(parse_grype_db_status);
         let probe = |schema| async move { Some(format!("Schema: {schema}\nStatus: valid")) };
-        let initial = cache.provenance(probe("5")).await.unwrap();
+        let initial = cache.get(probe("5")).await.unwrap();
         assert_eq!(initial.version, "grype-db-v5");
-        cache.entry.lock().await.as_mut().unwrap().checked_at -= GRYPE_DB_STATUS_TTL;
-        let refreshed = cache.provenance(probe("6")).await.unwrap();
+        cache.age_by(GRYPE_DB_STATUS_TTL).await;
+        let refreshed = cache.get(probe("6")).await.unwrap();
         assert_eq!(refreshed.version, "grype-db-v6");
     }
 
@@ -6060,6 +6104,51 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_version_tracks_atomic_db_imports_without_reprobing_unchanged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("vulnerability.db");
+        std::fs::write(&db, "2026-12-11\n").unwrap();
+        let fake = dir.path().join("grype");
+        executable(
+            &fake,
+            r#"#!/bin/sh
+echo "$1" >> "${0%/*}/calls"
+if [ "$1" = db ]; then
+    db="${0%/*}/vulnerability.db"
+    read -r day < "$db" || exit 1
+    echo "Path: $db"
+    echo "Built: ${day}T01:31:31Z"
+else
+    echo 'grype 0.121.3'
+fi
+"#,
+        );
+        let scanner =
+            GrypeScanner::new(dir.path().to_string_lossy().into_owned()).with_binary(Some(fake));
+        let initial = scanner.version().await;
+        assert_eq!(initial.as_deref(), Some("grype-0.121.3+db-2026-12-11"));
+        assert_eq!(scanner.version().await, initial);
+
+        // Only the inode changes. Neither the CLI nor the DB cache has expired.
+        let replacement = dir.path().join("import.db");
+        std::fs::write(&replacement, "2026-12-12\n").unwrap();
+        let modified = db.metadata().unwrap().modified().unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(replacement, &db).unwrap();
+        let (first, second) = tokio::join!(scanner.version(), scanner.version());
+        assert_eq!(first.as_deref(), Some("grype-0.121.3+db-2026-12-12"));
+        assert_eq!(second, first);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "--version\ndb\ndb\n"
+        );
+    }
+
     /// A `grype db status` probe that fails after one that succeeded must not
     /// drop the DB date from the version token: a bare `grype-X` never equals a
     /// stored `grype-X+db-DATE`, so every cached proxy verdict would read as
@@ -6093,40 +6182,30 @@ mod tests {
             Some("grype-0.121.3+db-2026-12-11")
         );
 
-        // The DB probe now fails, and the cached version has expired.
+        // The DB probe now fails after a pathless status expires.
         std::fs::write(&db_down, b"").expect("db-down marker");
-        let expired =
-            crate::services::scanner_service::VERSION_CACHE_HIT_TTL + Duration::from_secs(1);
-        scanner
-            .cached_version
-            .set_with_age(Some("grype-0.121.3".to_string()), expired)
-            .await;
-        scanner
-            .cached_db_build
-            .set_with_age(Some("2026-12-11".to_string()), expired)
-            .await;
+        scanner.cached_db_build.age_by(GRYPE_DB_STATUS_TTL).await;
         assert_eq!(
             scanner.version().await.as_deref(),
             Some("grype-0.121.3+db-2026-12-11"),
             "a failed DB probe keeps the last date"
         );
-        assert_eq!(
-            scanner.cached_db_build.peek().await,
-            Some(None),
-            "the failed probe is cached as a miss, so it is retried after the miss TTL"
-        );
+        {
+            let entry = scanner.cached_db_build.entry.lock().await;
+            let miss = entry.as_ref().unwrap();
+            assert!(miss.value.is_none());
+            assert_eq!(miss.ttl, Some(VERSION_CACHE_MISS_TTL));
+        }
 
         // A process that never got a date reports the bare CLI token.
         let cold = GrypeScanner::new(ws).with_binary(Some(fake));
         assert_eq!(cold.version().await.as_deref(), Some("grype-0.121.3"));
-        assert_eq!(cold.cached_db_build.peek().await, Some(None));
 
         // Once the DB probe works again, the next probe after the miss TTL
         // restores the date.
         std::fs::remove_file(&db_down).expect("remove db-down marker");
-        cold.cached_db_build
-            .set_with_age(None, VERSION_CACHE_MISS_TTL + Duration::from_secs(1))
-            .await;
+        assert_eq!(cold.version().await.as_deref(), Some("grype-0.121.3"));
+        cold.cached_db_build.age_by(VERSION_CACHE_MISS_TTL).await;
         assert_eq!(
             cold.version().await.as_deref(),
             Some("grype-0.121.3+db-2026-12-11")
