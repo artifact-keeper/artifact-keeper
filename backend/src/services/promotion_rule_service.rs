@@ -3,6 +3,8 @@
 //! Manages auto-promotion rules and evaluates artifacts against rule criteria
 //! to determine if they can be automatically promoted from staging to release.
 
+use std::future::Future;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -67,8 +69,12 @@ pub struct AutoPromotionResult {
     pub rule_id: Uuid,
     pub rule_name: String,
     pub artifact_id: Uuid,
+    /// Whether the artifact was actually promoted by the caller's promote
+    /// callback. False when the rule's criteria failed or the promotion was
+    /// refused by another gate.
     pub promoted: bool,
     pub target_repo_id: Uuid,
+    /// Criteria the rule found unmet; empty when the rule passed.
     pub violations: Vec<String>,
     /// See [`RuleEvaluationResult::warnings`].
     pub warnings: Vec<String>,
@@ -554,9 +560,9 @@ impl PromotionRuleService {
     /// preserves the historical default-allow behavior for repos with no rules).
     ///
     /// Note: this is independent of `auto_promote`. `auto_promote` governs the
-    /// (currently unused) background auto-promotion daemon; a manually-triggered
-    /// promotion must respect any enabled rule for the pair regardless of that
-    /// flag. `is_enabled = false` rules are skipped (they are disabled). Reuses
+    /// background auto-promotion worker (#7404); a manually-triggered promotion
+    /// must respect any enabled rule for the pair regardless of that flag.
+    /// `is_enabled = false` rules are skipped (they are disabled). Reuses
     /// [`Self::evaluate_artifact`] so the live gate and the advisory dry-run can
     /// never diverge.
     pub async fn evaluate_for_promotion(
@@ -594,14 +600,39 @@ impl PromotionRuleService {
         Ok((failing, warned))
     }
 
-    /// Find all enabled rules for a source repository, evaluate each against the
-    /// given artifact, and return results. Actual promotion is left to the caller
-    /// to avoid coupling storage concerns into this service.
-    pub async fn try_auto_promote(
+    /// All enabled `auto_promote` rules, oldest first. Read by the background
+    /// worker (#7404) to discover the source repositories and targets to sweep.
+    pub async fn list_auto_promote_rules(&self) -> Result<Vec<PromotionRule>> {
+        sqlx::query_as::<_, PromotionRule>(
+            r#"
+            SELECT * FROM promotion_rules
+            WHERE is_enabled = true AND auto_promote = true
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Find all enabled `auto_promote` rules for a source repository, evaluate
+    /// each against the given artifact, and call `promote` for every rule whose
+    /// criteria pass. The callback receives `(artifact_id, source_repo_id,
+    /// target_repo_id, rule_name)` and returns whether the artifact was actually
+    /// promoted; supplying it from the API layer lets the worker reuse the manual
+    /// promotion stack (quality gate, policies, approval, holds, audit and
+    /// scan-state carry-over) without coupling this service to the HTTP handler.
+    /// Unscanned artifacts fail closed on CVE rules before `promote` is called.
+    pub async fn try_auto_promote<F, Fut>(
         &self,
         artifact_id: Uuid,
         source_repo_id: Uuid,
-    ) -> Result<Vec<AutoPromotionResult>> {
+        promote: F,
+    ) -> Result<Vec<AutoPromotionResult>>
+    where
+        F: Fn(Uuid, Uuid, Uuid, String) -> Fut,
+        Fut: Future<Output = Result<bool>>,
+    {
         let rules: Vec<PromotionRule> = sqlx::query_as::<_, PromotionRule>(
             r#"
             SELECT * FROM promotion_rules
@@ -618,12 +649,23 @@ impl PromotionRuleService {
 
         for rule in &rules {
             let eval = self.evaluate_artifact(artifact_id, rule, false).await?;
+            let promoted = if eval.passed {
+                promote(
+                    artifact_id,
+                    rule.source_repo_id,
+                    rule.target_repo_id,
+                    rule.name.clone(),
+                )
+                .await?
+            } else {
+                false
+            };
 
             results.push(AutoPromotionResult {
                 rule_id: rule.id,
                 rule_name: rule.name.clone(),
                 artifact_id,
-                promoted: eval.passed,
+                promoted,
                 target_repo_id: rule.target_repo_id,
                 violations: eval.violations,
                 warnings: eval.warnings,

@@ -1417,6 +1417,14 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         runtime_shutdown_token.clone(),
     );
 
+    // #7404: sweep enabled `auto_promote` rules and drive eligible artifacts
+    // through the manual promotion handler, so automatic promotions honour the
+    // same gates, audit and approval requirements.
+    artifact_keeper_backend::api::handlers::auto_promotion::spawn(
+        state.clone(),
+        runtime_shutdown_token.clone(),
+    );
+
     // #5177: keep each scanner's vulnerability-database age (API + gauges)
     // current and warn when it passes SCAN_VULN_DB_MAX_AGE_HOURS.
     artifact_keeper_backend::services::vuln_db_status::spawn_refresher(
