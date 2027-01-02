@@ -19010,6 +19010,9 @@ pub(crate) async fn oci_registry_rate_limit_middleware(
         && headers.contains_key(AUTHORIZATION)
         && !is_anonymous_token(&headers)
     {
+        if let Some(refusal) = state.registry.precheck_oci_ip(&request) {
+            return refusal;
+        }
         let authorization = headers
             .get(AUTHORIZATION)
             .cloned()
