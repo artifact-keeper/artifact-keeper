@@ -4885,4 +4885,121 @@ mod tests {
         }
         assert!(failures.is_empty(), "{failures:#?}");
     }
+
+    // -----------------------------------------------------------------------
+    // IAM route guard (#4214).
+    // Non-enforcing: reads the OpenAPI declarations and the assembled router,
+    // and changes no request behavior.
+    // -----------------------------------------------------------------------
+    mod iam_route_guard {
+        use crate::api::authz::registry::{compare_with_live, RouteKey, RouteRegistry};
+        use crate::api::authz::route_inventory::{
+            assert_matches_baseline, enumerate_routes, live_api_v1_routes,
+        };
+        use crate::api::handlers::repository_labels::repo_labels_router;
+        use crate::api::route_inventory::full_router;
+        use axum::{routing::get, Router};
+        use std::collections::BTreeSet;
+
+        const PROBE: &str = "/api/v1/zz-guard-probe";
+
+        fn probe_key() -> RouteKey {
+            ("GET".to_string(), PROBE.to_string())
+        }
+
+        /// The production router plus one route nobody declared.
+        fn router_with_probe() -> Router {
+            full_router().route(PROBE, get(|| async {}))
+        }
+
+        fn registry() -> RouteRegistry {
+            RouteRegistry::from_api_doc(&crate::api::openapi::build_openapi()).unwrap_or_else(
+                |errors| {
+                    let lines: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+                    panic!("invalid authorization declarations:\n{}", lines.join("\n"))
+                },
+            )
+        }
+
+        /// Routes under `/:key/labels` of the repositories nest.
+        fn label_routes(routes: BTreeSet<RouteKey>) -> BTreeSet<RouteKey> {
+            let root = "/api/v1/repositories/:key/labels";
+            routes
+                .into_iter()
+                .filter(|(_, path)| {
+                    path.strip_prefix(root)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+                .collect()
+        }
+
+        /// The guard: declarations and the live router agree in both directions,
+        /// and the undeclared remainder is exactly the reviewed baseline.
+        #[tokio::test]
+        async fn api_v1_declarations_match_the_live_router() {
+            let live = live_api_v1_routes(&full_router());
+            assert!(
+                live.len() >= 200,
+                "route enumeration found only {} /api/v1 routes",
+                live.len()
+            );
+            let coverage = compare_with_live(&registry(), &live);
+            assert!(
+                coverage.stale.is_empty(),
+                "declared operations with no live route: {:#?}",
+                coverage.stale
+            );
+            assert_matches_baseline(&coverage.uncovered);
+        }
+
+        /// Every route of the label router is declared, and every declaration
+        /// under its paths is served. Other modules' declarations are ignored.
+        #[tokio::test]
+        async fn label_declarations_match_the_label_router() {
+            let nest = |router| Router::new().nest("/api/v1/repositories", router);
+            let declared = label_routes(registry().declared_keys());
+            assert_eq!(enumerate_routes(&nest(repo_labels_router())), declared);
+            assert!(declared.is_subset(&live_api_v1_routes(&full_router())));
+
+            // Negative control: an extra route must break the equality.
+            let extra = repo_labels_router().route("/:key/labels-extra", get(|| async {}));
+            assert_ne!(enumerate_routes(&nest(extra)), declared);
+        }
+
+        #[tokio::test]
+        async fn an_added_route_is_detected_as_uncovered() {
+            let registry = registry();
+            let before = compare_with_live(&registry, &live_api_v1_routes(&full_router()));
+            let after = compare_with_live(&registry, &live_api_v1_routes(&router_with_probe()));
+            let added: Vec<_> = after.uncovered.difference(&before.uncovered).collect();
+            assert_eq!(added, [&probe_key()]);
+        }
+
+        #[tokio::test]
+        async fn a_stale_declaration_is_detected() {
+            let registry = registry();
+            // A router that serves none of the declared routes.
+            let coverage = compare_with_live(&registry, &[probe_key()].into());
+            assert_eq!(coverage.stale, registry.declared_keys());
+        }
+
+        /// Uses a route of its own, so it holds when the baseline is empty.
+        #[tokio::test]
+        async fn annotating_a_route_shrinks_the_uncovered_set() {
+            let live = live_api_v1_routes(&router_with_probe());
+            let before = compare_with_live(&registry(), &live).uncovered;
+            assert!(before.contains(&probe_key()));
+
+            // The same document with the route declared, as an annotation would.
+            let mut doc = serde_json::to_value(crate::api::openapi::build_openapi()).unwrap();
+            doc["paths"][PROBE] =
+                serde_json::json!({"get": {"x-auth-requirement": "authenticated"}});
+            let declared = RouteRegistry::from_openapi(&doc).unwrap();
+            let after = compare_with_live(&declared, &live).uncovered;
+
+            let removed: Vec<_> = before.difference(&after).collect();
+            assert_eq!(removed, [&probe_key()]);
+            assert!(after.is_subset(&before));
+        }
+    }
 }

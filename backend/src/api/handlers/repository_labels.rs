@@ -150,6 +150,7 @@ async fn reevaluate_sync_policies(db: &sqlx::PgPool, repo_id: Uuid) {
 #[utoipa::path(
     get,
     operation_id = "list_repo_labels",
+    extensions(("x-required-permission" = json!("repository.read")), ("x-resource" = json!("repo:key"))),
     path = "/{key}/labels",
     context_path = "/api/v1/repositories",
     tag = "repository-labels",
@@ -186,6 +187,7 @@ async fn list_labels(
 #[utoipa::path(
     put,
     operation_id = "set_repo_labels",
+    extensions(("x-required-permission" = json!("repository.label.manage")), ("x-resource" = json!("repo:key"))),
     path = "/{key}/labels",
     context_path = "/api/v1/repositories",
     tag = "repository-labels",
@@ -229,6 +231,7 @@ async fn set_labels(
 #[utoipa::path(
     post,
     operation_id = "add_repo_label",
+    extensions(("x-required-permission" = json!("repository.label.manage")), ("x-resource" = json!("repo:key"))),
     path = "/{key}/labels/{label_key}",
     context_path = "/api/v1/repositories",
     tag = "repository-labels",
@@ -266,6 +269,7 @@ async fn add_label(
 #[utoipa::path(
     delete,
     operation_id = "delete_repo_label",
+    extensions(("x-required-permission" = json!("repository.label.manage")), ("x-resource" = json!("repo:key"))),
     path = "/{key}/labels/{label_key}",
     context_path = "/api/v1/repositories",
     tag = "repository-labels",
@@ -299,6 +303,7 @@ async fn delete_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Cross-tenant authz guard (xtenant-write-authz-systemic). The labels
     /// surface lives under the /repositories nest, which is NOT covered by
@@ -583,7 +588,7 @@ mod tests {
                 })
             })
             .collect();
-        let json = serde_json::json!({ "labels": labels });
+        let json = json!({ "labels": labels });
         let req: SetLabelsRequest = serde_json::from_value(json).unwrap();
         assert_eq!(req.labels.len(), 100);
         assert_eq!(req.labels[99].key, "label-99");
@@ -766,5 +771,34 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, user_id).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The merged OpenAPI document keeps the authorization declarations of the
+    /// four label operations.
+    #[test]
+    fn openapi_preserves_authz_extensions() {
+        use crate::api::authz::declaration::RouteRequirement;
+        use crate::api::authz::registry::RouteRegistry;
+
+        let registry = RouteRegistry::from_api_doc(&crate::api::openapi::build_openapi())
+            .expect("valid authorization declarations");
+        let labels = "/api/v1/repositories/:key/labels";
+        let label = "/api/v1/repositories/:key/labels/:label_key";
+        for (method, path, expected) in [
+            ("GET", labels, "repository.read"),
+            ("PUT", labels, "repository.label.manage"),
+            ("POST", label, "repository.label.manage"),
+            ("DELETE", label, "repository.label.manage"),
+        ] {
+            let Some(RouteRequirement::Permission {
+                permission,
+                resolver,
+            }) = registry.requirement(method, path)
+            else {
+                panic!("no permission declared for {method} {path}");
+            };
+            assert_eq!(permission.id(), expected, "{method} {path}");
+            assert_eq!(resolver.id, "repo:key", "{method} {path}");
+        }
     }
 }
