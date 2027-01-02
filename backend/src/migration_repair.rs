@@ -613,6 +613,10 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (484, "idx_scan_results_source_scan_id"),
     (485, "idx_cve_history_scan_result_id"),
     (503, "idx_sync_tasks_content_sha256"),
+    (511, "idx_mbr_repo_blob_mf"),
+    (512, "idx_mbr_repo_manifest"),
+    (513, "idx_oci_tags_repo_manifest"),
+    (514, "idx_oci_manifest_refs_repo_child"),
 ];
 
 /// The index names from `table` whose migration version is not in
