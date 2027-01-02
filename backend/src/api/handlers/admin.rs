@@ -2531,7 +2531,7 @@ fn audit_cleanup_applies(requested: Option<bool>, audit_retention_days: i32) -> 
 )]
 pub async fn run_cleanup(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Json(request): Json<CleanupRequest>,
 ) -> Result<Json<CleanupResponse>> {
     let mut result = CleanupResponse {
@@ -2547,8 +2547,9 @@ pub async fn run_cleanup(
     if audit_cleanup_applies(request.cleanup_audit_logs, settings.audit_retention_days) {
         use crate::services::audit_service::AuditService;
         let audit_service = AuditService::new(state.db.clone());
-        result.audit_logs_deleted =
-            audit_service.cleanup(settings.audit_retention_days).await? as i64;
+        result.audit_logs_deleted = audit_service
+            .cleanup_as(settings.audit_retention_days, Some(auth.user_id))
+            .await? as i64;
     }
 
     if request.cleanup_old_backups.unwrap_or(false) {
@@ -2581,6 +2582,15 @@ pub async fn run_cleanup(
             sweep_orphan_staging_files(&state.config.storage_path, 24).await;
     }
 
+    use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+    let entry = AuditEntry::new(AuditAction::CleanupRun, ResourceType::Maintenance)
+        .user(auth.user_id)
+        .details(serde_json::json!({
+            "audit_requested": request.cleanup_audit_logs.unwrap_or(false),
+            "retention_days": settings.audit_retention_days,
+            "counts": &result,
+        }));
+    AuditService::new(state.db.clone()).log(entry).await?;
     Ok(Json(result))
 }
 

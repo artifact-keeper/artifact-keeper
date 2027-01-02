@@ -139,6 +139,11 @@ impl AuditAction {
             | AuditAction::PeerUnregistered
             | AuditAction::PeerSyncStarted
             | AuditAction::PeerSyncCompleted
+            | AuditAction::AlertSuppressed
+            | AuditAction::HealthCheckRun
+            | AuditAction::StorageGcRun
+            | AuditAction::CleanupRun
+            | AuditAction::AuditLogsDeleted
             | AuditAction::SettingChanged
             | AuditAction::PluginInstalled
             | AuditAction::PluginUninstalled

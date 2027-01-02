@@ -2614,13 +2614,13 @@ async fn sync_one_federated_group(
     provider_id: Uuid,
     source: &str,
     name: &str,
-) -> Result<Option<Uuid>> {
+) -> Result<Option<(Uuid, bool)>> {
     let group_id = ensure_federated_group(&mut *conn, provider_id, source, name).await?;
     let Some(group_id) = group_id else {
         return Ok(None);
     };
 
-    sqlx::query(
+    let insert = sqlx::query(
         r#"
             INSERT INTO user_group_members (user_id, group_id)
             VALUES ($1, $2)
@@ -2633,7 +2633,7 @@ async fn sync_one_federated_group(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(Some(group_id))
+    Ok(Some((group_id, insert.rows_affected() == 1)))
 }
 
 pub(crate) async fn sync_federated_groups_to_local_groups(
@@ -2643,6 +2643,16 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
     source: &str,
     idp_groups: &[String],
 ) -> Result<()> {
+    use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+    let event = |action, group| {
+        AuditEntry::new(action, ResourceType::Group)
+            .resource(group)
+            .details(serde_json::json!({
+                "user_id": user_id, "provider_id": provider_id, "source": source,
+            }))
+            .system_actor("system:idp_group_sync")
+    };
+    let mut events = Vec::new();
     let mut tx = pool
         .begin()
         .await
@@ -2687,7 +2697,10 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
         match sync_one_federated_group(&mut tx, user_id, provider_id, source, name).await {
             // (savepoint bookkeeping below keeps one bad group from poisoning
             // the transaction the rest of the sync runs in)
-            Ok(Some(group_id)) => {
+            Ok(Some((group_id, added))) => {
+                if added {
+                    events.push(event(AuditAction::GroupMembersAdded, group_id));
+                }
                 sqlx::query(sqlx::AssertSqlSafe(&*format!(
                     "RELEASE SAVEPOINT {GROUP_SYNC_SAVEPOINT}"
                 )))
@@ -2739,7 +2752,7 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
     // external_source = source AND external_provider_id = provider_id so we
     // never strip membership in operator-managed groups, groups owned by
     // other IdPs, or groups managed by the other protocol (SAML vs OIDC).
-    sqlx::query(
+    let removed = sqlx::query_scalar::<_, Uuid>(
         r#"
         DELETE FROM user_group_members
         WHERE user_id = $1
@@ -2748,21 +2761,30 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
               WHERE external_source = $4
                 AND external_provider_id = $2
                 AND NOT (id = ANY($3))
-          )
+          ) RETURNING group_id
         "#,
     )
     .bind(user_id)
     .bind(provider_id)
     .bind(&current_group_ids)
     .bind(source)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
+    events.extend(
+        removed
+            .into_iter()
+            .map(|group| event(AuditAction::GroupMembersRemoved, group)),
+    );
+    AuditService::insert_batch_rows_on(&mut *tx, &events).await?;
     tx.commit()
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+    for entry in events {
+        crate::services::audit_export::emit_entry(&entry);
+    }
     Ok(())
 }
 
@@ -6360,6 +6382,19 @@ mod tests {
             assert!(user_is_in_group(&pool, user_id, devops_id).await);
             assert!(!user_is_in_group(&pool, user_id, qa_id).await);
 
+            // The retained membership must not produce another add.
+            let counts: (i64, i64) = sqlx::query_as(
+                "SELECT count(*) FILTER (WHERE action = 'GROUP_MEMBERS_ADDED'), \
+                 count(*) FILTER (WHERE action = 'GROUP_MEMBERS_REMOVED') FROM audit_log \
+                 WHERE details->>'provider_id' = $1 AND details->>'user_id' = $2 \
+                 AND details->>'actor' = 'system:idp_group_sync' AND details->>'source' = 'ldap'",
+            )
+            .bind(provider_id.to_string())
+            .bind(user_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(counts, (2, 1));
             cleanup_groups(&pool, &[devops_id, qa_id]).await;
             cleanup_user(&pool, user_id).await;
         }

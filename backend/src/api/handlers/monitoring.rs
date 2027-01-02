@@ -105,6 +105,8 @@ pub async fn get_alert_states(State(state): State<SharedState>) -> Result<Json<V
 pub struct SuppressRequest {
     pub service_name: String,
     pub until: DateTime<Utc>,
+    /// Optional operator rationale for the audit trail (at most 512 characters).
+    pub reason: Option<String>,
 }
 
 /// POST /api/v1/admin/monitoring/alerts/suppress
@@ -131,7 +133,12 @@ pub async fn suppress_alert(
     }
     let monitor = HealthMonitorService::new(state.db.clone(), MonitorConfig::default());
     monitor
-        .suppress_alerts(&payload.service_name, payload.until)
+        .suppress_alerts_as(
+            &payload.service_name,
+            payload.until,
+            auth.user_id,
+            payload.reason.as_deref(),
+        )
         .await?;
     Ok(())
 }
@@ -159,6 +166,18 @@ pub async fn run_health_check(
     let monitor = HealthMonitorService::new(state.db.clone(), MonitorConfig::default());
     let results = monitor
         .check_all_services(&state.config, Some(&state.storage))
+        .await?;
+    use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+    let statuses: Vec<_> = results
+        .iter()
+        .map(|r| (&r.service_name, &r.status))
+        .collect();
+    AuditService::new(state.db.clone())
+        .log(
+            AuditEntry::new(AuditAction::HealthCheckRun, ResourceType::Monitoring)
+                .user(auth.user_id)
+                .details(serde_json::json!({"service_statuses": statuses})),
+        )
         .await?;
     Ok(Json(results))
 }

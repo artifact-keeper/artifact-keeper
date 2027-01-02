@@ -766,14 +766,39 @@ impl HealthMonitorService {
     }
 
     /// Suppress alerts for a service until a given time.
-    pub async fn suppress_alerts(&self, service_name: &str, until: DateTime<Utc>) -> Result<()> {
-        sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
-            .bind(service_name)
-            .bind(until)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
+    pub async fn suppress_alerts_as(
+        &self,
+        service_name: &str,
+        until: DateTime<Utc>,
+        actor: uuid::Uuid,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        use super::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+        if reason.is_some_and(|r| r.chars().count() > 512) {
+            return Err(AppError::Validation(
+                "Suppression reason exceeds 512 characters".into(),
+            ));
+        }
+        let mut tx = self.db.begin().await?;
+        let changed =
+            sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
+                .bind(service_name)
+                .bind(until)
+                .execute(&mut *tx)
+                .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let entry = AuditEntry::new(AuditAction::AlertSuppressed, ResourceType::Monitoring)
+            .user(actor)
+            .details(serde_json::json!({
+                "service": service_name, "until": until, "reason": reason,
+                "duration_seconds": (until - Utc::now()).num_seconds().max(0),
+            }));
+        AuditService::insert_batch_rows_on(&mut *tx, std::slice::from_ref(&entry)).await?;
+        tx.commit().await?;
+        super::audit_export::emit_entry(&entry);
         Ok(())
     }
 
@@ -866,6 +891,49 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use serde_json::json;
+
+    #[tokio::test]
+    async fn alert_suppression_records_duration_actor_and_reason_5755() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (actor, _) = tdh::create_user(&pool).await;
+        let name = format!("audit-{}", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO alert_state (service_name, current_status, consecutive_failures) \
+             VALUES ($1, 'healthy', 0)",
+        )
+        .bind(&name)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let monitor = HealthMonitorService::new(pool.clone(), MonitorConfig::default());
+        let until = Utc::now() + chrono::Duration::minutes(10);
+        monitor
+            .suppress_alerts_as(&name, until, actor, Some("maintenance"))
+            .await
+            .unwrap();
+        let details: serde_json::Value = sqlx::query_scalar(
+            "SELECT details FROM audit_log WHERE user_id = $1 AND action = 'ALERT_SUPPRESSED' \
+             AND details->>'service' = $2",
+        )
+        .bind(actor)
+        .bind(&name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(details["reason"], "maintenance");
+        assert_eq!(details["until"], json!(until));
+        assert!(details["duration_seconds"].as_i64().unwrap() > 0);
+        sqlx::query("DELETE FROM alert_state WHERE service_name = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::cleanup_user(&pool, actor).await;
+    }
 
     // -----------------------------------------------------------------------
     // MonitorConfig Default tests
