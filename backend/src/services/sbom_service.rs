@@ -465,7 +465,7 @@ fn cve_drilldown_sql(scope: FindingScope) -> String {
     format!(
         r#"{cte}
 , page AS (
-    SELECT v.artifact_id, v.advisory, v.severity_rank, v.acknowledged,
+    SELECT v.artifact_id, v.finding_artifact_ids, v.advisory, v.severity_rank, v.acknowledged,
            a.path AS artifact_path, a.repository_id,
            COUNT(*) OVER () AS total
     FROM vulnerabilities v
@@ -504,14 +504,21 @@ SELECT
 FROM page pg
 JOIN repositories r ON r.id = pg.repository_id
 LEFT JOIN LATERAL (
-    SELECT (ARRAY_AGG(sf.title ORDER BY sf.created_at DESC))[1] AS title,
-           (ARRAY_AGG(sf.affected_component ORDER BY sf.created_at DESC))[1]
+    -- Show the linked tag's component but keep the earliest expiry across
+    -- the whole advisory, since any alias can reopen it.
+    SELECT (ARRAY_AGG(sf.title ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1] AS title,
+           (ARRAY_AGG(sf.affected_component ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1]
                AS affected_component,
-           (ARRAY_AGG(sf.affected_version ORDER BY sf.created_at DESC))[1]
+           (ARRAY_AGG(sf.affected_version ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1]
                AS affected_version,
-           (ARRAY_AGG(sf.fixed_version ORDER BY sf.created_at DESC))[1]
+           (ARRAY_AGG(sf.fixed_version ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1]
                AS fixed_version,
-           (ARRAY_AGG(sf.source_url ORDER BY sf.created_at DESC))[1] AS source_url,
+           (ARRAY_AGG(sf.source_url ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1] AS source_url,
            (ARRAY_AGG(sf.acknowledged_by ORDER BY sf.acknowledged_at DESC NULLS LAST)
                FILTER (WHERE sf.is_acknowledged))[1] AS acknowledged_by_id,
            (ARRAY_AGG(sf.acknowledged_reason ORDER BY sf.acknowledged_at DESC NULLS LAST)
@@ -522,13 +529,13 @@ LEFT JOIN LATERAL (
            MIN(sf.created_at) AS first_in_latest
     FROM scan_findings_effective sf
     JOIN latest_scans ls ON ls.id = sf.scan_result_id
-    WHERE sf.artifact_id = pg.artifact_id
+    WHERE sf.artifact_id = ANY(pg.finding_artifact_ids)
       AND {key} = pg.advisory
 ) d ON TRUE
 LEFT JOIN LATERAL (
     SELECT MIN(sf.created_at) AS first_seen
     FROM scan_findings sf
-    WHERE sf.artifact_id = pg.artifact_id
+    WHERE sf.artifact_id = ANY(pg.finding_artifact_ids)
       AND {key} = pg.advisory
 ) fs ON TRUE
 LEFT JOIN users u ON u.id = d.acknowledged_by_id
@@ -544,28 +551,53 @@ ORDER BY pg.severity_rank DESC, pg.artifact_path, pg.advisory, pg.artifact_id
 }
 
 /// `group_by=artifact` roll-up of [`cve_drilldown_sql`]: same CTE, same
-/// filters, same binds, one row per affected artifact. `total` counts
-/// artifacts here, because that is what the page is over.
+/// filters, same binds, one row per affected artifact or OCI manifest.
 fn cve_drilldown_by_artifact_sql(scope: FindingScope) -> String {
     let n = usize::from(!matches!(scope, FindingScope::All));
     format!(
         r#"{cte}
+, candidates AS (
+    -- For each filtered advisory, prefer tags where it is still actionable.
+    -- A fully acknowledged advisory can be viewed through any reporting tag.
+    SELECT a.repository_id, v.oci_image, v.oci_checksum, v.advisory, v.severity_rank,
+           tag.id, COUNT(*) FILTER (WHERE NOT v.acknowledged) OVER w AS open_coverage,
+           COUNT(*) OVER w AS coverage,
+           CASE WHEN tag.id = v.artifact_id THEN v.severity_rank END AS preferred_rank
+    FROM vulnerabilities v
+    JOIN artifacts a ON a.id = v.artifact_id
+    CROSS JOIN LATERAL UNNEST(COALESCE(v.open_artifact_ids, v.finding_artifact_ids)) tag(id)
+    WHERE (${rank}::int IS NULL OR v.severity_rank = ${rank})
+      AND (${ack}::bool IS NULL OR v.acknowledged = ${ack})
+    WINDOW w AS (PARTITION BY tag.id)
+), grouped AS (
+    -- Tags may have disjoint scans. Prefer open coverage, then total coverage.
+    -- Break ties with the highest-severity advisory's own preferred tag.
+    SELECT
+        (ARRAY_AGG(id ORDER BY open_coverage DESC, coverage DESC,
+                   preferred_rank DESC NULLS LAST, id))[1] AS artifact_id,
+        repository_id,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 4) AS critical,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 3) AS high,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 2) AS medium,
+        COUNT(DISTINCT advisory) FILTER (WHERE severity_rank = 1) AS low,
+        COUNT(DISTINCT advisory) AS artifact_total
+    FROM candidates
+    GROUP BY repository_id, oci_image, oci_checksum,
+             CASE WHEN oci_image IS NULL THEN id END
+)
 SELECT
-    v.artifact_id,
+    g.artifact_id,
     a.path AS artifact_path,
-    a.repository_id,
-    COUNT(*) FILTER (WHERE v.severity_rank = 4) AS critical,
-    COUNT(*) FILTER (WHERE v.severity_rank = 3) AS high,
-    COUNT(*) FILTER (WHERE v.severity_rank = 2) AS medium,
-    COUNT(*) FILTER (WHERE v.severity_rank = 1) AS low,
-    COUNT(*) AS artifact_total,
+    g.repository_id,
+    g.critical,
+    g.high,
+    g.medium,
+    g.low,
+    g.artifact_total,
     COUNT(*) OVER () AS total
-FROM vulnerabilities v
-JOIN artifacts a ON a.id = v.artifact_id
-WHERE (${rank}::int IS NULL OR v.severity_rank = ${rank})
-  AND (${ack}::bool IS NULL OR v.acknowledged = ${ack})
-GROUP BY v.artifact_id, a.path, a.repository_id
-ORDER BY critical DESC, high DESC, medium DESC, low DESC, a.path, v.artifact_id
+FROM grouped g
+JOIN artifacts a ON a.id = g.artifact_id
+ORDER BY critical DESC, high DESC, medium DESC, low DESC, a.path, g.artifact_id
 LIMIT ${limit} OFFSET ${offset}
 "#,
         cte = vulnerabilities_cte(scope),
@@ -2242,7 +2274,7 @@ mod tests {
             "ORDER BY v.severity_rank DESC, a.path, v.advisory, v.artifact_id\n    LIMIT"
         ));
         assert!(cve_drilldown_by_artifact_sql(FindingScope::All)
-            .contains("low DESC, a.path, v.artifact_id\nLIMIT"));
+            .contains("low DESC, a.path, g.artifact_id\nLIMIT"));
     }
 
     // -----------------------------------------------------------------------
