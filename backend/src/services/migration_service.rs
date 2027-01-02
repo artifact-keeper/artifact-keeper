@@ -9,7 +9,12 @@ use thiserror::Error;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
-use crate::models::migration::{MigrationItemType, MigrationJobStatus};
+use crate::models::migration::{
+    MigrationConfig, MigrationHistoryCoverage, MigrationHistoryStatus, MigrationIdentityAssessment,
+    MigrationIdentityAssessmentStatus, MigrationIdentityAssessments,
+    MigrationIdentityExecutionStatus, MigrationIdentityPhase, MigrationIdentityReport,
+    MigrationItemType, MigrationJobStatus,
+};
 use crate::services::artifactory_client::{
     ArtifactoryAuth, ArtifactoryClient, ArtifactoryClientConfig, RepositoryConfig,
     RepositoryListItem,
@@ -1049,19 +1054,30 @@ impl MigrationService {
         job_id: Uuid,
         warning: &str,
     ) -> Result<bool, MigrationError> {
+        self.record_job_warning_replacing(job_id, warning, "").await
+    }
+
+    /// Replace only a warning that the caller can reproduce exactly.
+    async fn record_job_warning_replacing(
+        &self,
+        job_id: Uuid,
+        warning: &str,
+        previous_warning: &str,
+    ) -> Result<bool, MigrationError> {
         let result = sqlx::query(
             r#"
             UPDATE migration_jobs
             SET error_summary = $1
             WHERE id = $2
               AND status NOT IN ('paused', 'cancelled')
-              AND COALESCE(error_summary, '') = ''
+              AND COALESCE(error_summary, '') IN ('', $4)
               AND ($3::uuid IS NULL OR claim_token = $3)
             "#,
         )
         .bind(warning)
         .bind(job_id)
         .bind(self.claim_token)
+        .bind(previous_warning)
         .execute(&self.db)
         .await?;
 
@@ -1366,20 +1382,20 @@ impl MigrationService {
     /// Generate migration report
     #[allow(clippy::type_complexity)]
     pub async fn generate_report(&self, job_id: Uuid) -> Result<Uuid, MigrationError> {
-        // Get job summary
-        let job: (i32, i32, i32, i32, i64, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
-            r#"
-            SELECT total_items, completed_items, failed_items, skipped_items, transferred_bytes, started_at, finished_at
-            FROM migration_jobs
-            WHERE id = $1
-            "#,
+        let (config_json, status, started_at, finished_at, source_type): (
+            serde_json::Value,
+            String,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT j.config, j.status, j.started_at, j.finished_at, c.source_type \
+             FROM migration_jobs j JOIN source_connections c ON c.id = j.source_connection_id \
+             WHERE j.id = $1",
         )
         .bind(job_id)
         .fetch_one(&self.db)
         .await?;
-
-        let (_total_items, _completed, _failed, _skipped, _transferred, started_at, finished_at) =
-            job;
 
         let duration = match (started_at, finished_at) {
             (Some(start), Some(end)) => end.signed_duration_since(start).num_seconds(),
@@ -1432,10 +1448,30 @@ impl MigrationService {
         .fetch_all(&self.db)
         .await?;
 
-        // Build summary JSON
+        // Neither adapter imports an event ledger or prior security decisions.
+        // Nexus may write a lastDownloaded marker. The option only tells us it
+        // was requested: a dry run, missing source date, or retention may leave
+        // no row. No job timestamp proves the start of reliable coverage.
+        let history_status = match source_type.as_str() {
+            "artifactory" | "nexus" => MigrationHistoryStatus::NotImported,
+            _ => MigrationHistoryStatus::Unknown,
+        };
+        let marker_requested = (source_type == "nexus").then(|| {
+            config_json["import_source_timestamps"]
+                .as_bool()
+                .unwrap_or(false)
+        });
+        let history_coverage = MigrationHistoryCoverage {
+            source_type,
+            download_events: history_status,
+            security_history: history_status,
+            earliest_reliable_at: None,
+            nexus_last_download_marker_requested: marker_requested,
+        };
         let mut summary = serde_json::json!({
             "duration_seconds": duration,
             "total_bytes_transferred": transferred,
+            "history_coverage": history_coverage,
         });
 
         for (item_type, total, comp, fail, skip) in &type_counts {
@@ -1454,6 +1490,41 @@ impl MigrationService {
                 "skipped": skip,
             });
         }
+
+        let config: MigrationConfig =
+            serde_json::from_value(config_json.clone()).unwrap_or_default();
+        let identity_phases: std::collections::BTreeMap<_, _> =
+            Self::saved_identity_assessments(&config_json)
+                .into_iter()
+                .map(|(phase, assessment)| {
+                    use MigrationIdentityExecutionStatus::*;
+
+                    let counts = &summary[phase.key()];
+                    let execution = if counts["failed"].as_i64().is_some_and(|n| n > 0) {
+                        Failed
+                    } else if !config.requests_identity_phase(phase) {
+                        Disabled
+                    } else if !matches!(status.as_str(), "completed" | "completed_with_errors") {
+                        NotRun
+                    } else if config.dry_run
+                        || counts["total"]
+                            .as_i64()
+                            .is_some_and(|n| n > 0 && counts["skipped"].as_i64() == Some(n))
+                    {
+                        Skipped
+                    } else {
+                        Unsupported
+                    };
+                    (
+                        phase,
+                        MigrationIdentityReport {
+                            assessment,
+                            execution,
+                        },
+                    )
+                })
+                .collect();
+        summary["identity_phases"] = serde_json::json!(identity_phases);
 
         // Get errors
         let errors: Vec<(String, String, Option<String>)> = sqlx::query_as(
@@ -1496,7 +1567,7 @@ impl MigrationService {
         // learns which ones still need re-publishing without diffing the
         // registry against the source by hand.
         let degraded = self.repos_with_unbuilt_index(job_id).await?;
-        let warnings_json: Vec<serde_json::Value> = degraded
+        let mut warnings_json: Vec<serde_json::Value> = degraded
             .iter()
             .map(|(key, format)| {
                 serde_json::json!({
@@ -1508,6 +1579,13 @@ impl MigrationService {
                 })
             })
             .collect();
+        let identity_warning = config.identity_import_limitation();
+        if let Some(message) = &identity_warning {
+            warnings_json.push(serde_json::json!({
+                "code": "IDENTITY_IMPORT_UNSUPPORTED",
+                "message": message,
+            }));
+        }
         let recommendations_json: Vec<serde_json::Value> = degraded
             .iter()
             .map(|(key, format)| {
@@ -1536,7 +1614,16 @@ impl MigrationService {
                 degraded.len(),
                 keys.join(", "),
             );
-            self.record_job_warning(job_id, &warning).await?;
+            if let Some(identity_warning) = &identity_warning {
+                self.record_job_warning_replacing(
+                    job_id,
+                    &format!("{warning} {identity_warning}"),
+                    identity_warning,
+                )
+                .await?;
+            } else {
+                self.record_job_warning(job_id, &warning).await?;
+            }
         }
 
         // Insert (or refresh) the report. migration_reports.job_id is UNIQUE,
@@ -1860,18 +1947,38 @@ pub struct AssessmentResult {
     pub users_count: i64,
     pub groups_count: i64,
     pub permissions_count: i64,
+    #[serde(default)]
+    pub identity_phases: MigrationIdentityAssessments,
     pub estimated_duration_seconds: i64,
     pub warnings: Vec<String>,
     pub blockers: Vec<String>,
 }
 
 impl MigrationService {
+    /// Read assessment evidence from a job, reconstructing states for records
+    /// that predate phase reporting. Their numeric zeros did not verify a list.
+    pub fn saved_identity_assessments(
+        config_json: &serde_json::Value,
+    ) -> MigrationIdentityAssessments {
+        let config: MigrationConfig =
+            serde_json::from_value(config_json.clone()).unwrap_or_default();
+        let mut saved: MigrationIdentityAssessments =
+            serde_json::from_value(config_json["assessment"]["identity_phases"].clone())
+                .unwrap_or_default();
+        for phase in MigrationIdentityPhase::ALL {
+            saved.entry(phase).or_insert_with(|| {
+                MigrationIdentityAssessment::initial(config.requests_identity_phase(phase))
+            });
+        }
+        saved
+    }
+
     /// Run a pre-migration assessment
     pub async fn run_assessment(
         &self,
         _connection_id: Uuid,
         client: &dyn SourceRegistry,
-        config: &crate::models::migration::MigrationConfig,
+        config: &MigrationConfig,
     ) -> Result<AssessmentResult, MigrationError> {
         let mut repositories = Vec::new();
         let mut total_artifacts = 0i64;
@@ -1989,14 +2096,41 @@ impl MigrationService {
             total_size += repo_size;
         }
 
-        // User/group/permission counts require source-specific APIs
-        // that are not part of the common SourceRegistry trait. These will
-        // be populated as 0 for now; the core repository assessment is the
-        // critical piece for pre-migration validation.
-        let users_count = 0i64;
-        let groups_count = 0i64;
-        let permissions_count = 0i64;
-        warnings.push("User/group/permission counts require source-specific API access and are not included in this assessment".into());
+        let mut identity_phases = MigrationIdentityAssessments::new();
+        for phase in MigrationIdentityPhase::ALL {
+            use MigrationIdentityAssessmentStatus::*;
+
+            let result = if !config.requests_identity_phase(phase) {
+                MigrationIdentityAssessment::initial(false)
+            } else {
+                let (status, source_count) = match client.count_identity_phase(phase).await {
+                    Ok(Some(count)) => (Completed, Some(count)),
+                    Ok(None) => {
+                        warnings.push(format!(
+                            "The source type does not support assessment of {}.",
+                            phase.key()
+                        ));
+                        (Unsupported, None)
+                    }
+                    Err(_) => {
+                        warnings.push(format!(
+                            "Could not list {} on the source. Check the source API and credentials.",
+                            phase.key()
+                        ));
+                        (Failed, None)
+                    }
+                };
+                MigrationIdentityAssessment {
+                    status,
+                    source_count,
+                }
+            };
+            identity_phases.insert(phase, result);
+        }
+        if let Some(warning) = config.identity_import_limitation() {
+            warnings.push(warning);
+        }
+        let count = |phase| identity_phases[&phase].source_count.unwrap_or_default();
 
         // Roll the per-repository limitation up so it cannot be missed by a
         // client that only reads the top-level warnings (#3925).
@@ -2029,9 +2163,10 @@ impl MigrationService {
             total_artifacts,
             total_artifacts_exact,
             total_size_bytes: total_size,
-            users_count,
-            groups_count,
-            permissions_count,
+            users_count: count(MigrationIdentityPhase::Users),
+            groups_count: count(MigrationIdentityPhase::Groups),
+            permissions_count: count(MigrationIdentityPhase::Permissions),
+            identity_phases,
             estimated_duration_seconds: estimated_seconds,
             warnings,
             blockers,
@@ -2065,7 +2200,7 @@ impl MigrationService {
                 total_bytes = $2,
                 status = 'ready',
                 config = config || $3
-            WHERE id = $4
+            WHERE id = $4 AND status = 'assessing'
             "#,
         )
         // #3928: seed the job's denominator only from an exact count. A lower
@@ -3843,6 +3978,7 @@ mod tests {
             users_count: 10,
             groups_count: 3,
             permissions_count: 25,
+            identity_phases: Default::default(),
             estimated_duration_seconds: 510,
             warnings: vec!["Could not fetch user list".to_string()],
             blockers: vec![],
@@ -3905,6 +4041,7 @@ mod tests {
             users_count: 5,
             groups_count: 3,
             permissions_count: 10,
+            identity_phases: Default::default(),
             estimated_duration_seconds: 52,
             warnings: vec!["Some warning".to_string()],
             blockers: vec![],
@@ -3936,6 +4073,7 @@ mod tests {
             users_count: 0,
             groups_count: 0,
             permissions_count: 0,
+            identity_phases: Default::default(),
             estimated_duration_seconds: 0,
             warnings: vec!["User/group/permission counts require source-specific API access and are not included in this assessment".to_string()],
             blockers: vec!["No repositories have supported package types".to_string()],
@@ -4108,6 +4246,58 @@ mod tests {
             .bind(conn_id)
             .execute(pool)
             .await;
+    }
+
+    #[tokio::test]
+    async fn test_report_history_coverage_7618() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (conn, job) = seed_job_with_figures(&pool, "history7618", (0, 0, 0, 0, 0, 0)).await;
+        let service = MigrationService::new(pool.clone());
+        for (source, timestamps, requested) in [
+            ("nexus", false, Some(false)),
+            ("nexus", true, Some(true)),
+            ("artifactory", true, None),
+        ] {
+            sqlx::query("UPDATE source_connections SET source_type = $2 WHERE id = $1")
+                .bind(conn)
+                .bind(source)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE migration_jobs SET status = 'completed', started_at = NOW(), \
+                 finished_at = NOW(), config = $2 WHERE id = $1",
+            )
+            .bind(job)
+            .bind(serde_json::json!({"import_source_timestamps": timestamps}))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            service.generate_report(job).await.unwrap();
+            let coverage: serde_json::Value = sqlx::query_scalar(
+                "SELECT summary->'history_coverage' FROM migration_reports WHERE job_id = $1",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                coverage,
+                serde_json::json!({
+                    "source_type": source,
+                    "download_events": "not_imported",
+                    "security_history": "not_imported",
+                    "earliest_reliable_at": null,
+                    "nexus_last_download_marker_requested": requested,
+                })
+            );
+        }
+        drop_job(&pool, job, conn).await;
     }
 
     /// The numerator write is absolute, and the worker's counters restart at
@@ -4584,6 +4774,82 @@ mod tests {
         }
         assert_eq!(result.total_artifacts, 0);
         assert!(result.total_artifacts_exact);
+    }
+
+    #[tokio::test]
+    async fn test_7617_identity_assessment_distinguishes_empty_failed_and_disabled() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use MigrationIdentityAssessmentStatus::*;
+        use MigrationIdentityPhase::*;
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/repositories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/security/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/security/groups"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("private upstream error"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/security/permissions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "source-sensitive-target", "uri": "/api/security/permissions/target"}
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let pool = PgPool::connect_lazy("postgres://unused@127.0.0.1/unused").unwrap();
+        let service = MigrationService::new(pool);
+        let client = ArtifactoryClient::for_tests(server.uri());
+        let config: MigrationConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        let disabled = service
+            .run_assessment(Uuid::new_v4(), &client, &config)
+            .await
+            .unwrap();
+        for phase in MigrationIdentityPhase::ALL {
+            assert_eq!(disabled.identity_phases[&phase].status, Disabled);
+            assert_eq!(disabled.identity_phases[&phase].source_count, None);
+        }
+
+        let config = MigrationConfig {
+            include_users: true,
+            include_groups: true,
+            include_permissions: true,
+            ..config
+        };
+        let assessed = service
+            .run_assessment(Uuid::new_v4(), &client, &config)
+            .await
+            .unwrap();
+        assert_eq!(assessed.identity_phases[&Users].status, Completed);
+        assert_eq!(assessed.identity_phases[&Users].source_count, Some(0));
+        assert_eq!(assessed.identity_phases[&Groups].status, Failed);
+        assert_eq!(assessed.identity_phases[&Groups].source_count, None);
+        assert_eq!(assessed.identity_phases[&Permissions].status, Completed);
+        assert_eq!(assessed.identity_phases[&Permissions].source_count, Some(1));
+        let json = serde_json::to_string(&assessed).unwrap();
+        assert!(!json.contains("source-sensitive-target"));
+        assert!(!json.contains("private upstream error"));
+
+        let unsupported = service
+            .run_assessment(Uuid::new_v4(), &ListingSource(vec![], "local"), &config)
+            .await
+            .unwrap();
+        assert_eq!(unsupported.identity_phases[&Users].status, Unsupported);
+        assert_eq!(unsupported.identity_phases[&Users].source_count, None);
     }
 
     /// #7614: the assessment leaves out what the job leaves out.

@@ -323,7 +323,8 @@ pub struct BlastRadiusSummary {
     pub anonymous_download_present: bool,
     /// Distinct client IPs across all downloads in the window.
     pub distinct_ip_count: i64,
-    /// Total download events of affected artifacts in the window.
+    /// Retained download records in the window, including any anonymous
+    /// last-download markers imported from Nexus.
     pub total_download_count: i64,
 }
 
@@ -337,6 +338,7 @@ struct SummaryRow {
     anonymous_download_present: Option<bool>,
     distinct_ip_count: i64,
     total_download_count: i64,
+    first_recorded_download: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One repository containing an affected artifact, with its access exposure.
@@ -445,6 +447,21 @@ struct ProxySummaryRow {
     anonymous_download_present: Option<bool>,
 }
 
+/// Evidence limits for hosted content. An artifact id or CVE cannot establish
+/// a source migration, a digest at cutover, or a complete historical ledger.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BlastRadiusHistoryCoverage {
+    /// Earliest retained hosted download row in the requested window across
+    /// all pages. May be a Nexus lastDownloaded marker. Null for no records.
+    pub first_recorded_download: Option<chrono::DateTime<chrono::Utc>>,
+    /// Start of reliable history, null when no such boundary is established.
+    pub earliest_reliable_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Pre-cutover download event coverage, currently "unknown".
+    pub download_events: String,
+    /// Pre-cutover security decisions including Xray, currently "unknown".
+    pub security_history: String,
+}
+
 /// Full blast-radius report for a CVE or artifact.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BlastRadiusResponse {
@@ -452,6 +469,7 @@ pub struct BlastRadiusResponse {
     /// **Hosted content only.** Every field here is artifact-keyed; see
     /// [`ProxyBlastRadius`] for proxy-cached exposure.
     pub summary: BlastRadiusSummary,
+    pub history_coverage: BlastRadiusHistoryCoverage,
     /// Exposure through proxy-cached content (#3397).
     pub proxy_exposure: ProxyBlastRadius,
     /// Every repository containing an affected artifact (downloaded or not),
@@ -598,7 +616,8 @@ async fn blast_radius_core(
          COUNT(DISTINCT d.user_id) AS downloader_user_count, \
          bool_or(d.user_id IS NULL) AS anonymous_download_present, \
          COUNT(DISTINCT d.ip_address) AS distinct_ip_count, \
-         COUNT(*) AS total_download_count FROM ",
+         COUNT(*) AS total_download_count, \
+         MIN(d.downloaded_at) AS first_recorded_download FROM ",
     );
     push_affected_artifacts(&mut summary_builder, &target);
     summary_builder.push(
@@ -700,6 +719,12 @@ async fn blast_radius_core(
             anonymous_download_present: summary.anonymous_download_present.unwrap_or(false),
             distinct_ip_count: summary.distinct_ip_count,
             total_download_count: summary.total_download_count,
+        },
+        history_coverage: BlastRadiusHistoryCoverage {
+            first_recorded_download: summary.first_recorded_download,
+            earliest_reliable_at: None,
+            download_events: "unknown".into(),
+            security_history: "unknown".into(),
         },
         proxy_exposure,
         affected_repos,
@@ -1461,6 +1486,7 @@ pub async fn list_cve_findings(
         BlastRadiusResponse,
         BlastRadiusTargetInfo,
         BlastRadiusSummary,
+        BlastRadiusHistoryCoverage,
         ProxyBlastRadius,
         AffectedRepo,
         BlastDownloader,
@@ -2136,6 +2162,11 @@ mod tests {
         assert_eq!(u1.distinct_ip_count, 2);
         assert_eq!(u1.ip_addresses.len(), 2);
         assert!(u1.first_download <= u1.last_download);
+        let first = resp.downloaders.iter().map(|d| d.first_download).min();
+        assert_eq!(resp.history_coverage.first_recorded_download, first);
+        assert!(resp.history_coverage.earliest_reliable_at.is_none());
+        assert_eq!(resp.history_coverage.download_events, "unknown");
+        assert_eq!(resp.history_coverage.security_history, "unknown");
         let anon = resp
             .downloaders
             .iter()
@@ -2164,6 +2195,7 @@ mod tests {
         assert_eq!(paged.downloaders.len(), 1);
         assert_eq!(paged.page, 2);
         assert_eq!(paged.per_page, 1);
+        assert_eq!(paged.history_coverage.first_recorded_download, first);
 
         // A future-only window sees no downloads, but the affected repos are
         // still listed (exposure exists before the first pull).
@@ -2180,6 +2212,15 @@ mod tests {
         .expect("windowed blast radius");
         assert_eq!(windowed.total_downloaders, 0);
         assert_eq!(windowed.summary.total_download_count, 0);
+        assert_eq!(
+            serde_json::to_value(&windowed.history_coverage).unwrap(),
+            serde_json::json!({
+                "first_recorded_download": null,
+                "earliest_reliable_at": null,
+                "download_events": "unknown",
+                "security_history": "unknown",
+            })
+        );
         assert!(!windowed.summary.anonymous_download_present);
         assert_eq!(windowed.affected_repos.len(), 1);
 

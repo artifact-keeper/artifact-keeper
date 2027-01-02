@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 
+use crate::models::migration::MigrationIdentityPhase;
 use crate::services::artifactory_client::{
     AqlResponse, ArtifactoryError, PropertiesResponse, RepositoryListItem, SystemVersionResponse,
 };
@@ -191,6 +192,15 @@ pub trait SourceRegistry: Send + Sync {
 
     /// List all repositories
     async fn list_repositories(&self) -> Result<Vec<RepositoryListItem>, ArtifactoryError>;
+
+    /// Count a requested identity phase without retrieving identity details.
+    /// `None` means this source type has no supported listing for the phase.
+    async fn count_identity_phase(
+        &self,
+        _phase: MigrationIdentityPhase,
+    ) -> Result<Option<i64>, ArtifactoryError> {
+        Ok(None)
+    }
 
     /// List artifacts in a repository with pagination
     async fn list_artifacts(

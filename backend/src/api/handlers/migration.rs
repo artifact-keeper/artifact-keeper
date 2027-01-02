@@ -25,7 +25,10 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
-use crate::models::migration::{is_terminal_status, reported_progress_percent, MigrationConfig};
+use crate::models::migration::{
+    is_terminal_status, reported_progress_percent, MigrationConfig, MigrationIdentityAssessment,
+    MigrationIdentityAssessments, ReportSummary,
+};
 use crate::services::artifactory_client::{
     ArtifactoryAuth, ArtifactoryClient, ArtifactoryClientConfig,
 };
@@ -273,7 +276,6 @@ pub struct SourceRepository {
 pub struct CreateMigrationRequest {
     pub source_connection_id: Uuid,
     pub job_type: Option<String>,
-    #[schema(value_type = Object)]
     pub config: MigrationConfig,
 }
 
@@ -407,7 +409,7 @@ pub struct MigrationReportResponse {
     pub id: Uuid,
     pub job_id: Uuid,
     pub generated_at: chrono::DateTime<chrono::Utc>,
-    #[schema(value_type = Object)]
+    #[schema(value_type = ReportSummary)]
     pub summary: serde_json::Value,
     #[schema(value_type = Object)]
     pub warnings: serde_json::Value,
@@ -436,9 +438,14 @@ pub struct AssessmentResult {
     pub job_id: Uuid,
     pub status: String,
     pub repositories: Vec<RepositoryAssessment>,
+    /// Compatibility count. Use identity_phases.users.source_count for a verified count.
     pub users_count: i64,
+    /// Compatibility count. Use identity_phases.groups.source_count for a verified count.
     pub groups_count: i64,
+    /// Compatibility count. Use identity_phases.permissions.source_count for a verified count.
     pub permissions_count: i64,
+    #[schema(value_type = std::collections::BTreeMap<String, MigrationIdentityAssessment>)]
+    pub identity_phases: MigrationIdentityAssessments,
     /// Exact only when `total_artifacts_exact`; otherwise a lower bound (#3928).
     pub total_artifacts: i64,
     /// Whether every repository was counted exactly.
@@ -1817,15 +1824,16 @@ async fn get_migration_report(
     let job = load_job_owned(&state, &auth, id).await?;
 
     let report = match fetch_migration_report(&state.db, id).await? {
-        Some(report) => report,
-        None if is_terminal_status(&job.status) => {
+        Some(report) if report.summary.get("identity_phases").is_some() => report,
+        _ if is_terminal_status(&job.status) => {
             // A report row is only materialised at a terminal transition. The
             // cancel path writes it inline, but a job that reached a terminal
             // state by another route (notably a *successful* completion) never
             // did, so the report endpoint would 404 forever for a job that
             // plainly finished (issue #2097). Synthesise it lazily on first
             // read. generate_report upserts on the UNIQUE job_id, so this is
-            // idempotent and never duplicates a row.
+            // idempotent and never duplicates a row. Refresh stored reports
+            // that predate identity phase reporting from the same ledger.
             let service = MigrationService::new(state.db.clone());
             service
                 .generate_report(id)
@@ -1835,6 +1843,7 @@ async fn get_migration_report(
                 .await?
                 .ok_or_else(|| AppError::NotFound("Migration report not found".into()))?
         }
+        Some(report) => report,
         None => return Err(AppError::NotFound("Migration report not found".into())),
     };
 
@@ -1895,36 +1904,43 @@ async fn run_assessment(
     let job_id = job.id;
     let connection_id = job.source_connection_id;
     let config: MigrationConfig = serde_json::from_value(job.config.clone()).unwrap_or_default();
-    tokio::spawn(async move {
-        let service = MigrationService::new(db.clone());
-        let err = match service
-            .run_assessment(connection_id, &*client, &config)
-            .await
-        {
-            Ok(result) => match service.save_assessment(job_id, &result).await {
-                Ok(()) => None,
-                Err(e) => {
-                    tracing::error!(job_id = %job_id, error = %e, "Failed to save assessment results");
-                    Some(e.to_string())
-                }
-            },
-            Err(e) => {
-                tracing::error!(job_id = %job_id, error = %e, "Assessment worker failed");
-                Some(e.to_string())
-            }
-        };
-        if let Some(msg) = err {
-            let _ = sqlx::query(
-                "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2 WHERE id = $1"
-            )
-            .bind(job_id)
-            .bind(msg)
-            .execute(&db)
-            .await;
-        }
-    });
+    tokio::spawn(run_assessment_job(
+        db,
+        job_id,
+        connection_id,
+        client,
+        config,
+    ));
 
     Ok((StatusCode::ACCEPTED, Json(job.into())))
+}
+
+async fn run_assessment_job(
+    db: sqlx::PgPool,
+    job_id: Uuid,
+    connection_id: Uuid,
+    client: Arc<dyn SourceRegistry>,
+    config: MigrationConfig,
+) {
+    let service = MigrationService::new(db.clone());
+    let result = service
+        .run_assessment(connection_id, &*client, &config)
+        .await;
+    let saved = match result {
+        Ok(result) => service.save_assessment(job_id, &result).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = saved {
+        tracing::error!(job_id = %job_id, %error, "Assessment worker failed");
+        let _ = sqlx::query(
+            "UPDATE migration_jobs SET status = 'failed', finished_at = NOW(), error_summary = $2
+             WHERE id = $1 AND status = 'assessing'",
+        )
+        .bind(job_id)
+        .bind(error.to_string())
+        .execute(&db)
+        .await;
+    }
 }
 
 /// Get assessment results
@@ -1950,6 +1966,7 @@ async fn get_assessment(
 ) -> Result<Json<AssessmentResult>> {
     // Verify the job exists, is owned by the caller (admins: any), and load it.
     let job = load_job_owned(&state, &auth, id).await?;
+    let identity_phases = MigrationService::saved_identity_assessments(&job.config);
 
     // Extract assessment results from the job's config JSON (saved by save_assessment)
     let assessment_json = job.config.get("assessment");
@@ -1978,6 +1995,7 @@ async fn get_assessment(
                 users_count: service_result.users_count,
                 groups_count: service_result.groups_count,
                 permissions_count: service_result.permissions_count,
+                identity_phases,
                 total_artifacts: service_result.total_artifacts,
                 total_artifacts_exact: service_result.total_artifacts_exact,
                 total_size_bytes: service_result.total_size_bytes,
@@ -1996,6 +2014,7 @@ async fn get_assessment(
         users_count: 0,
         groups_count: 0,
         permissions_count: 0,
+        identity_phases,
         total_artifacts: 0,
         total_artifacts_exact: false,
         total_size_bytes: 0,
@@ -2264,6 +2283,67 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn test_migration_history_coverage_openapi_7618() {
+        let doc = serde_json::to_value(MigrationApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let summary = &schemas["ReportSummary"];
+        assert!(schemas["MigrationReportResponse"]["properties"]["summary"]
+            .to_string()
+            .contains("#/components/schemas/ReportSummary"));
+        assert!(summary["properties"]["history_coverage"]
+            .to_string()
+            .contains("#/components/schemas/MigrationHistoryCoverage"));
+        assert!(!summary["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "history_coverage"));
+        let props = &schemas["MigrationHistoryCoverage"]["properties"];
+        for field in [
+            "source_type",
+            "download_events",
+            "security_history",
+            "earliest_reliable_at",
+            "nexus_last_download_marker_requested",
+        ] {
+            assert!(props.get(field).is_some(), "missing {field}");
+        }
+        assert_eq!(
+            schemas["MigrationHistoryStatus"]["enum"],
+            serde_json::json!(["not_imported", "unknown"])
+        );
+    }
+
+    #[test]
+    fn test_migration_history_coverage_roundtrip_7618() {
+        let mut summary = serde_json::json!({
+            "duration_seconds": 9,
+            "total_bytes_transferred": 4,
+            "failed_items_omitted": 0,
+            "identity_phases": {},
+        });
+        let legacy: ReportSummary = serde_json::from_value(summary.clone()).unwrap();
+        assert!(legacy.history_coverage.is_none());
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("history_coverage")
+            .is_none());
+
+        summary["history_coverage"] = serde_json::json!({
+            "source_type": "nexus",
+            "download_events": "not_imported",
+            "security_history": "unknown",
+            "earliest_reliable_at": null,
+            "nexus_last_download_marker_requested": false,
+        });
+        let report: ReportSummary = serde_json::from_value(summary.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(report).unwrap()["history_coverage"],
+            summary["history_coverage"]
+        );
+    }
+
+    #[test]
     fn test_migration_report_response_from_row() {
         let job_id = Uuid::new_v4();
         let report_id = Uuid::new_v4();
@@ -2473,6 +2553,7 @@ mod tests {
             users_count: 0,
             groups_count: 0,
             permissions_count: 0,
+            identity_phases: Default::default(),
             total_artifacts: 0,
             total_artifacts_exact: false,
             total_size_bytes: 0,
@@ -3510,6 +3591,147 @@ mod tests {
         cleanup_user(&pool, marco).await;
     }
 
+    #[tokio::test]
+    async fn test_7617_report_upgrades_legacy_summary_and_surfaces_failed_grant() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner, name) = tdh::create_user(&pool).await;
+        let connection = seed_connection(&pool, owner).await;
+        let job = seed_job(&pool, connection, owner).await;
+        sqlx::query("UPDATE migration_jobs SET config = $2 WHERE id = $1")
+            .bind(job)
+            .bind(serde_json::json!({
+                "include_users": true,
+                "include_groups": false,
+                "include_permissions": true,
+                "assessment": {
+                    "repositories": [],
+                    "total_artifacts": 1,
+                    "total_size_bytes": 4,
+                    "users_count": 0,
+                    "groups_count": 0,
+                    "permissions_count": 0,
+                    "estimated_duration_seconds": 1,
+                    "warnings": [],
+                    "blockers": []
+                }
+            }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old_report_id: Uuid =
+            sqlx::query_scalar("INSERT INTO migration_reports (job_id) VALUES ($1) RETURNING id")
+                .bind(job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        seed_item(&pool, job, "artifact", "local/file", "completed").await;
+        sqlx::query(
+            "INSERT INTO migration_items (job_id, item_type, source_path, status, error_message)
+             VALUES ($1, 'permission', 'grant', 'failed', 'grant write failed')",
+        )
+        .bind(job)
+        .execute(&pool)
+        .await
+        .unwrap();
+        mark_job_completed(&pool, job).await;
+
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let assessment = get_json(state.clone(), owner, &name, format!("/{job}/assessment")).await;
+        let report = get_json(state, owner, &name, format!("/{job}/report")).await;
+        assert_eq!(report["id"], old_report_id.to_string());
+        assert_eq!(report["summary"]["artifacts"]["migrated"], 1);
+        assert_eq!(report["summary"]["permissions"]["failed"], 1);
+        assert_eq!(report["errors"][0]["message"], "grant write failed");
+        let phases = &report["summary"]["identity_phases"];
+        assert_eq!(
+            phases["users"]["assessment"],
+            assessment["identity_phases"]["users"]
+        );
+        assert_eq!(phases["users"]["assessment"]["status"], "unassessed");
+        assert!(phases["users"]["assessment"]["source_count"].is_null());
+        assert_eq!(phases["users"]["execution"], "unsupported");
+        assert_eq!(phases["groups"]["execution"], "disabled");
+        assert_eq!(phases["permissions"]["execution"], "failed");
+        assert_eq!(report["warnings"][0]["code"], "IDENTITY_IMPORT_UNSUPPORTED");
+        assert_eq!(report_row_count(&pool, job).await, 1);
+
+        cleanup_user(&pool, owner).await;
+    }
+
+    #[tokio::test]
+    async fn test_7617_cancelled_assessment_cannot_publish_late_results_or_failure() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let (owner, name) = tdh::create_user(&pool).await;
+        let connection = seed_connection(&pool, owner).await;
+
+        for fail_listing in [false, true] {
+            let job = seed_job(&pool, connection, owner).await;
+            set_job_status(&pool, job, "assessing").await;
+            let server = MockServer::start().await;
+            let delayed_path = if fail_listing {
+                "/api/repositories"
+            } else {
+                Mock::given(method("GET"))
+                    .and(path("/api/repositories"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                    .mount(&server)
+                    .await;
+                "/api/security/users"
+            };
+            let mock = Mock::given(method("GET"))
+                .and(path(delayed_path))
+                .respond_with(
+                    ResponseTemplate::new(if fail_listing { 403 } else { 200 })
+                        .set_body_json(serde_json::json!([]))
+                        .set_delay(Duration::from_secs(2)),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let worker = tokio::spawn(run_assessment_job(
+                pool.clone(),
+                job,
+                connection,
+                Arc::new(ArtifactoryClient::for_tests(server.uri())),
+                MigrationConfig {
+                    include_users: true,
+                    ..MigrationConfig::default()
+                },
+            ));
+
+            tokio::time::timeout(Duration::from_secs(5), mock.wait_until_satisfied())
+                .await
+                .expect("assessment reached the delayed listing");
+            let (response, _) = tdh::send(
+                app_as(state.clone(), tdh::make_auth(owner, &name)),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/{job}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response, StatusCode::OK);
+            worker.await.unwrap();
+
+            let job = get_json(state.clone(), owner, &name, format!("/{job}")).await;
+            assert_eq!(job["status"], "cancelled");
+            assert!(job["config"].get("assessment").is_none());
+            assert!(job["error_summary"].is_null());
+        }
+
+        cleanup_user(&pool, owner).await;
+    }
+
     // A non-terminal (e.g. pending) job has no report and must still 404 --
     // lazy synthesis only applies to terminal jobs.
     #[tokio::test]
@@ -4113,10 +4335,12 @@ mod tests {
         ConnectionTestResult,
         SourceRepository,
         CreateMigrationRequest,
+        MigrationConfig,
         MigrationPaginationInfo,
         MigrationJobResponse,
         MigrationItemResponse,
         MigrationReportResponse,
+        ReportSummary,
         AssessmentResult,
         RepositoryAssessment,
     ))
