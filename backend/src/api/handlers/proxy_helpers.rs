@@ -15858,15 +15858,17 @@ pub(crate) async fn serve_scanned_proxy_file<F: ScannedProxyFile>(
     // #4514: a fresh fill is held back from the proxy cache until the gate
     // below serves it; a refused body is never committed.
     let deferred = DeferredCommitSlot::new();
-    let fetched = proxy
-        .fetch_artifact_with_cache_path_capped_deferred(
+    let fetched = crate::services::proxy_service::with_large_bodies_on_disk(
+        &state.config.scan_workspace_path,
+        proxy.fetch_artifact_with_cache_path_capped_deferred(
             &remote,
             req.source_path,
             req.cache_path,
             crate::services::scanner_service::PROXY_SCAN_MAX_BYTES,
             &deferred,
-        )
-        .await;
+        ),
+    )
+    .await;
     let pending = deferred.take();
     let CachedBody {
         content: bytes,
@@ -16997,6 +16999,7 @@ mod scanned_proxy_file_tests {
     #[derive(Default)]
     struct FakeFormat {
         after_fetch: AtomicUsize,
+        held_on_disk: AtomicUsize,
         streamed: AtomicUsize,
     }
 
@@ -17025,10 +17028,14 @@ mod scanned_proxy_file_tests {
             &self,
             _state: &crate::api::SharedState,
             _req: &ScannedProxyRequest<'_>,
-            _bytes: &Bytes,
+            bytes: &Bytes,
             _digest: &str,
         ) -> Result<(), Response> {
             self.after_fetch.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir();
+            if crate::services::proxy_service::is_held_on_disk(bytes, &dir) {
+                self.held_on_disk.fetch_add(1, Ordering::SeqCst);
+            }
             Ok(())
         }
 
@@ -17588,6 +17595,33 @@ mod scanned_proxy_file_tests {
         assert!(body, "a blocked body stays cached");
         assert_eq!(rows, 1, "and listed");
         assert_eq!(hits, 1, "the second refusal is decided on the cached copy");
+    }
+
+    /// #7495: the gate holds a large file on disk and a small one in memory, on
+    /// a first pull and on one from the cache.
+    #[tokio::test]
+    async fn large_files_are_held_on_disk_by_the_gate_7495() {
+        for (len, on_disk) in [(4096, 0), (9 * 1024 * 1024, 2)] {
+            let mut bytes = vec![b'p'; len];
+            bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+            let digest = sha256_hex(&Bytes::from(bytes.clone()));
+            let Some((fx, state, proxy, upstream)) = rig(Some(bytes)).await else {
+                return;
+            };
+            seed_vulnerable(&fx, &digest, "critical").await;
+            let base = upstream.uri();
+            let file = FakeFormat::default();
+            let req = request(fx.repo_id, &fx.repo_key, &base, ProxyScanAction::FailClosed);
+            for _ in 0..2 {
+                let resp = serve_scanned_proxy_file(&state, &proxy, &req, &file).await;
+                assert_eq!(resp.unwrap_err().status(), StatusCode::FORBIDDEN);
+            }
+            let hits = upstream_hits(&upstream).await;
+            cleanup_verdict(&fx, &digest).await;
+            fx.teardown().await;
+            assert_eq!(hits, 1, "the second pull is a cache hit");
+            assert_eq!(file.held_on_disk.load(Ordering::SeqCst), on_disk, "{len}");
+        }
     }
 
     /// #4514: under fail-closed an inconclusive fill (`423`) leaves nothing

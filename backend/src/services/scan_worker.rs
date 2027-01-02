@@ -7,6 +7,7 @@
 //! to the recovery sweep instead of orphaning it.
 
 use chrono::Utc;
+use futures::TryFutureExt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -560,9 +561,12 @@ async fn scan_proxy_file(state: &SharedState, job: &ScanJob) -> Result<(), JobFa
         )));
     }
 
+    let dir = std::path::PathBuf::from(&state.config.scan_workspace_path);
+    let size = entry.size_bytes as u64;
     let bytes = state
         .storage
-        .get(&entry.storage_key)
+        .get_stream(&entry.storage_key)
+        .and_then(|body| crate::services::proxy_service::buffer_stream(body, size, dir))
         .await
         .map_err(|e| JobFailure::Retryable(format!("cached bytes are not readable: {e}")))?;
 

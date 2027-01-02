@@ -156,6 +156,12 @@ pub trait StorageBackend: Send + Sync {
         Ok(Box::pin(futures::stream::once(async move { Ok(content) })))
     }
 
+    /// The object as an open file, on a backend that keeps it as one, so that
+    /// the kernel can copy it (#7495). `None` on any other.
+    async fn open_file(&self, _key: &str) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     /// Store content from a byte stream and return the observed SHA-256
     /// plus byte count. Default implementation buffers into memory and
     /// delegates to `put()`; backends should override to actually stream
@@ -463,6 +469,17 @@ impl StorageBackend for FilesystemBackend {
             }
         })?;
         Ok(metadata.len())
+    }
+
+    async fn open_file(&self, key: &str) -> Result<Option<std::fs::File>> {
+        let file = fs::File::open(self.key_to_path(key)).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AppError::NotFound(format!("Storage key not found: {}", key))
+            } else {
+                AppError::Storage(e.to_string())
+            }
+        })?;
+        Ok(Some(file.into_std().await))
     }
 
     /// Stream file contents in 64 KiB chunks instead of buffering the whole
@@ -1086,6 +1103,11 @@ impl StorageService {
     /// proxy cache fast-path serves of large artifacts (#895).
     pub async fn get_stream(&self, key: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
         self.backend.get_stream(key).await
+    }
+
+    /// The object as an open file; see [`StorageBackend::open_file`].
+    pub async fn open_file(&self, key: &str) -> Result<Option<std::fs::File>> {
+        self.backend.open_file(key).await
     }
 
     /// Write a stream into the backend, returning the SHA-256 and byte count

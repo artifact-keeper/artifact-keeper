@@ -58,7 +58,8 @@ makes; finish the upgrade before relying on it.
 For each proxied package file of an enforced format:
 
 1. The file is fetched buffered, cache-first, up to 200 MiB. A repeat pull is
-   answered from the proxy cache with no upstream request.
+   answered from the proxy cache with no upstream request. A file over 8 MiB is
+   held on disk: see [Large files](#large-files).
 2. The SHA-256 of the exact bytes is computed. Verdicts are keyed by this
    digest, never by name or URL.
 3. The digest's stored verdict is looked up (see
@@ -313,6 +314,31 @@ read, the pull fails with a retryable `503` on every enforced format's Remote
 arm, every Virtual walk and the generic download route. It is never treated
 as "scanning off" (#4365).
 
+### Large files
+
+A file over 8 MiB is held in an unnamed file under `SCAN_WORKSPACE_PATH` until
+it is served, instead of in the backend's heap.
+
+- **Room.** A file claims room for its whole size before it is written. Together
+  these files leave free what the scans running at once may unpack
+  (`MAX_CONCURRENT_SCAN_EXTRACTIONS` times `MAX_SCAN_EXTRACTED_BYTES`, 8 GiB by
+  default), or half of the volume where that is less.
+- **No room, or a volume that cannot be written.** The file is kept in memory,
+  and the backend logs `scan workspace cannot take a large proxied file`.
+- **Small volumes.** Below 16 GiB, with the defaults, scans can be left with
+  half of the room they would have without these files. A scan that cannot
+  unpack an archive for lack of room has no verdict, which is `423` under
+  `fail_closed`. A larger volume avoids that, and holds more files.
+- **Slow or failing volumes.** A first pull writes the file to this volume once
+  more than it would without this, which a slow disk makes noticeable when
+  several large files arrive at once. A file whose pages the kernel took back is
+  read from the volume again, and the request waits for it. An I/O error at that
+  point ends the backend process, as it does for the hosted artifacts scanned
+  from the same volume.
+- **Kubernetes `emptyDir`.** The backend sees the free space of the node's disk,
+  not the `sizeLimit`, and by default the kubelet does not count unnamed files
+  towards it. A PersistentVolumeClaim has neither problem.
+
 ## Seeing what was blocked
 
 - `GET /api/v1/security/dashboard` returns `proxy_blocked`: the distinct
@@ -443,7 +469,7 @@ holds memory or a router slot:
 | Limit | Overall | Per repository |
 | --- | --- | --- |
 | Scans in flight, queued and running | 4,096 | 1,024 |
-| Bytes held in memory | 1 GiB, `AK_PROXY_SCAN_QUEUE_BUDGET_BYTES` (never below 400 MiB) | Half of the overall value |
+| Bytes held, in memory or in the scan workspace | 1 GiB, `AK_PROXY_SCAN_QUEUE_BUDGET_BYTES` (never below 400 MiB) | Half of the overall value |
 | Requests waiting | | 256, and 16 on any one scan |
 
 The bytes count each file being scanned and the separate copy held by a request
