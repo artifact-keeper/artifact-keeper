@@ -73,7 +73,7 @@ macro_rules! provider_columns {
 macro_rules! mapping_columns {
     () => {
         "id, provider_id, name, priority, claim_filters, allowed_repo_ids, \
-         is_enabled, created_at, updated_at, group_binding_ids"
+         is_enabled, created_at, updated_at, group_binding_ids, scopes"
     };
 }
 
@@ -275,6 +275,9 @@ pub struct CiOidcIdentityMapping {
     /// `Some(vec![])` = empty, declared "no memberships", reconciles and
     /// strips everything; `Some(ids)` = declared exactly these groups.
     pub group_binding_ids: Option<Vec<Uuid>>,
+    /// Optional action ceiling, intersected with RBAC and repository access.
+    /// Omit for existing behavior. Kubernetes always uses its fixed ceiling.
+    pub scopes: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +676,9 @@ pub struct CreateCiOidcMappingRequest {
     /// unknown id refuses the whole create (design D5, "A binding names
     /// existing groups only").
     pub group_binding_ids: Option<Vec<Uuid>>,
+    /// Optional action ceiling, intersected with RBAC and repository access.
+    /// Omit for existing behavior. Kubernetes always uses its fixed ceiling.
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -702,6 +708,13 @@ pub struct UpdateCiOidcMappingRequest {
     )]
     #[schema(value_type = Option<Vec<Uuid>>)]
     pub group_binding_ids: Option<Option<Vec<Uuid>>>,
+    /// Omit to keep the ceiling, null to clear, or a nonempty scope list to replace it.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub scopes: Option<Option<Vec<String>>>,
 }
 
 #[derive(Debug, Serialize, Clone, ToSchema)]
@@ -730,6 +743,9 @@ pub struct CiOidcMappingResponse {
     /// confers nothing beyond whatever RBAC the account otherwise holds);
     /// `[]` = binding declared empty; a list = the groups it confers.
     pub group_binding_ids: Option<Vec<Uuid>>,
+    /// Optional action ceiling, intersected with RBAC and repository access.
+    /// Omit for existing behavior. Kubernetes always uses its fixed ceiling.
+    pub scopes: Option<Vec<String>>,
 }
 
 impl CiOidcMappingResponse {
@@ -751,6 +767,7 @@ impl CiOidcMappingResponse {
             service_account_id,
             service_account_username,
             group_binding_ids: m.group_binding_ids,
+            scopes: m.scopes,
         }
     }
 }
@@ -1412,6 +1429,15 @@ impl CiOidcService {
             .await
     }
 
+    fn validate_mapping_scopes(provider: &str, scopes: &[String]) -> Result<()> {
+        if provider == "kubernetes" {
+            return Err(AppError::Validation(
+                "Kubernetes exchanges have fixed read-only scopes".into(),
+            ));
+        }
+        crate::services::token_service::validate_scopes_pure(scopes).map_err(AppError::Validation)
+    }
+
     /// [`Self::create_mapping`] with the mapping UUID chosen by the caller.
     /// The id is generated up front, not by the database, because the account
     /// username derives from it and is checked before anything is written.
@@ -1428,6 +1454,9 @@ impl CiOidcService {
         let email = service_account_email(&username);
 
         validate_claim_filter_keys(&req.claim_filters)?;
+        if let Some(scopes) = &req.scopes {
+            Self::validate_mapping_scopes(&provider.provider_type, scopes)?;
+        }
         if let Some(ids) = &req.group_binding_ids {
             self.validate_group_binding_ids(ids).await?;
         }
@@ -1452,8 +1481,8 @@ impl CiOidcService {
 
         let row = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
             "INSERT INTO ci_oidc_identity_mappings ",
-            "(id, provider_id, name, priority, claim_filters, allowed_repo_ids, is_enabled, group_binding_ids) ",
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
+            "(id, provider_id, name, priority, claim_filters, allowed_repo_ids, is_enabled, group_binding_ids, scopes) ",
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ",
             mapping_columns!()
         ))
         .bind(mapping_id)
@@ -1464,6 +1493,7 @@ impl CiOidcService {
         .bind(req.allowed_repo_ids)
         .bind(is_enabled)
         .bind(req.group_binding_ids)
+        .bind(req.scopes)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1531,6 +1561,10 @@ impl CiOidcService {
             validate_claim_filter_keys(filters)?;
         }
 
+        if let Some(Some(scopes)) = &req.scopes {
+            let provider = self.get(provider_id).await?;
+            Self::validate_mapping_scopes(&provider.provider_type, scopes)?;
+        }
         let group_binding_ids = match req.group_binding_ids {
             None => existing.group_binding_ids.clone(),
             Some(None) => None,
@@ -1560,7 +1594,8 @@ impl CiOidcService {
         let row = sqlx::query_as::<_, CiOidcIdentityMapping>(concat!(
             "UPDATE ci_oidc_identity_mappings SET name = $3, priority = $4, ",
             "claim_filters = $5, allowed_repo_ids = $6, is_enabled = $7, ",
-            "group_binding_ids = $8, updated_at = NOW() ",
+            "group_binding_ids = $8, updated_at = NOW(), ",
+            "scopes = CASE WHEN $9 THEN $10::text[] ELSE scopes END ",
             "WHERE id = $1 AND provider_id = $2 RETURNING ",
             mapping_columns!()
         ))
@@ -1572,6 +1607,8 @@ impl CiOidcService {
         .bind(req.allowed_repo_ids.unwrap_or(existing.allowed_repo_ids))
         .bind(req.is_enabled.unwrap_or(existing.is_enabled))
         .bind(group_binding_ids)
+        .bind(req.scopes.is_some())
+        .bind(req.scopes.flatten())
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2458,8 +2495,29 @@ mod tests {
             is_enabled: true,
             created_at: now,
             updated_at: now,
+            scopes: None,
             group_binding_ids: None,
         }
+    }
+
+    #[test]
+    fn mapping_scope_updates_and_kubernetes_ceiling_4132() {
+        use super::{CiOidcService, UpdateCiOidcMappingRequest};
+        let parse = |value| {
+            serde_json::from_value::<UpdateCiOidcMappingRequest>(value)
+                .unwrap()
+                .scopes
+        };
+        assert_eq!(parse(json!({})), None);
+        assert_eq!(parse(json!({"scopes": null})), Some(None));
+        let read = vec!["read:artifacts".to_string()];
+        assert_eq!(parse(json!({"scopes": read})), Some(Some(read.clone())));
+        for provider in ["github", "gitlab", "generic"] {
+            assert!(CiOidcService::validate_mapping_scopes(provider, &read).is_ok());
+            assert!(CiOidcService::validate_mapping_scopes(provider, &[]).is_err());
+            assert!(CiOidcService::validate_mapping_scopes(provider, &["bad".into()]).is_err());
+        }
+        assert!(CiOidcService::validate_mapping_scopes("kubernetes", &["*".into()]).is_err());
     }
 
     /// #4198: `allowed_repo_ids` is tri-state on PATCH — an absent key means
@@ -3394,6 +3452,7 @@ mod tests {
                     claim_filters: json!({"ref": "refs/heads/main"}),
                     allowed_repo_ids: Some(vec![repo_a]),
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3426,6 +3485,7 @@ mod tests {
                     claim_filters: Some(json!({"ref": ["refs/heads/main", "refs/heads/release"]})),
                     allowed_repo_ids: Some(Some(vec![repo_a, repo_b])),
                     is_enabled: Some(true),
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3445,6 +3505,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: Some(true),
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3462,6 +3523,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: Some(Some(vec![])),
                     is_enabled: Some(true),
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3481,6 +3543,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: Some(None),
                     is_enabled: Some(true),
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3504,6 +3567,7 @@ mod tests {
                 claim_filters: None,
                 allowed_repo_ids: Some(Some(vec![])),
                 is_enabled: Some(true),
+                scopes: None,
                 group_binding_ids: None,
             },
         )
@@ -3565,6 +3629,7 @@ mod tests {
             claim_filters: json!({"project_path": "group/app"}),
             allowed_repo_ids: None,
             is_enabled: None,
+            scopes: None,
             group_binding_ids: None,
         }
     }
@@ -3681,6 +3746,7 @@ mod tests {
                     claim_filters: Some(json!({"/ns~": "x"})),
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3875,6 +3941,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: None,
                 },
             )
@@ -3894,6 +3961,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: Some(Some(vec![])),
                 },
             )
@@ -3912,6 +3980,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: Some(Some(vec![group_a])),
                 },
             )
@@ -3933,6 +4002,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: Some(None),
                 },
             )
@@ -4171,6 +4241,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: Some(Some(vec![group_b])),
                 },
             )
@@ -4279,6 +4350,7 @@ mod tests {
                     claim_filters: None,
                     allowed_repo_ids: None,
                     is_enabled: None,
+                    scopes: None,
                     group_binding_ids: Some(Some(vec![group_id])),
                 },
             )

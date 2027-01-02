@@ -664,6 +664,7 @@ mod tests {
                     claim_filters: serde_json::json!({"sub": "abc"}),
                     allowed_repo_ids: None,
                     is_enabled: Some(true),
+                    scopes: None,
                     group_binding_ids: None,
                 }),
             )
@@ -681,6 +682,7 @@ mod tests {
                     claim_filters: Some(serde_json::json!({"sub": "def"})),
                     allowed_repo_ids: None,
                     is_enabled: Some(false),
+                    scopes: None,
                     group_binding_ids: None,
                 }),
             )
@@ -796,6 +798,7 @@ mod tests {
                 claim_filters: serde_json::json!({"ref": "refs/heads/main"}),
                 allowed_repo_ids: None,
                 is_enabled: Some(true),
+                scopes: None,
                 group_binding_ids: None,
             }),
         )
@@ -869,6 +872,7 @@ mod tests {
                 claim_filters: Some(serde_json::json!({"ref": ["refs/heads/release"]})),
                 allowed_repo_ids: None,
                 is_enabled: Some(true),
+                scopes: None,
                 group_binding_ids: None,
             }),
         )
@@ -1182,6 +1186,7 @@ mod tests {
             claim_filters: None,
             allowed_repo_ids: None,
             is_enabled: None,
+            scopes: None,
             group_binding_ids: Some(group_binding_ids),
         }
     }
@@ -1237,6 +1242,7 @@ mod tests {
                 claim_filters: serde_json::json!({"project_path": "group/app"}),
                 allowed_repo_ids: None,
                 is_enabled: None,
+                scopes: None,
                 group_binding_ids: Some(vec![group_id]),
             }),
         )
