@@ -24,17 +24,21 @@ NOW=1794800000
 DAY=86400
 
 # A repository whose origin/release/* refs carry chosen commit dates, and
-# whose commits carry a Cargo.toml version.
+# whose commits carry a Cargo.toml version and a backend Dockerfile, with the
+# scanner stage (#5971) when the third argument is `scanner`.
 REPO="$WORK/repo"
 git init -q "$REPO"
-commit_at() { # <epoch> <version> -> sha
+mkdir -p "$REPO/docker"
+commit_at() { # <epoch> <version> [scanner] -> sha
   printf '[package]\nversion = "%s"\n' "$2" > "$REPO/Cargo.toml"
-  git -C "$REPO" add Cargo.toml
+  printf 'FROM base AS runtime\n' > "$REPO/docker/Dockerfile.backend"
+  [ "${3:-}" = scanner ] && printf 'FROM runtime AS scanner\n' >> "$REPO/docker/Dockerfile.backend"
+  git -C "$REPO" add Cargo.toml docker/Dockerfile.backend
   GIT_COMMITTER_DATE="@$1" GIT_AUTHOR_DATE="@$1" \
     git -C "$REPO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "v$2"
   git -C "$REPO" rev-parse HEAD
 }
-SHA_MAIN=$(commit_at $((NOW - DAY)) 1.12.0)
+SHA_MAIN=$(commit_at $((NOW - DAY)) 1.13.0 scanner)
 SHA_111=$(commit_at $((NOW - 2 * DAY)) 1.11.14)
 SHA_110=$(commit_at $((NOW - 40 * DAY)) 1.10.2)
 SHA_19=$(commit_at $((NOW - 90 * DAY)) 1.9.9)
@@ -71,12 +75,14 @@ v="FAKE_REV_${3//-/_}"; echo "${!v-none}"
 STUB
 chmod +x "$STUB"/*
 
+SCANNER_DIGEST="sha256:$(printf 'b%.0s' {1..64})"
 run() {
   RC=0
   OUT="$(cd "$REPO" && env PATH="$STUB:$PATH" LINES_REPO=o/r LINES_NOW=$NOW LINES_GIT_DIR="$REPO" \
     LINES_DIGEST_CMD="$STUB/digest" LINES_REVISION_CMD="$STUB/revision" \
     FAKE_RUN_main="11 $SHA_MAIN" FAKE_RUN_release_1_11_x="12 $SHA_111" FAKE_RUN_release_1_10_x="13 $SHA_110" \
     "FAKE_REV_sha_${SHA_MAIN:0:7}=$SHA_MAIN" "FAKE_REV_sha_${SHA_111:0:7}=$SHA_111" "FAKE_REV_sha_${SHA_110:0:7}=$SHA_110" \
+    "FAKE_DIGEST_sha_${SHA_MAIN:0:7}_scanner=$SCANNER_DIGEST" "FAKE_REV_sha_${SHA_MAIN:0:7}_scanner=$SHA_MAIN" \
     "$@" bash "$SCRIPT" 2>/dev/null)" || RC=$?
 }
 q() { jq -r "$1" <<<"$OUT" 2>/dev/null; }
@@ -86,10 +92,24 @@ if [ "$RC" = 0 ] && [ "$(q '[.[].line] | join(" ")')" = "main 1.11.x" ]; then
   pass "default lines: main and the active 1.11.x; 1.10.x (40 days) and 1.9.x are not active"
 else fail "default lines (rc=$RC): $OUT"; fi
 if [ "$(q '.[0].sha')" = "$SHA_MAIN" ] && [ "$(q '.[0].short')" = "${SHA_MAIN:0:7}" ] \
-   && [ "$(q '.[0].publish_run')" = 11 ] && [ "$(q '.[0].version')" = 1.12.0 ] \
+   && [ "$(q '.[0].publish_run')" = 11 ] && [ "$(q '.[0].version')" = 1.13.0 ] \
    && [ "$(q '.[1].branch')" = release/1.11.x ] && [ "$(q '.[1].version')" = 1.11.14 ]; then
   pass "each line carries its commit, publish run, version and branch"
 else fail "line fields: $OUT"; fi
+
+if [ "$(q '.[0].scanner_digest')" = "$SCANNER_DIGEST" ] && [ "$(q '.[1].scanner_digest')" = "" ]; then
+  pass "a line with the scanner stage carries its -scanner digest, one from before the split an empty one"
+else fail "scanner digest: $OUT"; fi
+
+run "FAKE_DIGEST_sha_${SHA_MAIN:0:7}_scanner=indeterminate"
+if [[ "$(q '.[0].error')" == *"sha-${SHA_MAIN:0:7}-scanner is 'indeterminate'"* ]] && [ "$(q '.[1].error')" = null ]; then
+  pass "a line with the scanner stage but no -scanner image is refused, not tested on the image without grype"
+else fail "missing -scanner image: $OUT"; fi
+
+run "FAKE_REV_sha_${SHA_MAIN:0:7}_scanner=$SHA_111"
+if [[ "$(q '.[0].error')" == *"sha-${SHA_MAIN:0:7}-scanner records revision '${SHA_111}'"* ]]; then
+  pass "a -scanner image built from another commit is refused"
+else fail "-scanner revision mismatch: $OUT"; fi
 
 run LINES_ACTIVE_DAYS=60
 if [ "$(q '[.[].line] | join(" ")')" = "main 1.11.x 1.10.x" ]; then pass "a wider window includes 1.10.x, newest line first"

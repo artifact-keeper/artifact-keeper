@@ -19,7 +19,8 @@
 #
 # Options (environment variables):
 #   INSTALL_DIR       - Where to create the project directory (default: ./artifact-keeper)
-#   AK_VERSION        - Version to install (default: latest)
+#   AK_VERSION        - Version to install (default: latest). A pinned
+#                       version downloads that release's compose file
 #   AK_HTTP_PORT      - HTTP port (default: 30080, the compose file's default)
 #   AK_HTTPS_PORT     - HTTPS port (default: 30443)
 #   AK_ADMIN_PASSWORD - Admin password (default: auto-generated). Used on the
@@ -52,7 +53,16 @@ AK_SKIP_START="${AK_SKIP_START:-0}"
 AK_MINIMAL="${AK_MINIMAL:-0}"
 AK_DTRACK="${AK_DTRACK:-0}"
 
-REPO_BASE="https://raw.githubusercontent.com/artifact-keeper/artifact-keeper/main"
+# A pinned AK_VERSION gets the compose file of that release, whose image tags
+# exist for it (the -scanner backend tag only exists from the release that
+# split the image, #5971)
+AK_VERSION="${AK_VERSION#v}"
+if [ "$AK_VERSION" = "latest" ]; then
+    REPO_REF="main"
+else
+    REPO_REF="v${AK_VERSION}"
+fi
+REPO_BASE="https://raw.githubusercontent.com/artifact-keeper/artifact-keeper/${REPO_REF}"
 
 # ---------------------------------------------------------------------------
 # Helpers

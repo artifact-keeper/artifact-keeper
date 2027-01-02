@@ -41,17 +41,19 @@ D_BACKEND=sha256:111111111111111111111111111111111111111111111111111111111111111
 D_OPENSCAP=sha256:2222222222222222222222222222222222222222222222222222222222222222
 D_ADAPTER=sha256:3333333333333333333333333333333333333333333333333333333333333333
 D_OTHER=sha256:9999999999999999999999999999999999999999999999999999999999999999
+D_SCANNER=sha256:4444444444444444444444444444444444444444444444444444444444444444
 PTYPE=https://github.com/artifact-keeper/artifact-keeper/attestations/release-candidate/v1
 
 STUB="$WORK/bin"; mkdir -p "$STUB"
 
 # Digest probe stub: answers per image name from FAKE_DIGEST_<key>; the
 # adapter's exact version tag (anything but sha-*) from FAKE_DIGEST_adapter_tag
-# (default absent), for the "stays" anchor (#4076).
+# (default absent), for the "stays" anchor (#4076); the backend's -scanner tag
+# from FAKE_DIGEST_backend_scanner (default absent, #5971).
 cat > "$STUB/probe" <<'STUBPROBE'
 #!/usr/bin/env bash
 case "$2" in
-  *-backend)         v="${FAKE_DIGEST_backend-}" ;;
+  *-backend)         case "${3:-}" in *-scanner) v="${FAKE_DIGEST_backend_scanner:-absent}" ;; *) v="${FAKE_DIGEST_backend-}" ;; esac ;;
   *-openscap)        v="${FAKE_DIGEST_openscap-}" ;;
   *-scanner-adapter) case "${3:-}" in sha-*) v="${FAKE_DIGEST_adapter-}" ;; *) v="${FAKE_DIGEST_adapter_tag:-absent}" ;; esac ;;
   *) v="" ;;
@@ -107,6 +109,7 @@ actual_identity="https://github.com/${actual_signer}@${actual_ref}"
   || { echo "✗ signed on ${actual_ref}, not ${sref}" >&2; exit 1; }
 [ -n "$ptype" ] || { echo "✗ stub: --predicate-type not pinned" >&2; exit 1; }
 case "$subject" in
+  *-backend@"${FAKE_DIGEST_backend_scanner:-none}") p="${FAKE_PREDICATE_backend_scanner:-$FAKE_PREDICATE}"; list="" ;;
   *-backend@*)         p="${FAKE_PREDICATE_backend:-$FAKE_PREDICATE}"; list="${FAKE_PREDICATES_backend:-}" ;;
   *-openscap@*)        p="${FAKE_PREDICATE_openscap:-$FAKE_PREDICATE}"; list="${FAKE_PREDICATES_openscap:-}" ;;
   *-scanner-adapter@"${FAKE_STAYS_DIGEST:-none}") p="$FAKE_PREDICATE"; list="${FAKE_PREDICATES_adapter_stays:-}" ;;
@@ -433,6 +436,42 @@ expect "a refused resolver blocks the gate (exit 1)" 1 "no line that may be rele
 export FAKE_RESOLVE_RC=2
 expect "an unmeasurable resolver is INFRA (exit 2), never a pass" 2 "could not resolve which line"
 unset FAKE_RESOLVE_RC FAKE_RESOLVED_REF
+
+# The backend's -scanner variant (#5971): the registry and the certification
+# agree on whether it exists, and the same run certified it.
+scanner_predicate() { # <sha> <run> <scanner digest>
+  good_predicate "$1" "$2" | jq -c --arg d "$3" '.digests.backend_scanner = $d'
+}
+: > "$WORK/out"
+expect "no -scanner variant, none named -> CERTIFIED" 0 "CERTIFIED"
+if grep -qx "backend_scanner_digest=" "$WORK/out"; then
+  pass "an empty backend_scanner_digest without the variant"
+else
+  fail "backend_scanner_digest output (got: $(grep backend_scanner "$WORK/out" || echo nothing))"
+fi
+export FAKE_DIGEST_backend_scanner="$D_SCANNER"
+FAKE_PREDICATE="$(scanner_predicate "$SHA_A" 4242 "$D_SCANNER")"
+: > "$WORK/out"
+expect "-scanner variant certified by the same run -> CERTIFIED" 0 "backend_scanner: certification verified"
+if grep -qx "backend_scanner_digest=${D_SCANNER}" "$WORK/out"; then
+  pass "outputs carry the -scanner digest"
+else
+  fail "backend_scanner_digest output (got: $(grep backend_scanner "$WORK/out" || echo nothing))"
+fi
+FAKE_PREDICATE="$(good_predicate "$SHA_A" 4242)" \
+  expect "-scanner variant published but not named -> BLOCKED" 1 "names no backend_scanner digest"
+FAKE_DIGEST_backend_scanner=absent \
+  expect "-scanner named but not published -> BLOCKED" 1 "does not exist"
+FAKE_DIGEST_backend_scanner="$D_OTHER" \
+  expect "-scanner tag now serves other bytes -> BLOCKED" 1 "the registry now serves ${D_OTHER} for sha-aaaaaaa-scanner"
+FAKE_GH_NONE_DIGESTS="$D_SCANNER" \
+  expect "-scanner digest carries no certification -> BLOCKED" 1 "carries no release-candidate certification"
+FAKE_PREDICATE_backend_scanner="$(scanner_predicate "$SHA_A" 5150 "$D_SCANNER")" \
+  expect "-scanner certified by another run -> BLOCKED" 1 "carries no certification from candidate run 4242"
+FAKE_DIGEST_backend_scanner=indeterminate \
+  expect "-scanner tag unreadable -> INFRA (exit 2)" 2 "could not read"
+unset FAKE_DIGEST_backend_scanner
+FAKE_PREDICATE="$(good_predicate "$SHA_A" 4242)"
 
 echo
 if [ "$fails" -eq 0 ]; then echo "all assert-candidate-certified.sh cases passed"; exit 0; fi

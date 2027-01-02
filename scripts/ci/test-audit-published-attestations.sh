@@ -129,6 +129,7 @@ expect() {
     export AK_AUDIT_IMAGES="${CASE_IMAGES:-$ONE_IMAGE}"
     [ -n "${FAKE_DIGEST_ANSWER_adapter+set}" ] && export FAKE_DIGEST_ANSWER_adapter
     [ -n "${CASE_ADAPTER_TAG+set}" ] && export AK_AUDIT_ADAPTER_TAG="$CASE_ADAPTER_TAG"
+    [ -n "${CASE_SCANNER_TAG+set}" ] && export AK_AUDIT_SCANNER_TAG="$CASE_SCANNER_TAG"
     [ -n "${CASE_IDENTITY+set}" ] && export AK_AUDIT_IDENTITY_REGEXP="$CASE_IDENTITY"
     [ -n "${CASE_OWNER+set}" ] && export AK_AUDIT_OWNER="$CASE_OWNER"
     [ -n "${CASE_SIGNER_WORKFLOW+set}" ] && export AK_AUDIT_SIGNER_WORKFLOW="$CASE_SIGNER_WORKFLOW"
@@ -151,7 +152,7 @@ expect() {
 reset() {
   unset FAKE_DIGEST_ANSWER FAKE_SIG_RC FAKE_GH_RC FAKE_GH_ERR FAKE_GH_PREDICATE FAKE_GH_NO_ATTESTATION
   unset FAKE_DIGEST_ANSWER_adapter FAKE_DIGEST_ANSWER_backend FAKE_DIGEST_ANSWER_alpine
-  unset CASE_TAGS CASE_IMAGES CASE_ADAPTER_TAG CASE_IDENTITY CASE_OWNER CASE_SIGNER_WORKFLOW
+  unset CASE_TAGS CASE_IMAGES CASE_ADAPTER_TAG CASE_SCANNER_TAG CASE_IDENTITY CASE_OWNER CASE_SIGNER_WORKFLOW
 }
 
 echo "audit-published-attestations.sh"
@@ -303,6 +304,44 @@ if [ -f "$WORK/digest.calls" ]; then
   fail "the adapter was probed anyway: $(tr '\n' ';' < "$WORK/digest.calls")"
 else
   pass "a skipped adapter is not probed at all"
+fi
+
+# ---------------------------------------------------------------------------
+# The backend -scanner variant (#5971) is the backend repository under
+# `<tag>-scanner`, and part of the default image set.
+# ---------------------------------------------------------------------------
+SCANNER='backend-scanner=ghcr.io/artifact-keeper/artifact-keeper-backend'
+
+if grep -qF "$SCANNER" "$AUDIT"; then
+  pass "the default image set audits the backend -scanner variant"
+else
+  fail "the default image set has no $SCANNER entry"
+fi
+
+reset
+CASE_IMAGES="$SCANNER"
+CASE_TAGS="latest"
+expect "a floating tag audits its -scanner variant" 0 "provenance=yes  signature=yes"
+if grep -q ' artifact-keeper/artifact-keeper-backend latest-scanner$' "$WORK/digest.calls"; then
+  pass "the variant was asked for latest-scanner"
+else
+  fail "the variant was asked for the wrong tag: $(tr '\n' ';' < "$WORK/digest.calls")"
+fi
+
+reset
+CASE_IMAGES="$SCANNER"
+CASE_SCANNER_TAG="1.14.0-scanner"
+FAKE_DIGEST_ANSWER="absent"
+expect "a missing -scanner tag BLOCKS" 1 "artifact-keeper-backend:1.14.0-scanner does not resolve"
+
+reset
+CASE_IMAGES="$SCANNER"
+CASE_SCANNER_TAG=""
+expect "an empty scanner tag skips the variant" 0 "this release publishes no -scanner variant"
+if [ -f "$WORK/digest.calls" ]; then
+  fail "the skipped variant was probed anyway: $(tr '\n' ';' < "$WORK/digest.calls")"
+else
+  pass "a skipped variant is not probed at all"
 fi
 
 # ---------------------------------------------------------------------------

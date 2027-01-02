@@ -118,6 +118,22 @@ expect "a branch with no probe tag -> move" true "reason=no-probe"
 reset; CASE_SHA=deadbeef
 expect "no full sha -> move" true "reason=no-sha"
 
+# Wiring: every branch, dev and series-dev tag line in an active merge job is
+# gated on a move decision, its own or merge-backend's (-scanner variant)
+WORKFLOW="$(dirname "$GUARD")/../../.github/workflows/docker-publish.yml"
+ungated=$(awk '
+  /^  [a-z0-9-]+:$/ { job = $1; off = 0; next }
+  job != "" && /^    if: false$/ { off = 1 }
+  off { next }
+  /type=ref,event=branch|type=raw,value=dev,|value=\$\{\{ needs\.publish-preflight\.outputs\.series_dev_tag \}\},/ {
+    if ($0 !~ /move != .false./) print job " line " NR
+  }' "$WORKFLOW")
+[ -z "$ungated" ] && pass "every active merge job gates its branch floating tags on a move decision" \
+  || fail "branch floating tags not gated on a move decision: ${ungated//$'\n'/, }"
+grep -qF "floating_move: \${{ steps.floating.outputs.move }}" "$WORKFLOW" \
+  && pass "merge-backend hands its decision to merge-backend-scanner" \
+  || fail "merge-backend has no floating_move output, the -scanner gate would always move"
+
 echo
 if [ "$fails" -gt 0 ]; then echo "${fails} case(s) FAILED"; exit 1; fi
 echo "all cases passed"
