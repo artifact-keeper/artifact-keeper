@@ -1431,6 +1431,20 @@ async fn reserve_promotion_target_waiting(
     {
         return Ok(TargetReservation::Taken(taken));
     }
+    // Commit the root object's GC candidate independently *before* copying
+    // bytes (#6978). A rollback or worker crash must leave it discoverable.
+    // Do this before taking the reservation connection. A later refusal can
+    // leave a candidate for an absent or referenced key, both safe for the
+    // reference-checking sweep. Never create or extend a delete lease.
+    let mut journal = db.begin().await.map_err(AppError::from)?;
+    crate::services::artifact_service::record_unrecorded_copy_gc_candidate(
+        &mut journal,
+        target_repo,
+        storage_key,
+    )
+    .await?;
+    journal.commit().await.map_err(AppError::from)?;
+
     let mut tx = db.begin().await.map_err(AppError::from)?;
     let previous_wait: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
         .fetch_one(&mut *tx)
@@ -1822,6 +1836,7 @@ async fn carry_source_scan_state(
 /// Why [`insert_promoted_artifact_row`] stored nothing.
 #[derive(Debug)]
 enum PromotedInsertError {
+    Admission(AppError),
     Db(sqlx::Error),
     /// The copy is an MCP server version whose name is a case-only twin of
     /// one the target registry recorded (#5435): the stored spelling.
@@ -1896,6 +1911,59 @@ pub(crate) async fn guard_promoted_object(
                 .to_string(),
         )),
     }
+}
+
+/// Acquire the storage guards in deterministic order, including OCI
+/// children whose original catalog rows may be concurrently collected.
+pub(crate) async fn guard_promoted_objects(
+    conn: &mut sqlx::PgConnection,
+    target: &dyn crate::storage::StorageBackend,
+    location: &crate::storage::StorageLocation,
+    root: &str,
+    image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+) -> Result<()> {
+    let Some(image) = image else {
+        return guard_promoted_object(conn, target, location, root).await;
+    };
+    let mut keys = image.storage_keys();
+    keys.push(root.to_string());
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        guard_promoted_object(conn, target, location, &key).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn admit_promotion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &sqlx::PgPool,
+    target: Uuid,
+    artifact: &crate::models::artifact::Artifact,
+    image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+) -> Result<()> {
+    // Match migration 446. Tags and child manifests describe image sizes,
+    // but their bytes are charged by distinct oci_blobs rows.
+    let mut bytes = if artifact.storage_key.starts_with("oci-manifests/")
+        || artifact.storage_key.starts_with("proxy-cache/")
+    {
+        0
+    } else {
+        artifact.size_bytes
+    };
+    if let Some(image) = image {
+        let extra = image.additional_blob_bytes(tx, target).await?;
+        bytes = bytes
+            .checked_add(extra)
+            .ok_or_else(|| AppError::Validation("Promotion size exceeds the limit".into()))?;
+    }
+    let admission = RepositoryService::new(db.clone())
+        .check_quota_locked(tx, target, &artifact.path, bytes)
+        .await?;
+    if let Some(denial) = admission.denied_by {
+        return Err(denial.into_error());
+    }
+    Ok(())
 }
 
 /// GHSA-wprr-wrrq-4m66: a PyPI release file keeps one set of bytes in the
@@ -1974,7 +2042,7 @@ async fn insert_promoted_artifact_row(
         .map_err(PromotedInsertError::ApprovalNotConsumable)?;
     }
     if let Some((target, location)) = stored {
-        guard_promoted_object(&mut tx, target, location, &artifact.storage_key)
+        guard_promoted_objects(&mut tx, target, location, &artifact.storage_key, oci_image)
             .await
             .map_err(PromotedInsertError::ObjectUnavailable)?;
     }
@@ -1990,13 +2058,17 @@ async fn insert_promoted_artifact_row(
             return Err(PromotedInsertError::NameCaseConflict(existing));
         }
     }
+    // Both single and bulk promotions charge the destination. Use the same
+    // locked admission as an upload, in the transaction that accounts for
+    // this row. A refusal also rolls back approval consumption.
+    admit_promotion(&mut tx, db, target_repo_id, artifact, oci_image)
+        .await
+        .map_err(PromotedInsertError::Admission)?;
     // NO-SCAN-ON-UPLOAD: promotion copies an existing artifact whose own scans
     // gated the promotion; it is not an upload (#4166 scope). Those scans and the
     // acknowledgements on them travel with the copy (#5153), and a copy they
     // cannot travel with is scanned in the target (#7403), both in
     // `carry_scan_state_to_promoted`
-    // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
-    // promotion is bounded by the target's storage quota is open (#4422).
     sqlx::query!(
         r#"
         INSERT INTO artifacts (
@@ -2623,6 +2695,7 @@ pub async fn promote_artifact(
         &state.db,
         &*source_storage,
         &*target_storage,
+        &target_repo,
         source_repo.id,
         &artifact.path,
     )
@@ -2703,7 +2776,8 @@ pub async fn promote_artifact(
             PromotedInsertError::NameCaseConflict(existing) => {
                 PromotedInsertError::name_case_conflict(&artifact.name, existing)
             }
-            PromotedInsertError::ApprovalNotConsumable(error)
+            PromotedInsertError::Admission(error)
+            | PromotedInsertError::ApprovalNotConsumable(error)
             | PromotedInsertError::ObjectUnavailable(error)
             | PromotedInsertError::ReleaseFileTaken(error) => error,
             PromotedInsertError::Held(error) => {
@@ -3243,6 +3317,7 @@ pub async fn promote_artifacts_bulk(
             &state.db,
             &*source_storage,
             &*target_storage,
+            &target_repo,
             source_repo.id,
             &artifact.path,
         )
@@ -3336,6 +3411,7 @@ pub async fn promote_artifacts_bulk(
                     false,
                 ),
                 PromotedInsertError::Held(error) => (error.to_string(), true),
+                PromotedInsertError::Admission(error) => (bulk_copy_failure_message(&error), false),
                 PromotedInsertError::ApprovalNotConsumable(error)
                 | PromotedInsertError::ReleaseFileTaken(error) => (error.to_string(), false),
                 PromotedInsertError::ObjectUnavailable(error @ AppError::ServiceUnavailable(_)) => {
@@ -6908,6 +6984,174 @@ mod tests {
                 queued, expected,
                 "both promoted copies must be queued for the peer"
             );
+        }
+
+        #[tokio::test]
+        async fn concurrent_promotions_cannot_both_spend_the_remaining_quota_6978() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-src-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-tgt-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "quota-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "quota-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "quota").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let one = make_artifact(&pool, src, &storage, "one").await;
+            let two = make_artifact(&pool, src, &storage, "two").await;
+            // One copy fits. Drive two different keys against the same target.
+            sqlx::query("UPDATE repositories SET quota_bytes = 23 WHERE id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let promote = |id| {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), id)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+            };
+            let (left, right) = tokio::join!(promote(one), promote(two));
+            let (winner, loser) = if left.is_ok() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            assert!(winner.unwrap().0.promoted);
+            assert!(matches!(loser, Err(AppError::QuotaRefused(_))));
+            let charged: i64 = sqlx::query_scalar(
+                "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id = $1",
+            )
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(charged, 23);
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1);
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+        }
+
+        #[tokio::test]
+        async fn promotion_charges_target_and_journals_before_copy_6978() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-src-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-tgt-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "quota-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "quota-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "quota").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let one = make_artifact(&pool, src, &storage, "one").await;
+            let two = make_artifact(&pool, src, &storage, "two").await;
+            let target = RepositoryService::new(pool.clone())
+                .get_by_id(tgt)
+                .await
+                .unwrap();
+            let key = format!("one/{one}");
+            let digest: String =
+                sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+                    .bind(one)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let reserved = reserve_promotion_target(&pool, &target, &key, &key, &digest)
+                .await
+                .unwrap();
+            assert!(matches!(reserved, TargetReservation::Free(_)));
+            // Simulate worker loss after the storage write, before the row
+            // is published. Only the independent journal should survive.
+            let destination = storage_for(&state, &pool, tgt).await;
+            stream_copy_artifact(&*storage, &*destination, &key)
+                .await
+                .unwrap();
+            drop(reserved);
+            assert!(destination.exists(&key).await.unwrap());
+            let missing: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM artifacts WHERE repository_id = $1 AND path = $2)",
+            )
+            .bind(tgt)
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(missing);
+            let durable: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM oci_gc_candidates WHERE source_repository_id = $1 \
+                 AND storage_key = $2 AND leased_at IS NULL)",
+            )
+            .bind(tgt)
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(durable);
+            sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let single = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), one)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            assert!(matches!(single, Err(AppError::QuotaRefused(_))));
+            sqlx::query("UPDATE repositories SET quota_bytes = 23 WHERE id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let bulk = promote_artifacts_bulk(
+                State(state),
+                Extension(admin_ext(user)),
+                Path(src_key),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key),
+                    artifact_ids: vec![one, two],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!((bulk.0.promoted, bulk.0.failed), (1, 1));
+            let copies: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(copies, 1);
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
         }
 
         /// A source artifact its own repository holds or has rejected is not
@@ -12529,6 +12773,77 @@ mod promote_target_overwrite_tests {
             stray.starts_with("<missing"),
             "a refused promotion writes nothing into the target: {stray}"
         );
+    }
+
+    #[tokio::test]
+    async fn instance_quota_blocks_a_copy_to_an_unlimited_repository_6978() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let bytes = chart("ptoinstance", "1.0.0", "staging");
+        env.helm_upload(&env.src.1, "ptoinstance", "1.0.0", &bytes)
+            .await;
+        let (sid, _, _, _) = env.row(env.src.0, "ptoinstance-1.0.0.tgz").await;
+        // nextest runs each test in its own process. Restore defaults before
+        // assertions so the test also leaves the setting clean on failure.
+        use crate::config::QuotaSettings;
+        use crate::services::quota::storage;
+        storage::install(&QuotaSettings {
+            storage_quota_bytes: 1,
+            ..QuotaSettings::default()
+        });
+        let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
+        storage::install(&QuotaSettings::default());
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(env.tgt.0)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        env.teardown().await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("STORAGE_QUOTA_EXCEEDED"));
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn quota_refusal_preserves_pending_approval_and_rejects_bulk_item_6978() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        let bytes = chart("ptoquota", "1.0.0", "staging");
+        env.helm_upload(&env.src.1, "ptoquota", "1.0.0", &bytes)
+            .await;
+        let (sid, _, _, _) = env.row(env.src.0, "ptoquota-1.0.0.tgz").await;
+        sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+            .bind(env.tgt.0)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+
+        let (bulk, body) = env.promote_bulk(sid).await;
+        let (approval, refusal) = env.approve(sid).await;
+        let (pending, artifacts, history): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM promotion_approvals \
+                      WHERE artifact_id = $1 AND target_repo_id = $2 AND status = 'pending'), \
+                    (SELECT COUNT(*) FROM artifacts WHERE repository_id = $2), \
+                    (SELECT COUNT(*) FROM promotion_history WHERE target_repo_id = $2)",
+        )
+        .bind(sid)
+        .bind(env.tgt.0)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        env.teardown().await;
+
+        assert_eq!(bulk, StatusCode::OK);
+        let batch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(batch["promoted"], 0, "{batch}");
+        assert_eq!(batch["failed"], 1, "{batch}");
+        assert!(batch.to_string().contains("QUOTA_EXCEEDED"), "{batch}");
+        assert_eq!(approval, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&refusal).contains("QUOTA_EXCEEDED"));
+        assert_eq!((pending, artifacts, history), (1, 0, 0));
     }
 
     /// A target without the version takes the copy and serves it.

@@ -1405,6 +1405,7 @@ pub async fn approve_promotion(
         &state.db,
         &*source_storage,
         &*target_storage,
+        &target_repo,
         source_repo.id,
         &artifact.path,
     )
@@ -1499,19 +1500,27 @@ pub async fn approve_promotion(
         crate::api::handlers::promotion::refuse_held_source_in_tx(&mut tx, &state.db, &hold_scope)
             .await
             .inspect_err(|_| held.store(true, std::sync::atomic::Ordering::Relaxed))?;
-        crate::api::handlers::promotion::guard_promoted_object(
+        crate::api::handlers::promotion::guard_promoted_objects(
             &mut tx,
             &*target_storage,
             &target_repo.storage_location(),
             &artifact.storage_key,
+            oci_image.as_ref(),
+        )
+        .await?;
+
+        crate::api::handlers::promotion::admit_promotion(
+            &mut tx,
+            &state.db,
+            target_repo.id,
+            &artifact,
+            oci_image.as_ref(),
         )
         .await?;
 
         // NO-SCAN-ON-UPLOAD: an approved promotion copies an artifact whose own
         // scans gated the approval; it is not an upload (#4166 scope). A copy
         // without a carried verdict is scanned in `carry_scan_state_to_promoted`
-        // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
-        // promotion is bounded by the target's storage quota is open (#4422).
         sqlx::query(
             r#"
             INSERT INTO artifacts (

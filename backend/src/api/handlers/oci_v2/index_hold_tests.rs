@@ -341,11 +341,16 @@ async fn a_platform_manifest_of_a_held_index_is_not_promoted() {
 
     // Source and target share one storage, so nothing has to be copied.
     let path = format!("v2/app/manifests/{child}");
+    let target = crate::services::repository_service::RepositoryService::new(rig.fx.pool.clone())
+        .get_by_id(rig.fx.repo_id)
+        .await
+        .unwrap();
     let promote = || {
         oci_promotion::prepare(
             &rig.fx.pool,
             storage.as_ref(),
             storage.as_ref(),
+            &target,
             rig.fx.repo_id,
             &path,
         )
