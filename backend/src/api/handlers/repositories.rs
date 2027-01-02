@@ -1152,6 +1152,15 @@ pub fn router() -> Router<SharedState> {
             "/:key/pypi-tracks/:project",
             put(put_pypi_track).delete(delete_pypi_track),
         )
+        // PEP 592 yank/unyank for hosted PyPI releases (#7405)
+        .route(
+            "/:key/pypi/:project/:version/yank",
+            post(crate::api::handlers::pypi::yank_release),
+        )
+        .route(
+            "/:key/pypi/:project/:version/unyank",
+            post(crate::api::handlers::pypi::unyank_release),
+        )
         // Routing rules for path rewriting on remote repositories
         .route(
             "/:key/routing-rules",

@@ -22,15 +22,18 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
+use axum::Json;
 use axum::Router;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::future::Future;
 use tracing::{debug, info, warn};
+use utoipa::ToSchema;
 
 use crate::api::extractors::RequestBaseUrl;
 use crate::api::handlers::cache_headers::{
@@ -297,6 +300,107 @@ struct SimpleProjectArtifact {
     /// Upload timestamp, surfaced as PEP 700 `upload-time` (RFC 3339) in the
     /// PEP 691 JSON response and `data-upload-time` in the HTML response.
     upload_time: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PypiYank {
+    yanked: bool,
+    reason: Option<String>,
+}
+
+fn pypi_yank_from_metadata(metadata: Option<&serde_json::Value>) -> PypiYank {
+    let Some(meta) = metadata else {
+        return PypiYank::default();
+    };
+    let yanked = meta
+        .get("yanked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !yanked {
+        return PypiYank::default();
+    }
+    let reason = meta
+        .get("yanked_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    PypiYank {
+        yanked: true,
+        reason,
+    }
+}
+
+fn pypi_yank_from_artifact(a: &SimpleProjectArtifact) -> PypiYank {
+    pypi_yank_from_metadata(a.metadata.as_ref())
+}
+
+fn pypi_legacy_yanked_fields(yank: &PypiYank) -> (serde_json::Value, serde_json::Value) {
+    if !yank.yanked {
+        return (serde_json::json!(false), serde_json::Value::Null);
+    }
+    let reason = yank.reason.clone().unwrap_or_default();
+    (serde_json::json!(true), serde_json::Value::String(reason))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct PypiYankRequest {
+    /// Optional reason shown to installers (PEP 592).
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PypiYankResponse {
+    pub repository_key: String,
+    pub project: String,
+    pub version: String,
+    pub yanked: bool,
+    pub yanked_reason: Option<String>,
+    pub files_affected: u64,
+}
+
+async fn set_pypi_yank_state(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    normalized_project: &str,
+    version: &str,
+    yank: Option<String>,
+) -> Result<u64, AppError> {
+    let reason = yank.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let yanked = yank.is_some();
+    let reason_json = reason
+        .map(|s| serde_json::Value::String(s.to_owned()))
+        .unwrap_or(serde_json::Value::Null);
+    let res = sqlx::query(
+        r#"
+        INSERT INTO artifact_metadata (artifact_id, format, metadata)
+        SELECT a.id, 'pypi', jsonb_build_object('yanked', $4::bool, 'yanked_reason', $5::jsonb)
+        FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND a.version = $3
+          AND LOWER(REPLACE(REPLACE(REPLACE(a.name, '_', '-'), '.', '-'), '--', '-')) = $2
+        ON CONFLICT (artifact_id) DO UPDATE
+        SET format = 'pypi',
+            metadata = CASE
+                WHEN jsonb_typeof(artifact_metadata.metadata) = 'object'
+                THEN jsonb_set(
+                        jsonb_set(artifact_metadata.metadata, '{yanked}', to_jsonb($4::bool), true),
+                        '{yanked_reason}', $5::jsonb, true
+                     )
+                ELSE jsonb_build_object('yanked', $4::bool, 'yanked_reason', $5::jsonb)
+            END
+        "#,
+    )
+    .bind(repo_id)
+    .bind(normalized_project)
+    .bind(version)
+    .bind(yanked)
+    .bind(reason_json)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(res.rows_affected())
 }
 
 // ---------------------------------------------------------------------------
@@ -1695,6 +1799,14 @@ fn local_simple_file_json(
         file["upload-time"] =
             serde_json::Value::String(ut.format("%Y-%m-%dT%H:%M:%SZ").to_string());
     }
+    // PEP 592: yanked files must be marked so installers skip them by default.
+    let yank = pypi_yank_from_artifact(a);
+    if yank.yanked {
+        file["yanked"] = match yank.reason {
+            Some(reason) => serde_json::Value::String(reason),
+            None => serde_json::Value::Bool(true),
+        };
+    }
     file
 }
 
@@ -1804,9 +1916,20 @@ fn build_simple_project_response(
             ""
         };
 
+        // PEP 592: mark yanked files. An empty reason is a valid yank.
+        let yank = pypi_yank_from_artifact(a);
+        let yank_attr = if yank.yanked {
+            format!(
+                " data-yanked=\"{}\"",
+                html_escape(yank.reason.as_deref().unwrap_or(""))
+            )
+        } else {
+            String::new()
+        };
+
         html.push_str(&format!(
-            "<a href=\"{}\"{}{}{}>{}</a><br/>\n",
-            url, rp_attr, ut_attr, cm_attr, filename
+            "<a href=\"{}\"{}{}{}{}>{}</a><br/>\n",
+            url, rp_attr, ut_attr, cm_attr, yank_attr, filename
         ));
     }
 
@@ -1881,9 +2004,18 @@ fn merge_local_into_remote_simple_html(
         } else {
             ""
         };
+        let yank = pypi_yank_from_artifact(a);
+        let yank_attr = if yank.yanked {
+            format!(
+                " data-yanked=\"{}\"",
+                html_escape(yank.reason.as_deref().unwrap_or(""))
+            )
+        } else {
+            String::new()
+        };
         local_lines.push_str(&format!(
-            "<a href=\"{}\"{}{}{}>{}</a><br/>\n",
-            url, rp_attr, ut_attr, cm_attr, filename
+            "<a href=\"{}\"{}{}{}{}>{}</a><br/>\n",
+            url, rp_attr, ut_attr, cm_attr, yank_attr, filename
         ));
     }
 
@@ -6820,6 +6952,8 @@ fn legacy_file_json(a: &PypiJsonArtifact, repo_key: &str, normalized: &str) -> s
         .and_then(|p| p.get("requires_python"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    let yank = pypi_yank_from_metadata(a.metadata.as_ref());
+    let (yanked, yanked_reason) = pypi_legacy_yanked_fields(&yank);
     serde_json::json!({
         "filename": filename,
         "url": format!("/pypi/{}/simple/{}/{}", repo_key, normalized, filename),
@@ -6830,8 +6964,8 @@ fn legacy_file_json(a: &PypiJsonArtifact, repo_key: &str, normalized: &str) -> s
         "size": a.size_bytes,
         "upload_time": a.created_at.format("%Y-%m-%dT%H:%M:%S").to_string(),
         "upload_time_iso_8601": a.created_at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
-        "yanked": false,
-        "yanked_reason": serde_json::Value::Null,
+        "yanked": yanked,
+        "yanked_reason": yanked_reason,
         "has_sig": false,
         "comment_text": "",
     })
@@ -6934,6 +7068,31 @@ fn build_legacy_project_json(
         .find(|a| a.pkg_info().is_some())
         .copied()
         .unwrap_or(files[0]);
+    // PEP 592: describe the release as yanked when all its files are yanked.
+    let (info_yanked, info_yanked_reason) = {
+        let mut all_yanked = !files.is_empty();
+        let mut reason: Option<String> = None;
+        for a in files.iter() {
+            let y = pypi_yank_from_metadata(a.metadata.as_ref());
+            if !y.yanked {
+                all_yanked = false;
+                break;
+            }
+            if reason.is_none() {
+                reason = y.reason.clone();
+            }
+        }
+        if all_yanked {
+            (
+                serde_json::json!(true),
+                reason
+                    .map(serde_json::Value::String)
+                    .unwrap_or_else(|| serde_json::Value::String(String::new())),
+            )
+        } else {
+            (serde_json::json!(false), serde_json::Value::Null)
+        }
+    };
     let pkg_info = info_source
         .pkg_info()
         .cloned()
@@ -7016,8 +7175,8 @@ fn build_legacy_project_json(
         "release_url": legacy_release_url(base_url, repo_key, normalized, &described),
         "bugtrack_url": serde_json::Value::Null,
         "docs_url": serde_json::Value::Null,
-        "yanked": false,
-        "yanked_reason": serde_json::Value::Null,
+        "yanked": info_yanked,
+        "yanked_reason": info_yanked_reason,
     });
     let render = |version: &str| -> serde_json::Value {
         serde_json::Value::Array(
@@ -10399,6 +10558,164 @@ impl PypiOwnershipGuard {
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
+
+/// Yank a hosted PyPI release (PEP 592).
+#[utoipa::path(
+    post,
+    path = "/{key}/pypi/{project}/{version}/yank",
+    context_path = "/api/v1/repositories",
+    tag = "pypi",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+        ("project" = String, Path, description = "Project name (PEP 503 normalized server-side)"),
+        ("version" = String, Path, description = "Release version"),
+    ),
+    request_body = PypiYankRequest,
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Release yanked", body = PypiYankResponse),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Repository or release not found"),
+    )
+)]
+pub async fn yank_release(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<crate::api::middleware::auth::AuthExtension>>,
+    Path((key, project, version)): Path<(String, String, String)>,
+    Json(payload): Json<PypiYankRequest>,
+) -> Result<Json<PypiYankResponse>, Response> {
+    apply_pypi_yank(
+        state,
+        auth,
+        key,
+        project,
+        version,
+        Some(payload.reason.unwrap_or_default()),
+    )
+    .await
+}
+
+/// Unyank a hosted PyPI release (PEP 592).
+#[utoipa::path(
+    post,
+    path = "/{key}/pypi/{project}/{version}/unyank",
+    context_path = "/api/v1/repositories",
+    tag = "pypi",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+        ("project" = String, Path, description = "Project name (PEP 503 normalized server-side)"),
+        ("version" = String, Path, description = "Release version"),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Release unyanked", body = PypiYankResponse),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Repository or release not found"),
+    )
+)]
+pub async fn unyank_release(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<crate::api::middleware::auth::AuthExtension>>,
+    Path((key, project, version)): Path<(String, String, String)>,
+) -> Result<Json<PypiYankResponse>, Response> {
+    apply_pypi_yank(state, auth, key, project, version, None).await
+}
+
+async fn apply_pypi_yank(
+    state: SharedState,
+    auth: Option<crate::api::middleware::auth::AuthExtension>,
+    key: String,
+    project: String,
+    version: String,
+    yank: Option<String>,
+) -> Result<Json<PypiYankResponse>, Response> {
+    use crate::api::handlers::repositories::{
+        hide_write_denial_from_non_readers, require_repo_action, require_repo_write_access,
+    };
+    use crate::services::repository_service::RepositoryService;
+
+    let auth = auth.ok_or_else(|| {
+        AppError::Unauthorized("Authentication required".to_string()).into_response()
+    })?;
+    // Gated like delete: requires delete scope/action.
+    auth.require_scope("delete:artifacts")
+        .map_err(|e| e.into_response())?;
+
+    let repo_service = RepositoryService::new(state.db.clone());
+    let repo = repo_service
+        .get_by_key(&key)
+        .await
+        .map_err(|e| e.into_response())?;
+    require_repo_write_access(&auth, &repo, &repo_service)
+        .await
+        .map_err(|e| e.into_response())?;
+    let delete = require_repo_action(&auth, repo.id, "delete", &state.permission_service).await;
+    hide_write_denial_from_non_readers(delete, &auth, &repo, &repo_service)
+        .await
+        .map_err(|e| e.into_response())?;
+
+    if !matches!(
+        repo.format,
+        crate::models::repository::RepositoryFormat::Pypi
+            | crate::models::repository::RepositoryFormat::Poetry
+            | crate::models::repository::RepositoryFormat::Conda
+            | crate::models::repository::RepositoryFormat::Jupyter
+    ) {
+        return Err(
+            AppError::Validation("Repository does not host PyPI packages".to_string())
+                .into_response(),
+        );
+    }
+    if !matches!(
+        repo.repo_type,
+        crate::models::repository::RepositoryType::Local
+            | crate::models::repository::RepositoryType::Staging
+    ) {
+        return Err(AppError::Validation(
+            "Yank is only supported for hosted PyPI repositories".to_string(),
+        )
+        .into_response());
+    }
+
+    let normalized = normalize_pep503(&project);
+    if normalized.is_empty() {
+        return Err(AppError::Validation("invalid project name".to_string()).into_response());
+    }
+    let version = version.trim().to_string();
+    if version.is_empty() {
+        return Err(AppError::Validation("version is required".to_string()).into_response());
+    }
+
+    let files_affected =
+        set_pypi_yank_state(&state.db, repo.id, &normalized, &version, yank.clone())
+            .await
+            .map_err(|e| e.into_response())?;
+    if files_affected == 0 {
+        return Err(
+            AppError::NotFound(format!("Release not found: {} {}", normalized, version))
+                .into_response(),
+        );
+    }
+
+    let yanked_reason = yank
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Json(PypiYankResponse {
+        repository_key: key,
+        project: normalized,
+        version,
+        yanked: yank.is_some(),
+        yanked_reason,
+        files_affected,
+    }))
+}
+
 mod tests {
     use super::*;
     use crate::api::handlers::cache_headers::{DEFAULT_CACHE_CONTROL, PRIVATE_CACHE_CONTROL};
@@ -11485,6 +11802,153 @@ mod tests {
     /// GHSA-wprr-wrrq-4m66: the other formats this index serves, and a trusted
     /// peer's PUT, which carries no format metadata, keep the rule too. The same
     /// bytes under another directory change nothing for a client and are stored.
+    /// #7405: yanking a hosted PyPI release marks the files as yanked in the
+    /// PEP 503 HTML simple index, the PEP 691 JSON simple index, and the legacy
+    /// JSON APIs, and unyank clears it. The files remain downloadable.
+    #[tokio::test]
+    async fn hosted_pypi_yank_marks_indexes_and_legacy_json_7405() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
+            return;
+        };
+
+        let wheel = build_test_wheel("yankpkg", "1.0.0");
+        let (st, body) = upload_7406(
+            &fx,
+            "yankpkg",
+            "1.0.0",
+            "yankpkg-1.0.0-py3-none-any.whl",
+            &wheel,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "upload: {body}");
+
+        // Baseline: not yanked.
+        let (st, html) = get_7406(&fx, format!("/{}/simple/yankpkg/", fx.repo_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains("yankpkg-1.0.0-py3-none-any.whl"));
+        assert!(!html.contains("data-yanked"));
+
+        let app_json = fx.router_with_auth(super::router());
+        let mut req = tdh::get(format!("/{}/simple/yankpkg/", fx.repo_key));
+        req.headers_mut().insert(
+            axum::http::header::ACCEPT,
+            axum::http::HeaderValue::from_static("application/vnd.pypi.simple.v1+json"),
+        );
+        let (st, json) = tdh::send(app_json, req).await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(json["files"][0].get("yanked").is_none());
+
+        let (st, legacy) = get_7406(&fx, format!("/{}/pypi/yankpkg/1.0.0/json", fx.repo_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(legacy["info"]["yanked"], false);
+        assert_eq!(legacy["urls"][0]["yanked"], false);
+        assert!(legacy["urls"][0]["yanked_reason"].is_null());
+
+        // Yank it.
+        let mut auth = tdh::make_auth(fx.user_id, &fx.username);
+        auth.is_admin = true;
+        let app = tdh::router_with_auth(
+            axum::Router::new().nest(
+                "/api/v1/repositories",
+                crate::api::handlers::repositories::router(),
+            ),
+            fx.state.clone(),
+            auth,
+        );
+        let body_json = serde_json::to_vec(&serde_json::json!({"reason": "bad build"})).unwrap();
+        let mut req = tdh::post(
+            format!(
+                "/api/v1/repositories/{}/pypi/yankpkg/1.0.0/yank",
+                fx.repo_key
+            ),
+            "application/json",
+            Bytes::from(body_json),
+        );
+        *req.method_mut() = axum::http::Method::POST;
+        let (st, body) = tdh::send(app, req).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "yank: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp["yanked"], true);
+        assert_eq!(resp["yanked_reason"], "bad build");
+        assert_eq!(resp["files_affected"], 1);
+
+        // HTML simple index has data-yanked.
+        let (st, html) = get_7406(&fx, format!("/{}/simple/yankpkg/", fx.repo_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        let html = String::from_utf8_lossy(&html);
+        assert!(html.contains("data-yanked=\"bad build\""), "html: {html}");
+
+        // PEP 691 JSON has yanked.
+        let app_json = fx.router_with_auth(super::router());
+        let mut req = tdh::get(format!("/{}/simple/yankpkg/", fx.repo_key));
+        req.headers_mut().insert(
+            axum::http::header::ACCEPT,
+            axum::http::HeaderValue::from_static("application/vnd.pypi.simple.v1+json"),
+        );
+        let (st, json) = tdh::send(app_json, req).await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["files"][0]["yanked"], "bad build");
+
+        // Legacy JSON reports yanked.
+        let (st, legacy) = get_7406(&fx, format!("/{}/pypi/yankpkg/1.0.0/json", fx.repo_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(legacy["info"]["yanked"], true);
+        assert_eq!(legacy["info"]["yanked_reason"], "bad build");
+        assert_eq!(legacy["urls"][0]["yanked"], true);
+        assert_eq!(legacy["urls"][0]["yanked_reason"], "bad build");
+
+        // Unyank.
+        let mut auth = tdh::make_auth(fx.user_id, &fx.username);
+        auth.is_admin = true;
+        let app = tdh::router_with_auth(
+            axum::Router::new().nest(
+                "/api/v1/repositories",
+                crate::api::handlers::repositories::router(),
+            ),
+            fx.state.clone(),
+            auth,
+        );
+        let req = tdh::post(
+            format!(
+                "/api/v1/repositories/{}/pypi/yankpkg/1.0.0/unyank",
+                fx.repo_key
+            ),
+            "application/json",
+            Bytes::from_static(b"{}"),
+        );
+        let (st, body) = tdh::send(app, req).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "unyank: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (st, html) = get_7406(&fx, format!("/{}/simple/yankpkg/", fx.repo_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        let html = String::from_utf8_lossy(&html);
+        assert!(!html.contains("data-yanked"), "html after unyank: {html}");
+
+        let (st, legacy) = get_7406(&fx, format!("/{}/pypi/yankpkg/json", fx.repo_key)).await;
+        assert_eq!(st, StatusCode::OK);
+        let legacy: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(legacy["info"]["yanked"], false);
+        assert_eq!(legacy["urls"][0]["yanked"], false);
+
+        fx.teardown().await;
+    }
+
     #[tokio::test]
     async fn generic_uploads_keep_a_poetry_release_file_7406() {
         use crate::api::handlers::test_db_helpers as tdh;
