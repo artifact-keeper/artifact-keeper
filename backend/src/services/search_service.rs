@@ -182,7 +182,7 @@ fn sanitize_tsquery_lexeme(token: &str) -> String {
 }
 
 /// SQL boolean predicate for the free-text `q` filter, shared verbatim by the
-/// item query (`execute_search`) and the pagination COUNT (`count_results`) so
+/// item query (`search_items`) and the pagination COUNT (`count_results`) so
 /// the two can never diverge.
 ///
 /// It matches the stored, GIN-indexed `artifacts.search_vector` column (added
@@ -407,7 +407,7 @@ impl SearchService {
         let offset = normalize_offset(query.offset);
         let limit = normalize_limit(query.limit);
 
-        let items = self.execute_search(&query, offset, limit).await?;
+        let items = self.search_items(&query).await?;
         let total = self.count_results(&query).await?;
         let facets = self
             .get_facets(
@@ -426,12 +426,11 @@ impl SearchService {
         })
     }
 
-    async fn execute_search(
-        &self,
-        query: &SearchQuery,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<SearchResult>> {
+    /// The page of matches alone, for a caller that shows no total and no
+    /// facets: each facet reads every artifact the caller can see.
+    pub async fn search_items(&self, query: &SearchQuery) -> Result<Vec<SearchResult>> {
+        let offset = normalize_offset(query.offset);
+        let limit = normalize_limit(query.limit);
         let q_filter = build_tsquery_filter(query.q.as_deref());
         let name_filter = build_name_filter(query.name.as_deref());
 
@@ -504,7 +503,7 @@ impl SearchService {
         let q_filter = build_tsquery_filter(query.q.as_deref());
         let name_filter = build_name_filter(query.name.as_deref());
 
-        // Same free-text predicate as execute_search (shared constant) so the
+        // Same free-text predicate as search_items (shared constant) so the
         // count can never diverge from the item query. Index-backed Bitmap
         // Index Scan replaces the old second full Seq Scan (#2871).
         let sql = format!(
@@ -1619,7 +1618,7 @@ mod tests {
 
     #[test]
     fn test_search_vector_match_uses_first_bind_parameter() {
-        // Both execute_search and count_results bind q_filter first, so the
+        // Both search_items and count_results bind q_filter first, so the
         // shared predicate must reference $1 (and only $1) for the term.
         assert!(SEARCH_VECTOR_MATCH.contains("$1"));
         for p in ["$2", "$3", "$4", "$5", "$6", "$7"] {

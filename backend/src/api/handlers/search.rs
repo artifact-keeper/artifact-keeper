@@ -826,10 +826,9 @@ pub async fn quick_search(
     };
 
     let service = SearchService::new(state.db.clone());
-    let response = service.search(search_query).await?;
-
-    let results = response
-        .items
+    let results = service
+        .search_items(&search_query)
+        .await?
         .into_iter()
         .map(build_search_result_item)
         .collect();
@@ -2168,7 +2167,7 @@ mod tests {
     //    through an early-return that yields an empty result set without
     //    touching the DB.
     // 2. `sort_order=asc` on `sort_by=size` was ignored because
-    //    `execute_search` hardcoded `ORDER BY a.created_at DESC`. The fix
+    //    `search_items` hardcoded `ORDER BY a.created_at DESC`. The fix
     //    wires sort_by + sort_order through to a whitelisted ORDER BY
     //    helper (`build_order_by_clause`), unit-tested in
     //    `search_service::tests`.
