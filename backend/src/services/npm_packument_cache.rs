@@ -797,6 +797,16 @@ fn burst_reset(flag: &AtomicBool) {
     flag.store(false, Ordering::Relaxed)
 }
 
+/// Whether the server refused a command because it does not have it.
+fn is_unknown_command(err: &redis::RedisError) -> bool {
+    err.clone().into_server_errors().is_some_and(|errors| {
+        errors.iter().any(|(_, e)| {
+            e.details()
+                .is_some_and(|d| d.to_ascii_lowercase().starts_with("unknown command"))
+        })
+    })
+}
+
 /// Shared backend for multi-replica deployments. Entries are written with
 /// `PX` of the stale window (or the entry's shorter `expires_in`), so Redis
 /// expires what this process would classify as expired anyway. Freshness is
@@ -804,7 +814,9 @@ fn burst_reset(flag: &AtomicBool) {
 ///
 /// Every write also indexes its key in a per-package `SET` (same TTL), so
 /// invalidation is `SMEMBERS` + `UNLINK` of exactly the affected keys —
-/// never a keyspace scan, and non-blocking on the Redis side.
+/// never a keyspace scan, and non-blocking on the Redis side. A server that
+/// speaks the Redis protocol without `UNLINK`, such as Infinispan, gets `DEL`
+/// instead (#7546).
 ///
 /// Failures are reported as [`SharedCacheUnavailable`] (logged warn once per
 /// burst, debug thereafter) and arm a short cooldown during which operations
@@ -820,6 +832,8 @@ pub struct RedisPackumentCache {
     unavailable_until: Mutex<Option<Instant>>,
     stale_max: Duration,
     error_active: AtomicBool,
+    /// Set once the server has answered that it does not know `UNLINK`.
+    unlink_unknown: AtomicBool,
 }
 
 impl RedisPackumentCache {
@@ -832,6 +846,7 @@ impl RedisPackumentCache {
             unavailable_until: Mutex::new(None),
             stale_max,
             error_active: AtomicBool::new(false),
+            unlink_unknown: AtomicBool::new(false),
         })
     }
 
@@ -939,6 +954,31 @@ impl RedisPackumentCache {
         format!("{}idx:{}", REDIS_ENTRY_NAMESPACE, prefix)
     }
 
+    /// Remove the planned entries with `command` (`UNLINK` or `DEL`), and
+    /// either the whole package index or just their members of it.
+    async fn evict(
+        command: &str,
+        plan: &IndexEviction,
+        index_key: &str,
+        conn: &mut redis::aio::ConnectionManager,
+    ) -> redis::RedisResult<()> {
+        let mut pipe = redis::pipe();
+        let remove = pipe.cmd(command);
+        for key in &plan.keys {
+            remove.arg(key);
+        }
+        if plan.drop_index {
+            remove.arg(index_key);
+        } else {
+            // A narrower eviction leaves the rest of the package indexed.
+            let srem = pipe.cmd("SREM").arg(index_key);
+            for key in &plan.keys {
+                srem.arg(key);
+            }
+        }
+        pipe.query_async(conn).await
+    }
+
     /// The cross-replica refresh-lease key for one flight (#2248).
     fn lease_key(flight_key: &str) -> String {
         format!(
@@ -1031,23 +1071,20 @@ impl SharedCacheBackend for RedisPackumentCache {
             self.note_success();
             return Ok(());
         }
-        let mut pipe = redis::pipe();
-        let unlink = pipe.cmd("UNLINK");
-        for key in &plan.keys {
-            unlink.arg(key);
-        }
-        if plan.drop_index {
-            unlink.arg(&index_key);
+        let mut result = if self.unlink_unknown.load(Ordering::Relaxed) {
+            Self::evict("DEL", &plan, &index_key, &mut conn).await
         } else {
-            // A narrower eviction leaves the rest of the package indexed.
-            let srem = pipe.cmd("SREM").arg(&index_key);
-            for key in &plan.keys {
-                srem.arg(key);
+            Self::evict("UNLINK", &plan, &index_key, &mut conn).await
+        };
+        // Reported as a failure, this would leave the entries in place and
+        // every replica would read them again after the cooldown (#7546).
+        if result.as_ref().is_err_and(is_unknown_command) {
+            if !self.unlink_unknown.swap(true, Ordering::Relaxed) {
+                tracing::info!("npm packument cache: the server has no UNLINK, using DEL");
             }
+            result = Self::evict("DEL", &plan, &index_key, &mut conn).await;
         }
-        pipe.query_async::<()>(&mut conn)
-            .await
-            .map_err(|e| self.command_error("invalidate-unlink", &e))?;
+        result.map_err(|e| self.command_error("invalidate-unlink", &e))?;
         self.note_success();
         Ok(())
     }
@@ -2215,6 +2252,133 @@ mod tests {
         assert!(!burst_should_warn(&flag));
         burst_reset(&flag);
         assert!(burst_should_warn(&flag), "a success re-arms the warning");
+    }
+
+    /// A RESP server with the commands the cache sends, minus `UNLINK`, like
+    /// Infinispan's. Returns its URL and the names of the commands it got.
+    async fn server_without_unlink() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        #[derive(Default)]
+        struct Store {
+            values: HashMap<Vec<u8>, Vec<u8>>,
+            sets: HashMap<Vec<u8>, HashSet<Vec<u8>>>,
+        }
+        fn bulk(value: &[u8]) -> Vec<u8> {
+            [format!("${}\r\n", value.len()).as_bytes(), value, b"\r\n"].concat()
+        }
+        fn reply(store: &mut Store, args: &[Vec<u8>]) -> Vec<u8> {
+            match args[0].as_slice() {
+                b"SET" => {
+                    store.values.insert(args[1].clone(), args[2].clone());
+                    b"+OK\r\n".to_vec()
+                }
+                b"GET" => store
+                    .values
+                    .get(&args[1])
+                    .map_or_else(|| b"$-1\r\n".to_vec(), |v| bulk(v)),
+                b"SADD" => {
+                    let set = store.sets.entry(args[1].clone()).or_default();
+                    set.extend(args[2..].iter().cloned());
+                    b":1\r\n".to_vec()
+                }
+                b"SREM" => {
+                    if let Some(set) = store.sets.get_mut(&args[1]) {
+                        set.retain(|member| !args[2..].contains(member));
+                    }
+                    b":1\r\n".to_vec()
+                }
+                b"SMEMBERS" => {
+                    let set = store.sets.get(&args[1]).cloned().unwrap_or_default();
+                    let mut out = format!("*{}\r\n", set.len()).into_bytes();
+                    out.extend(set.iter().flat_map(|member| bulk(member)));
+                    out
+                }
+                b"DEL" => {
+                    for key in &args[1..] {
+                        store.values.remove(key);
+                        store.sets.remove(key);
+                    }
+                    b":1\r\n".to_vec()
+                }
+                b"EXPIRE" => b":1\r\n".to_vec(),
+                _ => b"-ERR unknown command\r\n".to_vec(),
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("redis://{}", listener.local_addr().expect("address"));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let seen = commands.clone();
+        tokio::spawn(async move {
+            let mut store = Store::default();
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                // Requests are arrays of bulk strings: *<n>, then $<len> + bytes.
+                while stream.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                    let count: usize = line.trim()[1..].parse().expect("array length");
+                    let mut args = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        line.clear();
+                        stream.read_line(&mut line).await.expect("bulk header");
+                        let len: usize = line.trim()[1..].parse().expect("bulk length");
+                        let mut arg = vec![0; len + 2];
+                        stream.read_exact(&mut arg).await.expect("bulk body");
+                        arg.truncate(len);
+                        args.push(arg);
+                    }
+                    line.clear();
+                    let name = String::from_utf8_lossy(&args[0]).into_owned();
+                    seen.lock().expect("commands").push(name);
+                    let answer = reply(&mut store, &args);
+                    stream.write_all(&answer).await.expect("reply");
+                }
+            }
+        });
+        (url, commands)
+    }
+
+    /// #7546: a server without `UNLINK` left the entries in place, so the old
+    /// packument came back once the cooldown was over.
+    #[tokio::test]
+    async fn invalidation_uses_del_on_a_server_without_unlink_7546() {
+        let (url, commands) = server_without_unlink().await;
+        let backend = RedisPackumentCache::new(&url, Duration::from_secs(60)).expect("url");
+        let base = "https://registry.example.test";
+        let prefix = invalidation_prefix(REPO, "pkg");
+        let lists = [member_list_digest(&ids(1)), member_list_digest(&ids(2))];
+        let keys = lists
+            .each_ref()
+            .map(|list| member_scoped_cache_key(REPO, "pkg", Some(list), false, false, base));
+        for key in &keys {
+            backend
+                .try_set(key, &prefix, entry(b"{}"))
+                .await
+                .expect("set");
+        }
+
+        // One member list first: the other entry stays, and stays indexed.
+        backend
+            .try_invalidate_prefix(&member_list_prefix(REPO, "pkg", &lists[0]))
+            .await
+            .expect("narrow invalidation");
+        assert!(!backend.gate_armed(), "the server is not unavailable");
+        assert_eq!(backend.try_get(&keys[0]).await, Ok(None));
+        assert!(backend.try_get(&keys[1]).await.expect("get").is_some());
+
+        backend
+            .try_invalidate_prefix(&prefix)
+            .await
+            .expect("package invalidation");
+        assert_eq!(backend.try_get(&keys[1]).await, Ok(None));
+
+        let commands = commands.lock().expect("commands");
+        let sent = |name: &str| commands.iter().filter(|c| *c == name).count();
+        assert_eq!(sent("UNLINK"), 1, "asked once, then remembered");
+        assert_eq!(sent("DEL"), 2);
     }
 
     // -- redis integration (env-gated) -----------------------------------------
