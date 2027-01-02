@@ -9521,11 +9521,36 @@ async fn handle_get_blob(
     // the cache (#6870), any other stream is sliced here.
     let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
 
-    // #5793: a hosted repository serves the blob only under an image that
-    // holds it. Before the scan re-block, so another name answers 404, not
-    // 403.
-    if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
-        return resp;
+    // #6631: check the scope marker and direct link alongside
+    // the blob row. On a miss keep the full #5793 gate (derived links,
+    // legacy manifests and report mode). Never hold a pool connection
+    // while resolving a manifest, checking a verdict or reading storage.
+    let scoped_blob = if stores_own_manifests(&repo.repo_type) {
+        let row = sqlx::query_as::<_, (Uuid, i64, String)>(
+            r#"SELECT b.id, b.size_bytes, b.storage_key
+                 FROM oci_blobs b
+                WHERE b.repository_id = $1 AND b.digest = $2
+                  AND (NOT EXISTS (SELECT 1 FROM oci_image_scope_backfill
+                                    WHERE repository_id = $1)
+                       OR EXISTS (SELECT 1 FROM oci_image_blobs
+                                   WHERE repository_id = $1 AND digest = $2 AND image = $3))"#,
+        )
+        .bind(repo.id)
+        .bind(&lookup_digest)
+        .bind(&repo.image)
+        .fetch_optional(&state.db)
+        .await;
+        match row {
+            Ok(row) => row,
+            Err(e) => return oci_db_error(&e),
+        }
+    } else {
+        None
+    };
+    if scoped_blob.is_none() {
+        if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
+            return resp;
+        }
     }
     if let Err(resp) = enforce_blob_curation(state, &repo, &lookup_digest).await {
         return resp;
@@ -9540,19 +9565,20 @@ async fn handle_get_blob(
         return resp;
     }
 
-    let blob = sqlx::query!(
-        "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
-        repo.id,
-        lookup_digest
-    )
-    .fetch_optional(&state.db)
-    .await;
+    let blob = match scoped_blob {
+        Some(row) => Ok(Some(row)),
+        None => sqlx::query!(
+            "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
+            repo.id,
+            lookup_digest
+        )
+        .fetch_optional(&state.db)
+        .await
+        .map(|row| row.map(|b| (b.id, b.size_bytes, b.storage_key))),
+    };
 
     match blob {
-        Ok(Some(b)) => {
-            let blob_id = b.id;
-            let size_bytes = b.size_bytes;
-            let storage_key = b.storage_key;
+        Ok(Some((blob_id, size_bytes, storage_key))) => {
             let storage = match state.storage_for_repo(&repo.location) {
                 Ok(s) => s,
                 Err(e) => {
@@ -24487,6 +24513,15 @@ mod blob_pull_streaming_tests {
     /// whole (potentially multi-GiB) layer in heap. (#1528)
     #[tokio::test]
     async fn get_blob_streams_from_backend_with_size_bytes_content_length() {
+        check_streamed_blob(false).await;
+    }
+
+    #[tokio::test]
+    async fn get_blob_with_enforced_image_scope_counts_checkouts_6631() {
+        check_streamed_blob(true).await;
+    }
+
+    async fn check_streamed_blob(enforce_scope: bool) {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
             return;
         };
@@ -24527,7 +24562,37 @@ mod blob_pull_streaming_tests {
         .await
         .expect("insert oci_blobs row");
 
-        let app = fx.router_anon(router(None));
+        if enforce_scope {
+            sqlx::query(
+                "INSERT INTO oci_image_scope_backfill (repository_id, last_scanned_at) \
+                 VALUES ($1, NOW()) ON CONFLICT DO NOTHING",
+            )
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+            crate::services::oci_image_scope::link_blob(&fx.pool, fx.repo_id, "myimage", &digest)
+                .await
+                .unwrap();
+        }
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .connect_with(fx.pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
+        let app = tdh::router_anon(router(None), state);
+        drop(db.acquire().await.unwrap());
+        count.store(0, Ordering::SeqCst);
         let req = Request::builder()
             .method("GET")
             .uri(format!("/{}/myimage/blobs/{}", fx.repo_key, digest))
@@ -24535,6 +24600,11 @@ mod blob_pull_streaming_tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.expect("oneshot");
+        let checkouts = count.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&checkouts),
+            "hosted OCI GET made {checkouts} checkouts before headers"
+        );
         let status = resp.status();
         let content_length = resp
             .headers()
