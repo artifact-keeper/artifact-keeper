@@ -3039,6 +3039,7 @@ r#"
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                             ON CONFLICT (repository_id, path) DO UPDATE SET "#,
 crate::services::quarantine_service::upsert_hold_reset_sql!(),
+crate::services::artifact_service::content_replaced_sql!("EXCLUDED.checksum_sha256"),
 r#"
                                 name = EXCLUDED.name,
                                 version = EXCLUDED.version,

@@ -8577,6 +8577,14 @@ pub struct ArtifactResponse {
     pub content_type: String,
     pub download_count: i64,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When an upload last replaced this artifact's bytes in place, for
+    /// example a re-upload with other content after a delete, which keeps the
+    /// id, `created_at` and download history (artifact-keeper-web#1042).
+    /// `null` while the bytes are the ones first stored, and for revisions,
+    /// proxy-cached objects and legacy Maven companion files. Always
+    /// serialized on the listing and the per-artifact endpoints, so a client
+    /// can tell `null` from a server that predates the field
+    pub content_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Id of the user that uploaded this artifact (#3271), mirroring
     /// [`ArtifactVersionResponse::uploaded_by`] (#2397). Always serialized —
     /// `null` for anonymous/unknown uploads and for proxy-cached objects,
@@ -9193,6 +9201,7 @@ pub async fn list_artifacts(
     let download_counts = artifact_service
         .get_download_stats_batch(&artifact_ids)
         .await?;
+    let content_updated = fetch_content_updated_at(&state.db, &artifact_ids).await?;
 
     // Legacy Maven/Gradle uploads used to group POM, sources, javadoc, and
     // other companion files under one artifact row in metadata.files (#1092).
@@ -9233,6 +9242,7 @@ pub async fn list_artifacts(
         let artifact_id = artifact.id;
         let download_count = *download_counts.get(&artifact_id).unwrap_or(&0);
         let mut item = build_artifact_response(&artifact, &key, download_count);
+        item.content_updated_at = content_updated.get(&artifact_id).copied();
         if rewrite_npm_tarball_paths {
             apply_npm_tarball_url_path(&mut item);
         }
@@ -9770,6 +9780,7 @@ fn build_catalog_artifact_response(
             .unwrap_or_else(|| "application/octet-stream".to_string()),
         download_count: 0,
         created_at: row.cached_at,
+        content_updated_at: None,
         // Proxy-cached objects have no `artifacts` row, so no uploader
         // is recorded for them (#3271).
         uploaded_by: None,
@@ -9899,6 +9910,7 @@ fn build_cached_artifact_response(
         content_type: entry.content_type.clone(),
         download_count: 0,
         created_at: entry.cached_at,
+        content_updated_at: None,
         // No `artifacts` row behind a proxy-cache entry (#3271).
         uploaded_by: None,
         uploaded_by_username: None,
@@ -10106,6 +10118,7 @@ fn build_artifact_response(
         content_type: artifact.content_type.clone(),
         download_count,
         created_at: artifact.created_at,
+        content_updated_at: None,
         // #3271: the uploader is already on the `artifacts` row the
         // listing selected, so surfacing the id costs no extra query.
         // The display name is resolved in one batched lookup by the
@@ -10197,6 +10210,26 @@ async fn resolve_uploader_usernames(db: &sqlx::PgPool, items: &mut [ArtifactResp
     apply_uploader_usernames(items, &usernames);
 }
 
+/// `content_updated_at` of the rows among `ids` whose bytes were replaced in
+/// place (artifact-keeper-web#1042), one `= ANY` query per page
+async fn fetch_content_updated_at(
+    db: &sqlx::PgPool,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, chrono::DateTime<chrono::Utc>>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT id, content_updated_at FROM artifacts \
+         WHERE id = ANY($1) AND content_updated_at IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Stamp each listing row with its artifact's latest promotion (#1758), keyed
 /// by `id_of`. Generic over the row type so the flat listing and the Docker
 /// tag grouping share one implementation.
@@ -10253,6 +10286,7 @@ fn expand_maven_secondary_files(
             content_type: content_type_for_maven_extension(ext).to_string(),
             download_count: 0,
             created_at: artifact.created_at,
+            content_updated_at: None,
             // Companion files share the primary's row, so they share its
             // uploader too (#3271).
             uploaded_by: artifact.uploaded_by,
@@ -12154,14 +12188,21 @@ pub async fn get_artifact_metadata(
         // #4050: surface the immutable origin record on the detail response.
         // One PK lookup; an absent or hand-damaged document degrades to None
         // rather than failing the request.
-        let origin: Option<crate::services::artifact_origin::ArtifactOrigin> =
-            sqlx::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
-                .bind(artifact.id)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .flatten()
-                .and_then(|v| crate::services::artifact_origin::ArtifactOrigin::for_response(&v));
+        let (origin, content_updated_at) =
+            sqlx::query_as::<
+                _,
+                (
+                    Option<serde_json::Value>,
+                    Option<chrono::DateTime<chrono::Utc>>,
+                ),
+            >("SELECT origin, content_updated_at FROM artifacts WHERE id = $1")
+            .bind(artifact.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .unwrap_or((None, None));
+        let origin =
+            origin.and_then(|v| crate::services::artifact_origin::ArtifactOrigin::for_response(&v));
         let last_promotion = fetch_last_promotions(&state.db, &[artifact.id], auth.as_ref())
             .await
             .remove(&artifact.id);
@@ -12177,6 +12218,7 @@ pub async fn get_artifact_metadata(
             content_type: artifact.content_type,
             download_count: downloads,
             created_at: artifact.created_at,
+            content_updated_at,
             uploaded_by: artifact.uploaded_by,
             uploaded_by_username: uploader_username,
             metadata: metadata.map(|m| super::mcp::with_served_server(m.metadata, mcp_served)),
@@ -12379,6 +12421,7 @@ fn artifact_version_to_response(
         content_type: stored.content_type,
         download_count: 0,
         created_at: stored.created_at,
+        content_updated_at: None,
         // #3271: `artifact_versions` records the uploader per revision
         // (#2397); surface it on the revision response too.
         uploaded_by: stored.uploaded_by,
@@ -13824,6 +13867,13 @@ async fn persist_generic_staged_upload(
             0
         });
     let metadata_json = wasm_metadata.map(|m| m.to_json());
+    let content_updated_at = fetch_content_updated_at(&state.db, &[artifact.id])
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(artifact_id = %artifact.id, error = %e, "upload committed; content_updated_at for the response could not be read");
+            Default::default()
+        })
+        .remove(&artifact.id);
 
     // #2367: echo the revision this upload landed at for versioned repos.
     let (revision, version_label) = if versioning_active {
@@ -13855,6 +13905,7 @@ async fn persist_generic_staged_upload(
             content_type: artifact.content_type,
             download_count: downloads,
             created_at: artifact.created_at,
+            content_updated_at,
             // The upload was just performed by the authenticated caller.
             uploaded_by: artifact.uploaded_by,
             uploaded_by_username: None,
@@ -19896,6 +19947,7 @@ mod tests {
             content_type: "application/octet-stream".to_string(),
             download_count: 0,
             created_at: chrono::Utc::now(),
+            content_updated_at: None,
             uploaded_by: None,
             uploaded_by_username: None,
             metadata: None,
@@ -23327,6 +23379,7 @@ mod tests {
             content_type: "application/java-archive".to_string(),
             download_count: 42,
             created_at: chrono::Utc::now(),
+            content_updated_at: None,
             uploaded_by: None,
             uploaded_by_username: None,
             metadata: None,
@@ -23502,6 +23555,7 @@ mod tests {
             content_type: "application/octet-stream".to_string(),
             download_count: 0,
             created_at: cached,
+            content_updated_at: None,
             uploaded_by: None,
             uploaded_by_username: None,
             metadata: None,
@@ -52556,5 +52610,196 @@ mod scan_gate_byte_binding_tests {
     #[tokio::test]
     async fn scan_gate_block_unscanned_overwrite_with_b2_scan_in_progress() {
         run(Overwrite::IfMatch, false, true).await;
+    }
+}
+
+/// artifact-keeper-web#1042: `content_updated_at` tells a re-upload of other
+/// bytes apart from the artifact first stored at a path. Through the
+/// repositories, artifacts and trash routers
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt, it buffers bounded response bodies only to assert on them (#1608)
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod content_updated_at_tests_1042 {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    const PATH: &str = "install.sh";
+
+    fn app(fx: &tdh::Fixture) -> axum::Router {
+        tdh::router_with_auth(
+            axum::Router::new()
+                .nest("/repositories", super::router())
+                .nest("/artifacts", crate::api::handlers::artifacts::router()),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        )
+    }
+
+    async fn call(fx: &tdh::Fixture, req: Request<Body>) -> (StatusCode, Value) {
+        let (status, body) = tdh::send(app(fx), req).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn put(fx: &tdh::Fixture, body: &'static [u8], if_match: Option<&[u8]>) -> Value {
+        let mut req = Request::builder()
+            .method("PUT")
+            .uri(format!("/repositories/{}/artifacts/{PATH}", fx.repo_key));
+        if let Some(current) = if_match {
+            req = req.header("If-Match", format!("\"{:x}\"", Sha256::digest(current)));
+        }
+        let (status, json) = call(fx, req.body(Body::from(body)).unwrap()).await;
+        assert!(status.is_success(), "PUT: {status} {json}");
+        json
+    }
+
+    async fn delete(fx: &tdh::Fixture) {
+        let req = Request::builder()
+            .method("DELETE")
+            .uri(format!("/repositories/{}/artifacts/{PATH}", fx.repo_key))
+            .body(Body::empty())
+            .unwrap();
+        let (status, json) = call(fx, req).await;
+        assert!(status.is_success(), "DELETE: {status} {json}");
+    }
+
+    /// The field on the path metadata, the by-id read and the listing row,
+    /// which must agree
+    async fn read_back(fx: &tdh::Fixture) -> Value {
+        let (status, meta) = call(
+            fx,
+            tdh::get(format!("/repositories/{}/artifacts/{PATH}", fx.repo_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{meta}");
+        let (status, by_id) = call(
+            fx,
+            tdh::get(format!("/artifacts/{}", meta["id"].as_str().unwrap())),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{by_id}");
+        let (status, list) = call(
+            fx,
+            tdh::get(format!("/repositories/{}/artifacts", fx.repo_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let row = list["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["path"] == PATH))
+            .unwrap_or_else(|| panic!("listed: {list}"));
+        for (surface, json) in [("by id", &by_id), ("listing", row)] {
+            assert!(
+                json.as_object()
+                    .is_some_and(|o| o.contains_key("content_updated_at")),
+                "{surface} sends content_updated_at: {json}"
+            );
+            assert_eq!(
+                json["content_updated_at"], meta["content_updated_at"],
+                "{surface}"
+            );
+        }
+        assert!(
+            meta.as_object().unwrap().contains_key("content_updated_at"),
+            "{meta}"
+        );
+        meta
+    }
+
+    async fn stored(fx: &tdh::Fixture) -> Option<chrono::DateTime<chrono::Utc>> {
+        sqlx::query_scalar(
+            "SELECT content_updated_at FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(PATH)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("content_updated_at")
+    }
+
+    #[tokio::test]
+    async fn other_bytes_after_a_delete_set_content_updated_at_1042() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let first = put(&fx, b"echo first\n", None).await;
+        assert!(first["content_updated_at"].is_null(), "{first}");
+        assert!(read_back(&fx).await["content_updated_at"].is_null());
+
+        delete(&fx).await;
+        let second = put(&fx, b"echo replaced\n", None).await;
+        let meta = read_back(&fx).await;
+        assert_eq!(meta["id"], first["id"], "the row is revived, same id");
+        assert_eq!(meta["created_at"], first["created_at"]);
+        let at = |v: &Value| {
+            v.as_str()
+                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+        };
+        let replaced = at(&meta["content_updated_at"])
+            .unwrap_or_else(|| panic!("replaced bytes are stamped: {meta}"));
+        assert_eq!(
+            second["content_updated_at"], meta["content_updated_at"],
+            "PUT response"
+        );
+        assert!(replaced > at(&first["created_at"]).unwrap(), "{meta}");
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn the_same_bytes_after_a_delete_leave_content_updated_at_null_1042() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        put(&fx, b"echo same\n", None).await;
+        delete(&fx).await;
+        put(&fx, b"echo same\n", None).await;
+        let meta = read_back(&fx).await;
+        assert!(meta["content_updated_at"].is_null(), "{meta}");
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn a_replace_through_if_match_sets_content_updated_at_1042() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        put(&fx, b"echo v1\n", None).await;
+        put(&fx, b"echo v2\n", Some(b"echo v1\n")).await;
+        assert!(read_back(&fx).await["content_updated_at"].is_string());
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn delete_and_restore_leave_content_updated_at_alone_1042() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let first = put(&fx, b"echo one\n", None).await;
+        delete(&fx).await;
+        assert_eq!(stored(&fx).await, None, "a delete alone sets nothing");
+
+        put(&fx, b"echo two\n", None).await;
+        let stamped = stored(&fx).await.expect("stamped by the replace");
+        delete(&fx).await;
+        assert_eq!(stored(&fx).await, Some(stamped), "the delete keeps it");
+
+        let restore = Request::builder()
+            .method("POST")
+            .uri(format!("/{}/restore", first["id"].as_str().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        // The trash routes take the bare `AuthExtension`
+        let trash = tdh::router_with_auth_ext(
+            crate::api::handlers::trash::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        let (status, body) = tdh::send(trash, restore).await;
+        assert!(status.is_success(), "restore: {status} {body:?}");
+        assert_eq!(stored(&fx).await, Some(stamped), "the restore keeps it");
+        fx.teardown().await;
     }
 }

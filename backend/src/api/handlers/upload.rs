@@ -1578,6 +1578,7 @@ async fn complete_session_commit(
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $17, $18)
             ON CONFLICT (repository_id, path) DO UPDATE SET "#,
             crate::services::quarantine_service::upsert_hold_reset_sql!(),
+            crate::services::artifact_service::content_replaced_sql!("EXCLUDED.checksum_sha256"),
             r#"
                 name = $3, version = $4, size_bytes = $5, checksum_sha256 = $6,
                 checksum_sha1 = EXCLUDED.checksum_sha1, checksum_md5 = EXCLUDED.checksum_md5,
@@ -6196,6 +6197,49 @@ mod tests {
             tdh::is_fresh_hour_hold(until),
             "new bytes must start a fresh hold, got {until:?}"
         );
+    }
+
+    /// A chunked upload that revives a deleted path with other bytes stamps
+    /// `content_updated_at` (artifact-keeper-web#1042)
+    #[tokio::test]
+    async fn complete_over_a_deleted_path_sets_content_updated_at_1042() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "replaced/install.sh";
+        let mut stamps = Vec::new();
+        let mut sessions = Vec::new();
+        for payload in [&b"chunked first bytes"[..], b"chunked OTHER bytes"] {
+            sqlx::query(
+                "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(f.repo_id)
+            .bind(path)
+            .execute(&f.pool)
+            .await
+            .expect("delete");
+            let (session, temp) = stage_completable_session_at(&f, payload, path).await;
+            let app =
+                upload_router_with_auth(f.state.clone(), tdh::make_auth(f.user_id, &f.username));
+            let (status, body) = tdh::send(app, complete_req(session)).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let stamp: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT content_updated_at FROM artifacts WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(f.repo_id)
+            .bind(path)
+            .fetch_one(&f.pool)
+            .await
+            .expect("row");
+            stamps.push(stamp);
+            sessions.push((session, temp));
+        }
+        for (session, temp) in &sessions {
+            cleanup_staged_session(&f, *session, temp).await;
+        }
+        f.teardown().await;
+        assert_eq!(stamps[0], None, "first completion");
+        assert!(stamps[1].is_some(), "other bytes over the deleted row");
     }
 
     /// #3924's literal reproduction: the *same* content re-completed onto the

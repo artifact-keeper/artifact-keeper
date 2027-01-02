@@ -193,6 +193,7 @@ struct ArtifactByIdRow {
     checksum_sha256: String,
     content_type: String,
     created_at: chrono::DateTime<chrono::Utc>,
+    content_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     quarantine_status: Option<String>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
     /// Uploader id from the `artifacts` row, plus the display name resolved
@@ -244,7 +245,7 @@ pub async fn get_artifact(
     let artifact: ArtifactByIdRow = sqlx::query_as(
         "SELECT a.id, r.key AS repository_key, a.path, a.name, a.version, \
                 a.size_bytes, a.checksum_sha256, a.content_type, a.created_at, \
-                a.quarantine_status, a.quarantine_until, \
+                a.content_updated_at, a.quarantine_status, a.quarantine_until, \
                 a.uploaded_by, u.username AS uploaded_by_username, a.origin \
          FROM artifacts a \
          JOIN repositories r ON r.id = a.repository_id \
@@ -298,6 +299,7 @@ pub async fn get_artifact(
         content_type: artifact.content_type,
         download_count,
         created_at: artifact.created_at,
+        content_updated_at: artifact.content_updated_at,
         uploaded_by: artifact.uploaded_by,
         uploaded_by_username: artifact.uploaded_by_username,
         metadata,
@@ -567,6 +569,7 @@ mod tests {
             content_type: "application/octet-stream".to_string(),
             download_count: 0,
             created_at: Utc::now(),
+            content_updated_at: None,
             uploaded_by: None,
             uploaded_by_username: None,
             metadata: None,
@@ -636,6 +639,10 @@ mod tests {
                 "`{undeclared}` is not part of the published ArtifactResponse schema"
             );
         }
+        // `updated_at` stays out: deletes and quarantine changes move it. The
+        // content timestamp is declared and always sent, `null` when never
+        // replaced (artifact-keeper-web#1042)
+        assert!(json["content_updated_at"].is_null() && obj.contains_key("content_updated_at"));
         // Cache freshness fields are skip_serializing_if = None.
         assert!(!obj.contains_key("cache_cached_at"));
         assert!(!obj.contains_key("cache_expires_at"));

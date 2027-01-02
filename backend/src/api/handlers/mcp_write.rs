@@ -931,6 +931,7 @@ async fn write_edit(
     sqlx::query(concat!(
         "UPDATE artifacts SET ",
         crate::services::quarantine_service::hold_reset_on_new_bytes_sql!("$3"),
+        crate::services::artifact_service::content_replaced_sql!("$3"),
         "size_bytes = $2, checksum_sha256 = $3, storage_key = $4, \
          updated_at = NOW() WHERE id = $1",
     ))
@@ -2331,6 +2332,44 @@ mod tests {
             vec![(59, held.clone(), true), (-60, held, true)],
             "(earlier hold expiry, status, fresh window) after an edit of new bytes"
         );
+    }
+
+    /// An edit that stores new bytes stamps `content_updated_at`
+    /// (artifact-keeper-web#1042)
+    #[tokio::test]
+    async fn edit_of_new_bytes_sets_content_updated_at_1042() {
+        let Some(env) = Env::new().await else {
+            return;
+        };
+        let d = doc("com.acme/c", "1.0.0", serde_json::json!([]));
+        let (s, b) = env.json(env.member(), "POST", "/publish", Some(&d)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let id = env.artifact("com.acme/c", "1.0.0").await;
+        let stamp = || async {
+            sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                "SELECT content_updated_at FROM artifacts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&env.fx.pool)
+            .await
+            .expect("row")
+        };
+        let before = stamp().await;
+        let mut edited = d.clone();
+        edited["description"] = "Edited".into();
+        let (s, b) = env
+            .json(
+                env.admin(),
+                "PUT",
+                "/servers/com.acme/c/versions/1.0.0",
+                Some(&edited),
+            )
+            .await;
+        let after = stamp().await;
+        env.teardown().await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        assert_eq!(before, None);
+        assert!(after.is_some(), "the edit stored new bytes");
     }
 
     /// Item 1 (#5253): the admin edit runs the publish gates (deny list,

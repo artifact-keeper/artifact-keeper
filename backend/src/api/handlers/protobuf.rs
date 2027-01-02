@@ -1354,6 +1354,7 @@ async fn save_label_index(
         VALUES ($1, $2, $3, '_labels', $4, $5, 'application/json', $6, $7)
         ON CONFLICT (repository_id, path) DO UPDATE SET "#,
         crate::services::quarantine_service::upsert_hold_reset_sql!(),
+        crate::services::artifact_service::content_replaced_sql!("EXCLUDED.checksum_sha256"),
         r#"
             name = EXCLUDED.name,
             version = EXCLUDED.version,
