@@ -566,7 +566,11 @@ async fn download_pod(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_key(
+        artifact.id,
+        &ctx,
+        &artifact.storage_key,
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,

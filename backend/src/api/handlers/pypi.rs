@@ -4870,7 +4870,11 @@ async fn serve_file(
     // Proxied and virtual-repo fetches go through
     // build_streaming_file_response() which intentionally skips stats since
     // the artifact is not ours.
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        ctx,
+        Some(&served_sha),
+    );
 
     let mut response = Response::builder()
         .status(StatusCode::OK)

@@ -8569,7 +8569,11 @@ pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive
         || artifact.path.clone(),
     )
     .await?;
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        ctx,
+        Some(&artifact.checksum_sha256),
+    );
     let response = stream_fetch_result(
         StreamingFetchResult {
             commit_sha: None,
@@ -8944,7 +8948,11 @@ pub async fn local_fetch_or_redirect(
         }
         Some(row)
     } else {
-        crate::services::artifact_service::record_download(db, artifact.id, ctx).await;
+        crate::services::artifact_service::record_download_revision(
+            artifact.id,
+            ctx,
+            Some(&artifact.checksum_sha256),
+        );
         None
     };
 
@@ -9080,7 +9088,7 @@ pub async fn try_hosted_blob_redirect(
     // generic download handler. A body-less redirect otherwise never counts.
     // Only GETs reach here (HEAD returned above), so the recorder's `ctx.is_head`
     // short circuit (#2505) is now belt-and-braces rather than load-bearing.
-    crate::services::artifact_service::record_download(&state.db, artifact_id, ctx).await;
+    crate::services::artifact_service::record_download_key(artifact_id, ctx, storage_key);
     Some(redirect)
 }
 
@@ -11453,7 +11461,7 @@ pub async fn serve_local_artifact(
         .map_err(|e| internal_error("Storage", e))?;
     verify_served_row(&state.db, repo, artifact_id, &content).await?;
 
-    crate::services::artifact_service::record_download(&state.db, artifact_id, ctx).await;
+    crate::services::artifact_service::record_download_key(artifact_id, ctx, storage_key);
 
     Ok(build_download_response(
         content,
@@ -11581,7 +11589,7 @@ pub(crate) async fn serve_local_artifact_gated<
     verify_served_row(&state.db, repo, artifact_id, &content).await?;
     let scan = gate_stored_content(state, repo, filename, &content, kind).await?;
 
-    crate::services::artifact_service::record_download(&state.db, artifact_id, ctx).await;
+    crate::services::artifact_service::record_download_key(artifact_id, ctx, storage_key);
 
     Ok(StoredRowBody::stamp(
         scan,
@@ -27578,8 +27586,11 @@ mod tests {
             curation_default_action: "allow".to_string(),
         };
 
+        use crate::services::artifact_service::ArtifactService;
         let bytes = Bytes::from_static(b"package-data");
-        put_artifact_bytes(&state, &repo, "cran/foo/1.0/foo.tar.gz", bytes.clone())
+        let digest = ArtifactService::calculate_sha256(&bytes);
+        let key = ArtifactService::storage_key_from_checksum(&digest);
+        put_artifact_bytes(&state, &repo, &key, bytes.clone())
             .await
             .expect("put");
 
@@ -27591,9 +27602,9 @@ mod tests {
                 name: "foo",
                 version: "1.0",
                 size_bytes: bytes.len() as i64,
-                checksum_sha256: "z",
+                checksum_sha256: &digest,
                 content_type: "application/gzip",
-                storage_key: "cran/foo/1.0/foo.tar.gz",
+                storage_key: &key,
                 uploaded_by: user_id,
             },
         )
@@ -27610,7 +27621,7 @@ mod tests {
             &state,
             &repo,
             artifact_id,
-            "cran/foo/1.0/foo.tar.gz",
+            &key,
             "application/gzip",
             Some("foo.tar.gz"),
             &ctx,
@@ -27644,6 +27655,14 @@ mod tests {
         assert_eq!(ip.as_deref(), Some("203.0.113.77"));
         assert_eq!(ua.as_deref(), Some("serve-local-test/1.0"));
         assert_eq!(uid, Some(user_id));
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT content_sha256 FROM download_statistics WHERE artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, Some(digest));
 
         db_helpers::cleanup(&pool, repo_id, user_id).await;
     }

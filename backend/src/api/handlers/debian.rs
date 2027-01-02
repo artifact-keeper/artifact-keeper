@@ -4435,7 +4435,11 @@ async fn pool_download(
         };
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        &ctx,
+        Some(&artifact.checksum_sha256),
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,

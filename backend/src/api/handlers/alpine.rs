@@ -1614,7 +1614,11 @@ async fn download_package(
                 .await?;
 
             // Record download
-            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+            crate::services::artifact_service::record_download_revision(
+                artifact.id,
+                &ctx,
+                Some(&artifact.checksum_sha256),
+            );
 
             serve_ranged_apk(
                 range_header,
@@ -1638,7 +1642,11 @@ async fn download_package(
             .await?;
             proxy_helpers::verify_served_row(&state.db, &repo, artifact.id, &content).await?;
 
-            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+            crate::services::artifact_service::record_download_revision(
+                artifact.id,
+                &ctx,
+                Some(&artifact.checksum_sha256),
+            );
 
             let total = content.len() as u64;
             serve_ranged_apk(

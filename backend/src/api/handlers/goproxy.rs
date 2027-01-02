@@ -1827,7 +1827,7 @@ async fn get_mod_file(
         proxy_helpers::verify_opened_row(&state.db, repo, artifact.id, ctx.is_head, stream).await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_key(artifact.id, ctx, &artifact.storage_key);
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2086,7 +2086,11 @@ async fn download_zip(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        ctx,
+        Some(&artifact.checksum_sha256),
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,

@@ -261,13 +261,17 @@ fn push_affected_artifacts(
     builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     target: &BlastRadiusTarget,
 ) {
-    builder.push("(SELECT DISTINCT artifact_id FROM scan_findings WHERE ");
+    builder.push(
+        "(SELECT DISTINCT sf.artifact_id, sr.checksum_sha256 FROM scan_findings sf \
+         JOIN scan_results sr ON sr.id = sf.scan_result_id AND sr.artifact_id = sf.artifact_id \
+         WHERE ",
+    );
     match target {
         BlastRadiusTarget::Cve(cve_id) => {
-            builder.push("cve_id = ").push_bind(cve_id.as_str());
+            builder.push("sf.cve_id = ").push_bind(cve_id.as_str());
         }
         BlastRadiusTarget::Artifact(artifact_id) => {
-            builder.push("artifact_id = ").push_bind(*artifact_id);
+            builder.push("sf.artifact_id = ").push_bind(*artifact_id);
         }
     }
     builder.push(") f");
@@ -325,6 +329,9 @@ pub struct BlastRadiusSummary {
     pub distinct_ip_count: i64,
     /// Total download events of affected artifacts in the window.
     pub total_download_count: i64,
+    /// Downloads of an affected path with no revision evidence. Excluded
+    /// from identified downloaders, anonymous exposure and the totals above.
+    pub unknown_revision_download_count: i64,
 }
 
 /// Internal row shape for the summary aggregate. `bool_or` yields NULL over
@@ -603,6 +610,7 @@ async fn blast_radius_core(
     push_affected_artifacts(&mut summary_builder, &target);
     summary_builder.push(
         " JOIN download_statistics d ON d.artifact_id = f.artifact_id \
+         AND d.content_sha256 = f.checksum_sha256 \
          JOIN artifacts a ON a.id = f.artifact_id WHERE TRUE",
     );
     push_download_window(&mut summary_builder, from, to);
@@ -612,12 +620,30 @@ async fn blast_radius_core(
         .await
         .map_err(db_err)?;
 
+    // A legacy pull can match several affected revisions by artifact ID.
+    // Count it once, separately, without assigning it to any of them.
+    let mut unknown = sqlx::QueryBuilder::new(
+        "SELECT COUNT(*) FROM download_statistics d WHERE d.content_sha256 IS NULL \
+         AND EXISTS (SELECT 1 FROM ",
+    );
+    push_affected_artifacts(&mut unknown, &target);
+    unknown.push(" WHERE f.artifact_id = d.artifact_id)");
+    push_download_window(&mut unknown, from, to);
+    let unknown_revision_download_count: i64 = unknown
+        .build_query_scalar()
+        .fetch_one(db)
+        .await
+        .map_err(db_err)?;
+
     // Pagination total: distinct downloader principals (NULL user_id — the
     // anonymous bucket — is one DISTINCT group, matching the page query).
     let mut total_builder =
         sqlx::QueryBuilder::new("SELECT COUNT(*) FROM (SELECT DISTINCT d.user_id FROM ");
     push_affected_artifacts(&mut total_builder, &target);
-    total_builder.push(" JOIN download_statistics d ON d.artifact_id = f.artifact_id WHERE TRUE");
+    total_builder.push(
+        " JOIN download_statistics d ON d.artifact_id = f.artifact_id \
+         AND d.content_sha256 = f.checksum_sha256 WHERE TRUE",
+    );
     push_download_window(&mut total_builder, from, to);
     total_builder.push(") t");
     let total_downloaders: i64 = total_builder
@@ -640,6 +666,7 @@ async fn blast_radius_core(
     push_affected_artifacts(&mut page_builder, &target);
     page_builder.push(
         " JOIN download_statistics d ON d.artifact_id = f.artifact_id \
+         AND d.content_sha256 = f.checksum_sha256 \
          LEFT JOIN users u ON u.id = d.user_id WHERE TRUE",
     );
     push_download_window(&mut page_builder, from, to);
@@ -700,6 +727,7 @@ async fn blast_radius_core(
             anonymous_download_present: summary.anonymous_download_present.unwrap_or(false),
             distinct_ip_count: summary.distinct_ip_count,
             total_download_count: summary.total_download_count,
+            unknown_revision_download_count,
         },
         proxy_exposure,
         affected_repos,
@@ -1087,8 +1115,9 @@ fn bind_target_as<'a>(
 /// to this repo's un-downloaded vulnerable artifact — and it would disagree with
 /// the `/artifact/{id}/accessible-users` answer for the very same artifact.
 const CVE_AFFECTED_SQL: &str = "SELECT sf.artifact_id FROM scan_findings sf \
+     JOIN scan_results sr ON sr.id = sf.scan_result_id AND sr.artifact_id = sf.artifact_id \
      JOIN artifacts a ON a.id = sf.artifact_id \
-     WHERE sf.cve_id = $2 AND a.repository_id = $1";
+     WHERE sf.cve_id = $2 AND a.repository_id = $1 AND sr.checksum_sha256 = d.content_sha256";
 /// The affected-artifact subquery for a single artifact target: the artifact
 /// itself (binds `$2`), independent of whether a finding row exists. Already
 /// repo-scoped because the artifact belongs to the target repository.
@@ -1781,7 +1810,8 @@ mod tests {
     ) {
         sqlx::query(
             "INSERT INTO download_statistics (artifact_id, user_id, ip_address, \
-             user_agent, downloaded_at) VALUES ($1, $2, $3, 'blast-test/1.0', NOW())",
+             user_agent, downloaded_at, content_sha256) \
+             SELECT $1, $2, $3, 'blast-test/1.0', NOW(), checksum_sha256 FROM artifacts WHERE id = $1",
         )
         .bind(artifact_id)
         .bind(user_id)
@@ -2088,6 +2118,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_exposure_follows_scanned_bytes_in_both_orders_7639() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (first, _) = tdh::create_user(&pool).await;
+        let (second, _) = tdh::create_user(&pool).await;
+        for affected_first in [true, false] {
+            let cve = format!("CVE-2099-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let id = seed_artifact_version(&pool, repo, "changing").await;
+            seed_download(&pool, id, Some(first), "192.0.2.1").await;
+            if affected_first {
+                seed_cve_finding(&pool, repo, id, &cve).await;
+            }
+            sqlx::query("UPDATE artifacts SET checksum_sha256 = repeat('a', 64) WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            seed_download(&pool, id, Some(second), "192.0.2.1").await;
+            if !affected_first {
+                seed_cve_finding(&pool, repo, id, &cve).await;
+            }
+            sqlx::query("INSERT INTO download_statistics (artifact_id) VALUES ($1)")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let report = blast_radius_core(
+                &pool,
+                BlastRadiusTarget::Cve(cve),
+                &BlastRadiusQuery::default(),
+            )
+            .await
+            .unwrap();
+            let expected = if affected_first { first } else { second };
+            assert_eq!(report.summary.unknown_revision_download_count, 1);
+            assert_eq!(report.summary.total_download_count, 1);
+            assert_eq!(report.total_downloaders, 1);
+            assert_eq!(report.downloaders[0].user_id, Some(expected));
+            assert!(!report.summary.anonymous_download_present);
+        }
+    }
+
+    #[tokio::test]
     async fn test_blast_radius_core_aggregates_and_paginates_db() {
         let Some(pool) = tdh::try_pool().await else {
             return;
@@ -2230,8 +2305,9 @@ mod tests {
         }
         sqlx::query(
             "INSERT INTO download_statistics (artifact_id, user_id, ip_address, \
-             user_agent, downloaded_at) \
-             SELECT $1, u, '203.0.113.30', 'blast-test/1.0', NOW() FROM UNNEST($2::uuid[]) AS u",
+             user_agent, downloaded_at, content_sha256) \
+             SELECT $1, u, '203.0.113.30', 'blast-test/1.0', NOW(), a.checksum_sha256 \
+             FROM UNNEST($2::uuid[]) AS u CROSS JOIN artifacts a WHERE a.id = $1",
         )
         .bind(art)
         .bind(&users)

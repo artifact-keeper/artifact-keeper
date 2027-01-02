@@ -255,7 +255,7 @@ async fn depth_response(
         stream,
     )
     .await?;
-    crate::services::artifact_service::record_download(&state.db, id, ctx).await;
+    crate::services::artifact_service::record_download_revision(id, ctx, Some(&checksum));
     let mut response = proxy_helpers::StoredRowBody::stamp(
         scan,
         build_rpm_package_response(Body::from_stream(stream), "", size_bytes, &checksum),
@@ -3686,7 +3686,11 @@ async fn download_package(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        &ctx,
+        Some(&artifact.checksum_sha256),
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,

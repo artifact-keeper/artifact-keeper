@@ -5353,7 +5353,11 @@ async fn flatcontainer_download(
         };
 
     // Record download.
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        &ctx,
+        Some(&artifact.checksum_sha256),
+    );
 
     use futures::StreamExt as _;
     Ok(proxy_helpers::StoredRowBody::stamp(
@@ -6000,7 +6004,11 @@ async fn v2_download(
             stream,
         )
         .await?;
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        ctx,
+        Some(&artifact.checksum_sha256),
+    );
     use futures::StreamExt as _;
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,

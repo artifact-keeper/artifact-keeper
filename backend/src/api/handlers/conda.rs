@@ -7436,7 +7436,11 @@ async fn download_package(
         if response.status() == StatusCode::OK
             && range_counts_as_download(&request_headers, ctx.is_head)
         {
-            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+            crate::services::artifact_service::record_download_revision(
+                artifact.id,
+                &ctx,
+                Some(&artifact.checksum_sha256),
+            );
         }
         return Ok(response);
     }
@@ -7489,7 +7493,11 @@ async fn download_package(
         // A resume (a window past byte 0) and a refused range are not
         // downloads; a ranged fetch from byte 0 is.
         if response.status() == StatusCode::PARTIAL_CONTENT && start == 0 {
-            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+            crate::services::artifact_service::record_download_revision(
+                artifact.id,
+                &ctx,
+                Some(&artifact.checksum_sha256),
+            );
         }
         return Ok(response);
     }
@@ -7503,7 +7511,11 @@ async fn download_package(
             .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        &ctx,
+        Some(&artifact.checksum_sha256),
+    );
 
     let response = stored_package_response(&artifact, &filename, Body::from_stream(stream));
     Ok(finish_package_response(

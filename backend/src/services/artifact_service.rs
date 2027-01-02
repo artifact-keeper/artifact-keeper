@@ -2995,7 +2995,7 @@ impl ArtifactService {
             user_agent: user_agent.map(str::to_string),
             is_head: false,
         };
-        record_download(&self.db, artifact_id, &ctx).await;
+        record_download_revision(artifact_id, &ctx, Some(&artifact_info.checksum_sha256));
 
         // Best-effort audit trail (#2366). An `ARTIFACT_DOWNLOADED` event is the
         // per-access record auditors need to answer "who fetched this artifact,
@@ -4293,6 +4293,27 @@ pub async fn guard_foreign_storage_key_for_promotion(
 /// while the bounded dispatcher's flush workers own the only side-effect DB
 /// connections (#2522).
 pub async fn record_download(_db: &PgPool, artifact_id: Uuid, ctx: &DownloadContext) {
+    record_download_revision(artifact_id, ctx, None);
+}
+
+/// A few legacy format queries select just the storage key. Only the exact
+/// content-addressed layout is evidence. Never re-read a mutable path.
+pub(crate) fn record_download_key(artifact_id: Uuid, ctx: &DownloadContext, key: &str) {
+    let digest = key.rsplit('/').next().filter(|d| {
+        d.len() == 64
+            && d.bytes().all(|c| c.is_ascii_hexdigit())
+            && ArtifactService::storage_key_from_checksum(d) == key
+    });
+    record_download_revision(artifact_id, ctx, digest);
+}
+
+/// Capture only the digest selected with the storage key. An ID-only
+/// caller cannot reconstruct that identity after an overwrite.
+pub(crate) fn record_download_revision(
+    artifact_id: Uuid,
+    ctx: &DownloadContext,
+    content_sha256: Option<&str>,
+) {
     // A HEAD request serves no body — it must never write a download row
     // (#2260 §5). This is the single choke point every serving path funnels
     // through (hosted stream, presigned redirect, virtual-member local resolve,
@@ -4319,6 +4340,10 @@ pub async fn record_download(_db: &PgPool, artifact_id: Uuid, ctx: &DownloadCont
     };
     let _ = try_enqueue(DownloadEvent::Stats(DownloadStatsEvent {
         artifact_id,
+        content_sha256: content_sha256
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase),
         user_id: ctx.user_id,
         ip_address: ctx.client_ip.map(|ip| ip.to_string()),
         user_agent: ctx.user_agent.clone(),
