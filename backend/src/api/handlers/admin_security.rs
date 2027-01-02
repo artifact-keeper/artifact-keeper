@@ -2,12 +2,15 @@
 //!
 //! Given a CVE id (or a single artifact), report **who is exposed**: the
 //! users — or anonymous clients — that downloaded an affected artifact,
-//! **which** affected artifacts were downloaded (#5494), and a bounded
+//! **which** hosted affected artifacts were downloaded (#5494), and a bounded
 //! per-repository classification of how widely each affected repository is
 //! reachable. Read-only; joins the existing CVE seam
 //! (`scan_findings.cve_id` / `scan_findings.artifact_id`) to the per-user
 //! download attribution shipped in #2365 (`download_statistics.user_id` /
-//! `ip_address`).
+//! `ip_address`). Hosted downloads are correlated with the bytes the finding
+//! was recorded on via `artifact_versions` / `artifacts.updated_at`; when the
+//! served bytes cannot be established, the report flags the attribution as
+//! ambiguous rather than claiming a confident match.
 //!
 //! Phase 1 answers "who **downloaded** the vulnerable artifact". Phase 2
 //! (#2386) adds the latent blast radius: the principals who *can read* an
@@ -179,8 +182,9 @@ const MAX_IPS_PER_DOWNLOADER: u32 = 50;
 /// Cap on the `affected_repos` block. `summary.affected_repo_count` remains
 /// the true total even when the list is truncated.
 const MAX_AFFECTED_REPOS: u32 = 200;
-/// Cap on distinct usernames sampled per affected artifact (#5494). The
-/// download and downloader counts stay exact.
+/// Cap on the distinct-username sample per affected artifact (#5494): at most
+/// 20 names, not the full downloader list. The download and downloader counts
+/// stay exact.
 const MAX_DOWNLOADERS_PER_ARTIFACT: u32 = 20;
 /// Fraction of active users (the same population the enumeration draws from —
 /// including admins and service accounts) at/above which a restricted repo's
@@ -488,17 +492,26 @@ pub struct BlastRadiusQuery {
     pub page: Option<u32>,
     /// Downloaders per page (1..=100, default 20).
     pub per_page: Option<u32>,
-    /// Restrict `affected_artifacts` to one repository (#5494).
+    /// Filter `affected_artifacts` (and its total) to one repository (#5494).
+    /// The target-wide `summary`, `affected_repos` and `downloaders` are
+    /// unaffected by this filter.
     pub repository_id: Option<Uuid>,
-    /// Restrict `affected_artifacts` to artifacts downloaded by this user, and
-    /// count only that user's downloads for them (#5494).
+    /// Filter `affected_artifacts` (and its total) to artifacts downloaded by
+    /// this user, counting only that user's downloads for them (#5494). This
+    /// is distinct from sorting by downloader; the target-wide `summary`,
+    /// `affected_repos` and `downloaders` are unaffected.
     pub user_id: Option<Uuid>,
     /// Order of `affected_artifacts`: `repository` (default), `name`,
-    /// `downloads` or `last_download` (#5494). Unknown values answer 400.
+    /// `downloads` or `last_download` (#5494). There is no `downloader` sort:
+    /// an artifact can have multiple downloaders, so such a sort would need
+    /// aggregation semantics that are not part of this report. Unknown values
+    /// answer 400.
     pub sort_by: Option<String>,
-    /// `asc` (default) or `desc` (#5494). Unknown values answer 400.
+    /// `asc` (default) or `desc` for `affected_artifacts` (#5494). Unknown
+    /// values answer 400.
     pub sort_order: Option<String>,
-    /// 1-based page over the affected-artifacts list (#5494).
+    /// 1-based page over the affected-artifacts list (#5494), independent of
+    /// `page` / `per_page` for `downloaders`.
     pub artifact_page: Option<u32>,
     /// Affected artifacts per page (1..=100, default 20; #5494).
     pub artifact_per_page: Option<u32>,
@@ -609,8 +622,8 @@ pub struct AffectedArtifact {
     pub downloader_user_count: i64,
     /// Whether any download in the window was anonymous.
     pub anonymous_download_present: bool,
-    /// Sample of distinct usernames who downloaded it (bounded; counts stay
-    /// exact). `None` users (anonymous or deleted) are omitted.
+    /// Sample of at most 20 distinct usernames who downloaded it (bounded;
+    /// counts stay exact). `None` users (anonymous or deleted) are omitted.
     pub downloader_usernames: Vec<String>,
     pub first_download: chrono::DateTime<chrono::Utc>,
     pub last_download: chrono::DateTime<chrono::Utc>,
@@ -706,7 +719,10 @@ struct ProxySummaryRow {
 pub struct BlastRadiusResponse {
     pub target: BlastRadiusTargetInfo,
     /// **Hosted content only.** Every field here is artifact-keyed; see
-    /// [`ProxyBlastRadius`] for proxy-cached exposure.
+    /// [`ProxyBlastRadius`] for proxy-cached exposure. `ambiguous_download_count`
+    /// flags downloads whose served bytes cannot be confirmed to match the
+    /// scanned bytes; the same correlation applies to `downloaders` and
+    /// `affected_artifacts`.
     pub summary: BlastRadiusSummary,
     /// Exposure through proxy-cached content (#3397).
     pub proxy_exposure: ProxyBlastRadius,
@@ -720,10 +736,12 @@ pub struct BlastRadiusResponse {
     pub total_downloaders: i64,
     pub page: u32,
     pub per_page: u32,
-    /// Affected artifacts that were downloaded in the window, with their
-    /// per-artifact download attribution (#5494). Ordered by `sort_by` /
-    /// `sort_order`; `repository_id` and `user_id` filter this list without
-    /// changing the target-wide summary, `affected_repos` or `downloaders`.
+    /// Hosted affected artifacts that were downloaded in the window, with
+    /// their per-artifact download attribution (#5494). Proxy-cached content
+    /// has no `artifacts` row and is reported in `proxy_exposure` instead.
+    /// Ordered by `sort_by` / `sort_order`; `repository_id` and `user_id`
+    /// filter this list and `total_affected_artifacts` without changing the
+    /// target-wide `summary`, `affected_repos` or `downloaders`.
     pub affected_artifacts: Vec<AffectedArtifact>,
     /// Total affected artifacts matching the filters and window — the
     /// pagination total for `affected_artifacts`.
