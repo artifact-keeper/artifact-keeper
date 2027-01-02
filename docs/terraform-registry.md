@@ -172,3 +172,17 @@ terraform {
 
 No `provider_installation` override is needed. Verify with
 `tofu providers lock -platform=linux_amd64`.
+
+## Remote repositories: public registry modules
+
+A Terraform Remote on `https://registry.terraform.io` (or the OpenTofu registry) serves modules as well as providers. The registry publishes a module version as `git::https://github.com/<owner>/<repo>?ref=<sha>`. The Remote fetches GitHub's tarball of that ref from codeload through its proxy cache and answers `/download` with its own `/archive?archive=tar.gz`, so `terraform init` never contacts GitHub. The tarball is served with its single top directory stripped, so a registry `//subdir` resolves at the archive root.
+
+Once a version's archive was served in full, its resolved location is kept next to it. `/download` asks the registry first and falls back to that location when the registry answers 5xx or cannot be reached, and module archives are cached forever (`cache_ttl_secs` does not apply to them), so a version installed once keeps installing through a registry or GitHub outage. HTTP archive sources from other registries get the same treatment. Other git hosts, GitHub sources without a `ref`, and any GitHub source whose tarball the Remote cannot fetch (a private repository, which the client may clone with its own credentials, or codeload not reachable from the server) are handed to the client unchanged.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TERRAFORM_MODULE_CODELOAD_URL` | `https://codeload.github.com` | Where GitHub tarballs are fetched from. Subject to the same anti-SSRF check as any archive host off the registry's origin. Empty or `off` turns the fetch off and hands GitHub sources to the client |
+
+Under a Package Age Policy a GitHub-hosted module version is held like any proxied archive, dated by the registry's `published_at` (registry.terraform.io) or the `versions` listing's `discovered` (the OpenTofu registry).
+
+A GitHub tarball honours the repository's `.gitattributes` `export-ignore` and leaves submodules out, so a module that relies on either installs differently from a `git clone`.

@@ -896,6 +896,7 @@ fn cfg(storage_path: &str) -> Config {
         swagger_enabled: false,
         plugins_enabled: true,
         terraform_default_repo: None,
+        terraform_module_codeload_url: crate::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL.into(),
         plugins_require_signed: true,
         plugins_require_signed_manifest: false,
         plugins_trusted_pubkey: None,
