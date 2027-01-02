@@ -8,6 +8,8 @@
 //!   GET  /maven/{repo_key}/*path — Download artifact, metadata, or checksum
 //!   PUT  /maven/{repo_key}/*path — Upload artifact (mvn deploy)
 
+mod checksum;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1217,7 +1219,7 @@ fn parse_checksum_path(path: &str) -> Option<(&str, ChecksumType)> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ChecksumType {
     Md5,
     Sha1,
@@ -5401,29 +5403,6 @@ async fn gate_checksum_target(db: &PgPool, target: &ChecksumTarget) -> Result<()
     }
 }
 
-/// Use a well-formed digest from the gated row when one is available.
-/// Legacy rows may lack SHA-1 or MD5, and SHA-512 has no column. In those
-/// cases hash one chunk at a time and propagate any mid-stream read error.
-async fn checksum_or_stream<D: Digest>(
-    state: &SharedState,
-    location: &crate::storage::StorageLocation,
-    key: &str,
-    stored: Option<&str>,
-) -> Result<String, Response> {
-    use futures::StreamExt;
-
-    if let Some(value) = stored.filter(|v| is_hex_of_len(v, 2 * <D as Digest>::output_size())) {
-        return Ok(value.to_owned());
-    }
-    let storage = state.storage_for_repo_or_500(location)?;
-    let mut stream = storage.get_stream(key).await.map_err(map_storage_err)?;
-    let mut hasher = D::new();
-    while let Some(chunk) = stream.next().await {
-        hasher.update(chunk.map_err(map_storage_err)?);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 /// Serve the checksum of an already resolved and gated [`ChecksumTarget`].
 async fn serve_computed_checksum(
     state: &SharedState,
@@ -5431,21 +5410,7 @@ async fn serve_computed_checksum(
     target: &ChecksumTarget,
     checksum_type: ChecksumType,
 ) -> Result<Response, Response> {
-    let key = &target.storage_key;
-    let checksum = match checksum_type {
-        ChecksumType::Sha256 => target.checksum_sha256.clone(),
-        ChecksumType::Sha1 => {
-            checksum_or_stream::<sha1::Sha1>(state, location, key, target.checksum_sha1.as_deref())
-                .await?
-        }
-        ChecksumType::Md5 => {
-            checksum_or_stream::<md5::Md5>(state, location, key, target.checksum_md5.as_deref())
-                .await?
-        }
-        ChecksumType::Sha512 => {
-            checksum_or_stream::<sha2::Sha512>(state, location, key, None).await?
-        }
-    };
+    let checksum = checksum::resolve(state, location, target, checksum_type).await?;
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -18772,8 +18737,8 @@ mod scan_on_proxy_tests {
     }
 
     /// A hosted member can answer both an exact path and a SNAPSHOT alias
-    /// without touching the archive. For a missing digest the largest read
-    /// must stay below the object size, even for an uncatalogued algorithm.
+    /// without touching the archive. On a miss, both routes must share one
+    /// bounded stream, then reuse the result after the flight is gone.
     #[tokio::test]
     async fn virtual_hosted_checksums_reuse_digests_and_stream_missing_ones() {
         use crate::storage::filesystem::FilesystemStorage;
@@ -18793,10 +18758,11 @@ mod scan_on_proxy_tests {
         let state = tdh::route_repo_to_backend(&fx.pool, &state, id, storage.clone()).await;
         let sha1 = compute_checksum(&bytes, ChecksumType::Sha1);
         let md5 = compute_checksum(&bytes, ChecksumType::Md5);
-        sqlx::query("UPDATE artifacts SET checksum_sha1 = $1, checksum_md5 = $2 WHERE id = $3")
+        sqlx::query("UPDATE artifacts SET checksum_sha1 = $1, checksum_md5 = $2, checksum_sha256 = $4 WHERE id = $3")
             .bind(&sha1)
             .bind(&md5)
             .bind(row)
+            .bind(compute_checksum(&bytes, ChecksumType::Sha256))
             .execute(&fx.pool)
             .await
             .unwrap();
@@ -18816,10 +18782,27 @@ mod scan_on_proxy_tests {
             .await
             .unwrap();
         for kind in [ChecksumType::Sha1, ChecksumType::Md5, ChecksumType::Sha512] {
-            let route = format!("{alias}.{}", checksum_suffix(kind));
+            let suffix = checksum_suffix(kind);
+            let route = format!("{alias}.{suffix}");
+            let exact = format!("{path}.{suffix}");
+            let expected = compute_checksum(&bytes, kind);
+            let before = storage.stream_reads();
+            let requests = (0..7).map(|i| {
+                pull(
+                    &state,
+                    &fx.repo_key,
+                    if i % 2 == 0 { &exact } else { &route },
+                )
+            });
+            for (status, body, _) in futures::future::join_all(requests).await {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(&body[..], expected.as_bytes());
+            }
+            assert_eq!(storage.stream_reads() - before, 1, "concurrent {suffix}");
             let (status, body, _) = pull(&state, &fx.repo_key, &route).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(&body[..], compute_checksum(&bytes, kind).as_bytes());
+            assert_eq!(&body[..], expected.as_bytes());
+            assert_eq!(storage.stream_reads() - before, 1, "persisted {suffix}");
         }
         tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
         fx.teardown().await;
