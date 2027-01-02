@@ -292,7 +292,7 @@ impl LdapService {
             url: server_url.to_string(),
             base_dn: user_base_dn.to_string(),
             user_filter: user_filter.to_string(),
-            bind_dn: bind_dn.map(String::from),
+            bind_dn: bind_dn.filter(|v| !v.is_empty()).map(String::from),
             bind_password: bind_password.map(String::from),
             username_attr: username_attr.to_string(),
             email_attr: email_attr.to_string(),
@@ -2051,6 +2051,33 @@ pub(crate) mod tests {
         );
         assert!(!svc.config.no_tls_verify);
         assert!(svc.config.ca_cert_pem.is_none());
+    }
+
+    /// An empty stored bind DN means no service account. Taking it for one
+    /// bound with an empty name, and every login through the provider failed.
+    #[tokio::test]
+    async fn test_from_db_config_empty_bind_dn_is_no_service_account() {
+        let db = PgPool::connect_lazy("postgres://localhost/fake").expect("lazy pool");
+        let svc = LdapService::from_db_config(
+            db,
+            "test-ldap",
+            "ldaps://ad.example.com:636",
+            Some(""),
+            Some("password"),
+            "ou=users,dc=example,dc=com",
+            "(sAMAccountName={username})",
+            None,
+            None,
+            "sAMAccountName",
+            "mail",
+            "displayName",
+            "memberOf",
+            None,
+            false,
+            false,
+            None,
+        );
+        assert!(svc.config.bind_dn.is_none());
     }
 
     #[tokio::test]
