@@ -1,8 +1,8 @@
 //! Age-based quality gate for supported remote proxy registries.
 //!
 //! npm, PyPI and Maven (#4702, see [`crate::services::age_gate_maven`])
-//! support upstream publish time and first-seen policy; Go supports
-//! first-seen policy. Direct Remote repositories are evaluated
+//! support upstream publish time and first-seen policy; Go also supports
+//! both modes when backed by the public module proxy. Direct Remote repositories are evaluated
 //! directly. Virtual repositories apply the policy of the Remote member that
 //! supplied metadata or content, while Local members remain ungated.
 
@@ -44,7 +44,8 @@ const REQUEST_COUNT_DEBOUNCE_SECS: i64 = 3600;
 /// means a repository configured for `first_seen` never quietly reverts to
 /// publish time because an upstream timestamp happens to be available, and a
 /// repository configured for `upstream_publish_time` blocks (rather than
-/// substituting a local observation) when that timestamp is missing.
+/// substituting a local observation) when that timestamp is missing. Go uses a local observation
+/// as a conservative fallback while the public index catches up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgeGateMode {
     /// The upstream registry's reported publish timestamp (the #2066 model).
@@ -1094,7 +1095,11 @@ impl AgeGateService {
     /// [`Self::gating_requested`] first; a repository that never asked for
     /// gating is simply not applicable.
     pub fn require_enforceable(repo: &AgeGateRepoParams) -> Result<()> {
-        if Self::supports_format_mode(&repo.format, repo.age_gate_mode) {
+        if Self::supports_upstream(
+            &repo.format,
+            repo.age_gate_mode,
+            repo.upstream_url.as_deref(),
+        ) {
             return Ok(());
         }
         Err(AppError::Internal(format!(
@@ -1111,7 +1116,23 @@ impl AgeGateService {
     /// [`Self::gating_requested`] + [`Self::require_enforceable`] so an
     /// enabled-but-unenforceable configuration errors instead of passing.
     pub fn is_applicable(repo: &AgeGateRepoParams) -> bool {
-        Self::gating_requested(repo) && Self::supports_format_mode(&repo.format, repo.age_gate_mode)
+        Self::gating_requested(repo)
+            && Self::supports_upstream(
+                &repo.format,
+                repo.age_gate_mode,
+                repo.upstream_url.as_deref(),
+            )
+    }
+
+    pub fn supports_upstream(
+        format: &RepositoryFormat,
+        mode: AgeGateMode,
+        url: Option<&str>,
+    ) -> bool {
+        Self::supports_format_mode(format, mode)
+            && (*format != RepositoryFormat::Go
+                || mode != AgeGateMode::UpstreamPublishTime
+                || super::age_gate_go::supports_upstream(url))
     }
 
     /// The enforceable (format, mode) matrix, derived from the single
@@ -1394,13 +1415,29 @@ impl AgeGateService {
         Ok(observed.get(version).copied())
     }
 
+    async fn resolve_go_index(
+        &self,
+        repo_id: Uuid,
+        fingerprint: &str,
+        days: i32,
+        requested: Option<(&str, &[String])>,
+    ) -> Result<(std::collections::HashMap<String, DateTime<Utc>>, u64)> {
+        let (resolved, approved) =
+            super::age_gate_go::resolve(&self.db, repo_id, fingerprint, days, requested).await?;
+        for id in &approved {
+            self.event_bus
+                .emit_for_repo("age_gate.approved", *id, repo_id, None);
+        }
+        Ok((resolved, approved.len() as u64))
+    }
+
     /// Resolve the download-path age basis for one version under the
     /// repository's configured mode — the single place the download seam
     /// consults the mode, so it always agrees with the listing filters
     /// (which share the same clock via [`Self::observe_versions_first_seen`]).
     ///
     /// * `upstream_publish_time`: the caller's resolved publish timestamp,
-    ///   verbatim. A missing timestamp stays missing (blocks; #2066).
+    ///   verbatim except for Go, which uses its own public index resolver.
     /// * `first_seen`: an existing observation wins; otherwise a new
     ///   observation is recorded ONLY when the caller holds positive
     ///   existence evidence for the version (`version_exists_upstream` —
@@ -1416,18 +1453,31 @@ impl AgeGateService {
         upstream_published_at: Option<DateTime<Utc>>,
         version_exists_upstream: bool,
     ) -> Result<Option<DateTime<Utc>>> {
-        match repo.age_gate_mode {
-            AgeGateMode::UpstreamPublishTime => Ok(upstream_published_at),
-            AgeGateMode::FirstSeen => {
-                if let Some(seen) = self.lookup_first_seen(repo, package_name, version).await? {
-                    return Ok(Some(seen));
-                }
-                if version_exists_upstream {
-                    self.observe_first_seen(repo, package_name, version).await
-                } else {
-                    Ok(None)
-                }
+        if repo.age_gate_mode == AgeGateMode::UpstreamPublishTime {
+            if repo.format != RepositoryFormat::Go {
+                return Ok(upstream_published_at);
             }
+            Self::require_enforceable(repo)?;
+            // An exact hit is existence evidence on a cold download. Only
+            // fall back to .info when neither local nor index evidence exists.
+            if version_exists_upstream {
+                self.observe_first_seen(repo, package_name, version).await?;
+            }
+            let (mut times, _) = self
+                .resolve_go_index(
+                    repo.id,
+                    &upstream_fingerprint(repo.upstream_url.as_deref()),
+                    repo.age_gate_min_age_days,
+                    Some((package_name, &[version.to_owned()])),
+                )
+                .await?;
+            return Ok(times.remove(version));
+        }
+        match self.lookup_first_seen(repo, package_name, version).await? {
+            None if version_exists_upstream => {
+                self.observe_first_seen(repo, package_name, version).await
+            }
+            observed => Ok(observed),
         }
     }
 
@@ -1477,12 +1527,25 @@ impl AgeGateService {
         versions: &'a [(String, Option<DateTime<Utc>>)],
     ) -> Result<Cow<'a, [(String, Option<DateTime<Utc>>)]>> {
         match repo.age_gate_mode {
-            AgeGateMode::UpstreamPublishTime => Ok(Cow::Borrowed(versions)),
-            AgeGateMode::FirstSeen => {
+            AgeGateMode::UpstreamPublishTime if repo.format != RepositoryFormat::Go => {
+                Ok(Cow::Borrowed(versions))
+            }
+            _ => {
                 let names: Vec<String> = versions.iter().map(|(v, _)| v.clone()).collect();
-                let observed = self
+                let mut observed = self
                     .observe_versions_first_seen(repo, package_name, &names)
                     .await?;
+                if repo.age_gate_mode == AgeGateMode::UpstreamPublishTime {
+                    observed = self
+                        .resolve_go_index(
+                            repo.id,
+                            &upstream_fingerprint(repo.upstream_url.as_deref()),
+                            repo.age_gate_min_age_days,
+                            Some((package_name, &names)),
+                        )
+                        .await?
+                        .0;
+                }
                 Ok(Cow::Owned(
                     names
                         .into_iter()
@@ -1809,8 +1872,8 @@ impl AgeGateService {
     /// where the client fetches the whole version list rather than asking for a
     /// specific version. It is deliberately near read-only: a single
     /// existing-review read, then at most one debounced review-request upsert for
-    /// versions that are newly withheld. It does NOT auto-approve aged versions —
-    /// that bookkeeping runs off the request path in the background sweep
+    /// versions that are newly withheld. Go reconciles pending reviews when
+    /// index evidence changes. Other formats leave approval to the sweep
     /// [`Self::auto_approve_aged_reviews`]. A version that has crossed the
     /// threshold is served immediately (decided from its timestamp here) even
     /// before its review row is flipped to `approved`.
@@ -2296,9 +2359,10 @@ impl AgeGateService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let row: Option<(bool, i32, String, bool)> = sqlx::query_as(
+        type LockedPolicy = (bool, i32, String, bool, bool, Option<String>);
+        let row: Option<LockedPolicy> = sqlx::query_as(
             "SELECT age_gate_enabled, age_gate_min_age_days, age_gate_mode, \
-                    age_gate_instance_locked \
+                    age_gate_instance_locked, format = 'go', upstream_url \
              FROM repositories WHERE id = $1 FOR UPDATE",
         )
         .bind(repo_id)
@@ -2306,8 +2370,17 @@ impl AgeGateService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let (current_enabled, current_min_age_days, current_mode, locked) =
+        let (current_enabled, current_min_age_days, current_mode, locked, is_go, upstream) =
             row.ok_or_else(|| AppError::NotFound(format!("Repository {repo_id} not found")))?;
+        // The upstream may have changed since the handler authorized the request.
+        if enabled
+            && is_go
+            && !Self::supports_upstream(&RepositoryFormat::Go, mode, upstream.as_deref())
+        {
+            return Err(AppError::Validation(
+                "Go upstream_publish_time requires https://proxy.golang.org".into(),
+            ));
+        }
         let current = AgeGatePolicy {
             enabled: current_enabled,
             min_age_days: current_min_age_days,
@@ -2959,11 +3032,9 @@ impl AgeGateService {
     }
 
     /// Auto-approve every pending review whose version has crossed its
-    /// repository's age threshold. This runs on the background scheduler rather
-    /// than on the metadata/download fetch paths, keeping listing reads free of
-    /// the pending→approved UPDATE. A single statement transitions all eligible
-    /// rows across every age-gate-enabled repository, and an approval event is
-    /// emitted per row actually transitioned. Returns the number approved.
+    /// repository's age threshold. The background scheduler reconciles Go
+    /// index evidence even when nobody requests the version again. Emit an
+    /// approval event per transitioned row and return the number approved.
     ///
     /// The age predicate mirrors [`Self::meets_age_threshold`] exactly: for an
     /// integer threshold `n`, `floor(age_days) >= n` is equivalent to
@@ -2993,7 +3064,7 @@ impl AgeGateService {
         let column = |e: sqlx::Error| AppError::Database(e.to_string());
 
         let repos = sqlx::query(
-            "SELECT id, age_gate_mode, age_gate_min_age_days, upstream_url
+            "SELECT id, age_gate_mode, age_gate_min_age_days, upstream_url, format = 'go' AS is_go
              FROM repositories WHERE age_gate_enabled = true",
         )
         .fetch_all(&self.db)
@@ -3008,6 +3079,22 @@ impl AgeGateService {
             let min_age_days: i32 = repo.try_get("age_gate_min_age_days").map_err(column)?;
             let upstream_url: Option<String> = repo.try_get("upstream_url").map_err(column)?;
             let fingerprint = upstream_fingerprint(upstream_url.as_deref());
+
+            // The public index may have caught up or gone stale since a
+            // pending row was recorded. Never sweep its cached time blindly.
+            // At zero days even an undated review with no observation qualifies.
+            if min_age_days > 0
+                && repo.try_get::<bool, _>("is_go").map_err(column)?
+                && mode == AgeGateMode::UpstreamPublishTime
+            {
+                if super::age_gate_go::supports_upstream(upstream_url.as_deref()) {
+                    approved += self
+                        .resolve_go_index(repo_id, &fingerprint, min_age_days, None)
+                        .await?
+                        .1;
+                }
+                continue;
+            }
 
             let rows = sqlx::query(
                 r#"
@@ -3849,6 +3936,7 @@ mod tests {
         let key = format!("age-gate-lib-{}-{}", format_label(&format), id);
         let format_sql = match format {
             RepositoryFormat::Npm => "npm",
+            RepositoryFormat::Go => "go",
             RepositoryFormat::Pypi => "pypi",
             _ => "generic",
         };
@@ -4373,6 +4461,16 @@ mod tests {
         let svc = AgeGateService::new(pool.clone(), Arc::new(EventBus::new(4)));
         let (zero, _) = create_age_gate_repo(&pool, RepositoryFormat::Npm, 0).await;
         let (seven, _) = create_age_gate_repo(&pool, RepositoryFormat::Npm, 7).await;
+        let (go, _) = create_age_gate_repo_with(
+            &pool,
+            RepositoryFormat::Go,
+            0,
+            AgeGateMode::UpstreamPublishTime,
+            "https://proxy.golang.org",
+        )
+        .await;
+        let go_row =
+            insert_review_row(&pool, go, "example.org/pkg", "v1.0.0", "pending", None).await;
         let zero_row = insert_review_row(&pool, zero, "pkg", "1.0.0", "pending", None).await;
         let seven_row = insert_review_row(&pool, seven, "pkg", "1.0.0", "pending", None).await;
 
@@ -4389,7 +4487,8 @@ mod tests {
         };
         let zero_status = status(zero_row).await;
         let seven_status = status(seven_row).await;
-        for repo in [zero, seven] {
+        assert_eq!(status(go_row).await, "approved");
+        for repo in [zero, seven, go] {
             let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
                 .bind(repo)
                 .execute(&pool)
@@ -5937,14 +6036,12 @@ mod tests {
                 mode
             ));
         }
-        // Go: immutable module-proxy coordinates support first_seen, but
-        // .info VCS timestamps are publisher-controlled — no publish-time
-        // resolver, so that mode stays unsupported.
+        // The Go publish-time resolver is restricted to the public proxy.
         assert!(AgeGateService::supports_format_mode(
             &RepositoryFormat::Go,
             AgeGateMode::FirstSeen
         ));
-        assert!(!AgeGateService::supports_format_mode(
+        assert!(AgeGateService::supports_format_mode(
             &RepositoryFormat::Go,
             AgeGateMode::UpstreamPublishTime
         ));

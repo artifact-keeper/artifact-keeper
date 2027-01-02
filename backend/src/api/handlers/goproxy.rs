@@ -33,6 +33,7 @@ use crate::api::handlers::proxy_helpers::{self, RepoInfo};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
+use crate::services::age_gate_go::ZipProbeBudget;
 use crate::services::upstream_tracing::send_upstream;
 
 // ---------------------------------------------------------------------------
@@ -47,22 +48,26 @@ pub fn router() -> Router<SharedState> {
 // Module path encoding/decoding
 // ---------------------------------------------------------------------------
 
-/// Decode a GOPROXY-encoded module path.
+/// Decode a GOPROXY-encoded module path or version.
 /// Capital letters are encoded as `!` followed by the lowercase letter.
 /// E.g., `github.com/!azure/go-sdk` → `github.com/Azure/go-sdk`
-fn decode_module_path(encoded: &str) -> String {
+#[allow(clippy::result_large_err)]
+fn decode_module_path(encoded: &str) -> Result<String, Response> {
     let mut result = String::with_capacity(encoded.len());
     let mut chars = encoded.chars();
     while let Some(c) = chars.next() {
         if c == '!' {
-            if let Some(next) = chars.next() {
-                result.push(next.to_ascii_uppercase());
-            }
+            let Some(next) = chars.next().filter(char::is_ascii_lowercase) else {
+                return Err(
+                    (StatusCode::BAD_REQUEST, "Invalid GOPROXY case escape").into_response()
+                );
+            };
+            result.push(next.to_ascii_uppercase());
         } else {
             result.push(c);
         }
     }
-    result
+    Ok(result)
 }
 
 /// Encode a module path for GOPROXY.
@@ -144,7 +149,7 @@ fn parse_path(raw_path: &str) -> Result<GoProxyRequest, Response> {
 
     // Check for /@latest suffix
     if let Some(module_encoded) = path.strip_suffix("/@latest") {
-        let module = decode_module_path(module_encoded);
+        let module = decode_module_path(module_encoded)?;
         return Ok(GoProxyRequest::Latest { module });
     }
 
@@ -159,7 +164,7 @@ fn parse_path(raw_path: &str) -> Result<GoProxyRequest, Response> {
 
     let module_encoded = &path[..av_pos];
     let operation = &path[av_pos + 4..]; // skip "/@v/"
-    let module = decode_module_path(module_encoded);
+    let module = decode_module_path(module_encoded)?;
 
     if operation == "list" {
         return Ok(GoProxyRequest::List { module });
@@ -168,21 +173,21 @@ fn parse_path(raw_path: &str) -> Result<GoProxyRequest, Response> {
     if let Some(version) = operation.strip_suffix(".info") {
         return Ok(GoProxyRequest::Info {
             module,
-            version: decode_module_path(version),
+            version: decode_module_path(version)?,
         });
     }
 
     if let Some(version) = operation.strip_suffix(".mod") {
         return Ok(GoProxyRequest::Mod {
             module,
-            version: decode_module_path(version),
+            version: decode_module_path(version)?,
         });
     }
 
     if let Some(version) = operation.strip_suffix(".zip") {
         return Ok(GoProxyRequest::Zip {
             module,
-            version: decode_module_path(version),
+            version: decode_module_path(version)?,
         });
     }
 
@@ -1076,12 +1081,56 @@ fn decode_go_metadata_body(
     }
 }
 
+/// A list can advertise a tag before the public mirror has fetched its ZIP.
+/// Probe at most one candidate per request, through the repository's normal
+/// upstream policy. A failed HEAD leaves the local waiting period in force.
+async fn confirm_go_zip(
+    budget: &mut ZipProbeBudget,
+    state: &SharedState,
+    params: &crate::services::age_gate_service::AgeGateRepoParams,
+    module: &str,
+    versions: &[&str],
+) -> Result<(), Response> {
+    use crate::services::age_gate_service::{upstream_fingerprint, AgeGateMode, AgeGateService};
+    if params.age_gate_mode != AgeGateMode::UpstreamPublishTime || params.age_gate_min_age_days == 0
+    {
+        return Ok(());
+    }
+    AgeGateService::require_enforceable(params).map_err(|e| e.into_response())?;
+    let (Some(proxy), Some(url)) = (state.proxy_service.as_ref(), params.upstream_url.as_deref())
+    else {
+        return Ok(());
+    };
+    let fingerprint = upstream_fingerprint(Some(url));
+    budget
+        .confirm(
+            &state.db,
+            params.id,
+            &fingerprint,
+            module,
+            versions,
+            |version| async move {
+                let repo = proxy_helpers::build_remote_repo_with_format(
+                    params.id,
+                    &params.key,
+                    url,
+                    RepositoryFormat::Go,
+                );
+                let path = build_go_upstream_path(module, &version, "zip");
+                matches!(proxy.go_zip_cached_upstream(&repo, &path).await, Ok(true))
+            },
+        )
+        .await
+        .map_err(crate::api::handlers::db_err)
+}
+
 /// Filter a `@v/list` document through the serving repository's download age
 /// gate. Parsing and rebuilding are pure; the policy runs through the shared
 /// batch evaluation, so the version list and the `.zip` download gate decide
 /// from the same clock — a version withheld here is refused there, and vice
 /// versa. Ungated repositories pass through with no policy reads.
 async fn filter_go_version_list(
+    budget: &mut ZipProbeBudget,
     state: &SharedState,
     repository_id: uuid::Uuid,
     module: &str,
@@ -1096,13 +1145,21 @@ async fn filter_go_version_list(
     if !crate::services::age_gate_service::AgeGateService::gating_requested(&params) {
         return Ok(body.to_string());
     }
-    // `@v/list` lines carry no timestamps; under `first_seen` (the only mode
-    // Go supports) the basis is this server's own observation of each listed
-    // version — the upstream-served document is the existence evidence.
+    // `@v/list` lines carry no timestamps; the shared service resolves the
+    // index window or the local observation in one batch.
     let versions: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = parse_version_list(body)
         .into_iter()
         .map(|version| (version, None))
         .collect();
+    if params.age_gate_mode == crate::services::age_gate_service::AgeGateMode::UpstreamPublishTime {
+        let mut candidates: Vec<_> = versions
+            .iter()
+            .filter_map(|(v, _)| Some((go_latest_rank(v)?, v.as_str())))
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let ordered: Vec<_> = candidates.into_iter().map(|(_, v)| v).collect();
+        confirm_go_zip(budget, state, &params, module, &ordered).await?;
+    }
     let blocked = age_gate
         .evaluate_versions_batch(&params, module, &versions)
         .await
@@ -1119,7 +1176,6 @@ async fn go_latest_version_is_blocked(
     repository_id: uuid::Uuid,
     module: &str,
     version: &str,
-    time: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<bool, Response> {
     let Some(age_gate) = state.age_gate_service.as_ref() else {
         return Ok(false);
@@ -1130,8 +1186,16 @@ async fn go_latest_version_is_blocked(
     if !crate::services::age_gate_service::AgeGateService::gating_requested(&params) {
         return Ok(false);
     }
+    confirm_go_zip(
+        &mut ZipProbeBudget::default(),
+        state,
+        &params,
+        module,
+        &[version],
+    )
+    .await?;
     let blocked = age_gate
-        .evaluate_versions_batch(&params, module, &[(version.to_string(), time)])
+        .evaluate_versions_batch(&params, module, &[(version.to_string(), None)])
         .await
         .map_err(|e| e.into_response())?;
     Ok(blocked.contains(version))
@@ -1139,11 +1203,11 @@ async fn go_latest_version_is_blocked(
 
 /// Enforce the download age gate for one repository serving `module@version`
 /// as a `.zip` (#2264). Policy is re-resolved from the repositories row; the
-/// caller's struct only pre-screens. Under `first_seen` — the only mode Go
-/// supports — an existing observation is the basis; otherwise a successful
-/// upstream `.info` fetch is the existence evidence that starts the clock. A
-/// version with no basis blocks (451, review row created), so an unpublished
-/// name cannot be pre-aged by requesting it early.
+/// caller's struct only pre-screens. A public index entry, cached ZIP proof or
+/// prior observation can supply the basis. A successful upstream `.info` fetch
+/// starts the local clock when there is no basis yet. A version with no basis
+/// blocks (451, review row created), so an unpublished name cannot be pre-aged
+/// by requesting it early.
 async fn enforce_go_zip_age_gate(
     state: &SharedState,
     repository_id: uuid::Uuid,
@@ -1165,8 +1229,15 @@ async fn enforce_go_zip_age_gate(
             module,
         ));
     };
-    // Lookup-only pass first: the common case (version already observed via a
-    // listing) needs no upstream round-trip.
+    confirm_go_zip(
+        &mut ZipProbeBudget::default(),
+        state,
+        &params,
+        module,
+        &[version],
+    )
+    .await?;
+    // An index entry, prior observation or cached ZIP proof avoids the .info fetch.
     let mut basis = svc
         .download_basis(&params, module, version, None, false)
         .await
@@ -1209,6 +1280,11 @@ pub(crate) async fn generic_route_age_gate(
     path: &str,
 ) -> Option<Result<proxy_helpers::AgeGateOutcome<()>, Response>> {
     use proxy_helpers::AgeGateOutcome;
+    // The generic route forwards its path verbatim. The Go route accepts raw
+    // uppercase for compatibility and encodes it before contacting the upstream.
+    if path.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
     match parse_path(path).ok()? {
         GoProxyRequest::Zip { module, version } => Some(
             enforce_go_zip_age_gate(state, repo.id, &module, &version)
@@ -1279,7 +1355,8 @@ async fn list_versions(
     // A remote repository can hold hydrated `artifacts` rows; its local list
     // is filtered against the same policy as the proxied one (ungated repos
     // pass straight through).
-    let body = filter_go_version_list(state, repo.id, module, &body).await?;
+    let mut budget = ZipProbeBudget::default();
+    let body = filter_go_version_list(&mut budget, state, repo.id, module, &body).await?;
 
     // Virtual repo: COLLATE the version list across every member the caller may
     // read, rather than serving the first member that answers (#833).
@@ -1314,7 +1391,8 @@ async fn list_versions(
             let decoded = decode_go_metadata_body(&content, content_encoding.as_deref())?;
             let upstream_body = String::from_utf8_lossy(&decoded).into_owned();
             let filtered =
-                filter_go_version_list(state, source_repo_id, module, &upstream_body).await?;
+                filter_go_version_list(&mut budget, state, source_repo_id, module, &upstream_body)
+                    .await?;
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1537,18 +1615,24 @@ async fn fetch_member_version_list(
         })
         .ok()?;
     let upstream_body = String::from_utf8_lossy(&decoded).into_owned();
-    filter_go_version_list(state, member.id, module, &upstream_body)
-        .await
-        .map_err(|_| {
-            // A policy read that failed is a fault on this side, not a miss.
-            any_unavailable.store(true, Ordering::Relaxed);
-            tracing::warn!(
-                member_key = %member.key,
-                module = %module,
-                "@v/list age-gate filter failed for virtual member; skipping it"
-            );
-        })
-        .ok()
+    filter_go_version_list(
+        &mut ZipProbeBudget::default(),
+        state,
+        member.id,
+        module,
+        &upstream_body,
+    )
+    .await
+    .map_err(|_| {
+        // A policy read that failed is a fault on this side, not a miss.
+        any_unavailable.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            member_key = %member.key,
+            module = %module,
+            "@v/list age-gate filter failed for virtual member; skipping it"
+        );
+    })
+    .ok()
 }
 
 /// Whether a collated `@v/list` is an outage rather than a miss (#6214):
@@ -2605,7 +2689,7 @@ async fn latest_version(
 
     // Same policy for the local-rows arm: a remote repository's hydrated
     // artifact must not advertise a version its download gate withholds.
-    if go_latest_version_is_blocked(state, *holder, module, version, None).await? {
+    if go_latest_version_is_blocked(state, *holder, module, version).await? {
         return Err((StatusCode::NOT_FOUND, "no latest version available").into_response());
     }
 
@@ -2642,13 +2726,8 @@ async fn upstream_latest(
     let Some(version) = version.filter(|v| outranks(v)) else {
         return Ok(None);
     };
-    let time = json
-        .as_ref()
-        .and_then(|j| j.get("Time"))
-        .and_then(|t| t.as_str())
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&chrono::Utc));
-    if go_latest_version_is_blocked(state, source_repo_id, module, version, time).await? {
+    // The publisher controls Time. Only the public index can date this release.
+    if go_latest_version_is_blocked(state, source_repo_id, module, version).await? {
         return Ok(None);
     }
     // The response body is the upstream's bytes VERBATIM (the decoded copy
@@ -3354,6 +3433,238 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fx.storage_dir);
     }
 
+    #[tokio::test]
+    async fn empty_filtered_local_list_cannot_probe_again_on_upstream_fallback() {
+        use crate::services::age_gate_service::upstream_fingerprint;
+        use crate::services::upstream_mode::{save_upstream_mode, UpstreamMode};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "go").await else {
+            return;
+        };
+        let upstream = "https://proxy.golang.org";
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, age_gate_enabled = true,
+            age_gate_min_age_days = 7, age_gate_mode = 'upstream_publish_time' WHERE id = $2",
+        )
+        .bind(upstream)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        // Keep this test offline. The failed-at field records each probe
+        // attempt even when the proxy refuses it before contacting the mirror.
+        save_upstream_mode(&fx.pool, fx.repo_id, UpstreamMode::CacheOnly)
+            .await
+            .unwrap();
+        let storage = fx.storage_dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        let module = "example.org/list-budget";
+        let list = build_go_upstream_list_path(module);
+        proxy
+            .cache_bytes_for_test(fx.repo_id, &fx.repo_key, &list, b"v1.0.0\nv2.0.0\n")
+            .await
+            .unwrap();
+        let state = tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), storage, proxy);
+        let repo = tdh::make_repo_info(
+            fx.repo_id,
+            &fx.repo_key,
+            &fx.storage_dir,
+            "remote",
+            Some(upstream),
+        );
+        let path = build_go_zip_artifact_path(module, "v1.0.0");
+        tdh::seed_artifact(
+            &state,
+            &fx.pool,
+            &repo,
+            &format!("go/{path}"),
+            &path,
+            module,
+            "v1.0.0",
+            "application/zip",
+            test_zip::test_module_zip(module, "v1.0.0", "test"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO age_gate_version_observations
+            (repository_id, upstream_fingerprint, package_name, package_version)
+            VALUES ($1, $2, $3, 'v1.0.0'), ($1, $2, $3, 'v2.0.0')",
+        )
+        .bind(fx.repo_id)
+        .bind(upstream_fingerprint(Some(upstream)))
+        .bind(module)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+        let app = tdh::router_anon(router(), state);
+        let (status, body) = tdh::send(app, tdh::get(format!("/{}/{list}", fx.repo_key))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+        // Both versions were evaluated, but only the local one used a probe.
+        let reviewed: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM age_gate_reviews WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(reviewed, 2);
+        let attempted: Vec<String> = sqlx::query_scalar(
+            "SELECT package_version FROM age_gate_version_observations
+            WHERE repository_id = $1 AND go_zip_probe_failed_at IS NOT NULL",
+        )
+        .bind(fx.repo_id)
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(attempted, ["v1.0.0"]);
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn public_go_index_gates_zip_and_list_without_upstream_info_db() {
+        use crate::services::upstream_mode::{save_upstream_mode, UpstreamMode};
+
+        let Some(pool) = crate::testing::try_pool_with(1).await else {
+            return;
+        };
+        // Keep the index window isolated from concurrent tests and workers.
+        sqlx::query(
+            "CREATE TEMP TABLE go_module_index_window (LIKE public.go_module_index_window INCLUDING ALL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE go_module_index (LIKE public.go_module_index INCLUDING ALL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO go_module_index_window (covered_from, through_at)
+             VALUES (now() - interval '31 days', now() - interval '1 minute')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let upstream = "https://proxy.golang.org";
+        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "remote", "go").await;
+        let (user_id, _) = tdh::create_user(&pool).await;
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, age_gate_enabled = true,
+             age_gate_min_age_days = 30, age_gate_mode = 'upstream_publish_time' WHERE id = $2",
+        )
+        .bind(upstream)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        save_upstream_mode(&pool, repo_id, UpstreamMode::CacheOnly)
+            .await
+            .unwrap();
+        let storage_path = dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), storage_path);
+        let state = tdh::build_state_with_proxy_and_age_gate(pool.clone(), storage_path, proxy);
+        let repo = tdh::make_repo_info(repo_id, &repo_key, &dir, "remote", Some(upstream));
+
+        let module = "example.com/Module";
+        let mature = "v1.0.0-RC1";
+        let fresh = "v1.0.0";
+        sqlx::query(
+            "INSERT INTO go_module_index (module_path, version, indexed_at)
+             VALUES ($1, $2, now() - interval '30 days 12 hours'),
+                    ($1, $3, now() - interval '1 hour')",
+        )
+        .bind(module)
+        .bind(mature)
+        .bind(fresh)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mature_zip = test_zip::test_module_zip(module, mature, "mature");
+        for (version, content) in [
+            (mature, mature_zip.clone()),
+            (fresh, test_zip::test_module_zip(module, fresh, "fresh")),
+        ] {
+            let artifact_path = build_go_zip_artifact_path(module, version);
+            tdh::seed_artifact(
+                &state,
+                &pool,
+                &repo,
+                &format!("go/{artifact_path}"),
+                &artifact_path,
+                module,
+                version,
+                "application/zip",
+                content,
+                user_id,
+            )
+            .await;
+        }
+
+        let model = proxy_helpers::build_remote_repo_with_format(
+            repo_id,
+            &repo_key,
+            upstream,
+            RepositoryFormat::Go,
+        );
+        for invalid in [
+            "example.com/!module!/@v/v1.0.0-!r!c1.zip",
+            "example.com/!module/@v/v1.0.0-!r!c!1.zip",
+            "example.com/Module/@v/v1.0.0-RC1.zip",
+        ] {
+            assert!(
+                generic_route_age_gate(&state, &model, invalid)
+                    .await
+                    .is_none(),
+                "{invalid}"
+            );
+        }
+        let params = crate::services::age_gate_service::resolve_repo_params(&pool, repo_id)
+            .await
+            .unwrap();
+        assert!(!go_version_exists_upstream(&state, &params, module, mature).await);
+        let observed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM age_gate_version_observations WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(observed, 0);
+
+        let app = tdh::router_anon(router(), state.clone());
+        let get =
+            |relative: String| tdh::send(app.clone(), tdh::get(format!("/{repo_key}/{relative}")));
+        // Axum decodes the percent-encoded bang before parsing Go's case escape.
+        let mature_path = build_go_upstream_path(module, mature, "zip");
+        let (status, body) = get(mature_path.replace('!', "%21")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, mature_zip);
+
+        // Give the listing the same starting state as the ZIP request.
+        sqlx::query("DELETE FROM age_gate_version_observations WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, body) = get(build_go_upstream_list_path(module)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], mature.as_bytes());
+        assert!(matches!(
+            generic_route_age_gate(&state, &model, &mature_path).await,
+            Some(Ok(proxy_helpers::AgeGateOutcome::Allowed))
+        ));
+
+        let (status, _) = get(build_go_upstream_path(module, fresh, "zip")).await;
+        assert_eq!(status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn quarantine_conflict_is_not_reported_as_a_missing_module() {
         let resp = (
@@ -3527,15 +3838,15 @@ mod tests {
     #[test]
     fn test_decode_module_path() {
         assert_eq!(
-            decode_module_path("github.com/!azure/go-sdk"),
+            decode_module_path("github.com/!azure/go-sdk").unwrap(),
             "github.com/Azure/go-sdk"
         );
         assert_eq!(
-            decode_module_path("github.com/user/repo"),
+            decode_module_path("github.com/user/repo").unwrap(),
             "github.com/user/repo"
         );
         assert_eq!(
-            decode_module_path("github.com/!big!corp/!my!lib"),
+            decode_module_path("github.com/!big!corp/!my!lib").unwrap(),
             "github.com/BigCorp/MyLib"
         );
     }
@@ -3630,6 +3941,42 @@ mod tests {
                 assert_eq!(version, "v2.0.0");
             }
             _ => panic!("Expected Info"),
+        }
+    }
+
+    #[test]
+    fn go_paths_reject_malformed_case_escapes() {
+        for invalid in ["!", "!1", "!!a", "!A", "!é", "!/segment"] {
+            for operation in ["@v/list", "@latest", "@v/v1.0.0.zip"] {
+                let path = format!("example.com/mod{invalid}/{operation}");
+                assert!(
+                    matches!(parse_path(&path), Err(e) if e.status() == StatusCode::BAD_REQUEST),
+                    "{path}"
+                );
+            }
+            for extension in ["zip", "info", "mod"] {
+                let path = format!("example.com/mod/@v/v1.0.0{invalid}.{extension}");
+                assert!(
+                    matches!(parse_path(&path), Err(e) if e.status() == StatusCode::BAD_REQUEST),
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn go_paths_resolve_valid_case_spellings_to_one_coordinate() {
+        let canonical = "example.com/!module/@v/v1.0.0-!r!c1+incompatible.zip";
+        for path in [
+            canonical,
+            "example.com/Module/@v/v1.0.0-RC1+incompatible.zip",
+        ] {
+            let GoProxyRequest::Zip { module, version } = parse_path(path).unwrap() else {
+                panic!("expected a zip request");
+            };
+            assert_eq!(module, "example.com/Module");
+            assert_eq!(version, "v1.0.0-RC1+incompatible");
+            assert_eq!(build_go_upstream_path(&module, &version, "zip"), canonical);
         }
     }
 
@@ -4108,7 +4455,7 @@ mod tests {
     fn test_encode_decode_roundtrip() {
         let original = "github.com/Azure/Go-SDK";
         let encoded = encode_module_path(original);
-        let decoded = decode_module_path(&encoded);
+        let decoded = decode_module_path(&encoded).unwrap();
         assert_eq!(decoded, original);
     }
 
@@ -4117,14 +4464,14 @@ mod tests {
         let original = "github.com/user/repo";
         let encoded = encode_module_path(original);
         assert_eq!(encoded, original); // no change
-        assert_eq!(decode_module_path(&encoded), original);
+        assert_eq!(decode_module_path(&encoded).unwrap(), original);
     }
 
     #[test]
     fn test_decode_multiple_consecutive_bangs() {
         // Two consecutive capital letters: AB -> !a!b
         assert_eq!(
-            decode_module_path("github.com/!a!b/pkg"),
+            decode_module_path("github.com/!a!b/pkg").unwrap(),
             "github.com/AB/pkg"
         );
     }

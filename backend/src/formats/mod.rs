@@ -544,10 +544,9 @@ static GO_AGE_GATE_SPEC: AgeGateFormatSpec = AgeGateFormatSpec {
     // published (module, version) cannot be replaced with different content
     // without breaking go.sum verification.
     immutable_coordinates: true,
-    // `.info` timestamps are VCS tag times the publisher controls — advisory
-    // at best — so there is no trustworthy publish-time resolver; `first_seen`
-    // is the only supported age source.
-    publish_time_resolver: false,
+    // Only the public proxy has an independent index clock (#5158).
+    // Check the upstream at configuration and enforcement time.
+    publish_time_resolver: true,
 };
 
 static VSCODE_AGE_GATE_SPEC: AgeGateFormatSpec = AgeGateFormatSpec {
