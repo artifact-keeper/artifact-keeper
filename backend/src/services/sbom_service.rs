@@ -1140,13 +1140,13 @@ impl SbomService {
         let source_format = SbomFormat::parse(&source.format)
             .ok_or_else(|| AppError::Validation("Unknown source format".into()))?;
 
+        let revision =
+            ArtifactRevision::load(&self.db, source.artifact_id, source.repository_id).await?;
+        let completeness = revision.check_source(source_format, &source.content)?;
         if source_format == target_format {
             return Ok(source);
         }
 
-        let revision =
-            ArtifactRevision::load(&self.db, source.artifact_id, source.repository_id).await?;
-        let completeness = revision.check_source(source_format, &source.content)?;
         let components = self.get_sbom_components(sbom_id).await?;
         if components.len() as i32 != source.component_count {
             return Err(AppError::Conflict(
@@ -3232,6 +3232,8 @@ mod tests {
                 .await
                 .unwrap();
             let target = service.convert_sbom(source.id, to).await.unwrap();
+            let unchanged = service.convert_sbom(source.id, from).await.unwrap();
+            assert_eq!(unchanged.id, source.id);
             let old_revision = ArtifactRevision::load(&pool, id, repo).await.unwrap();
 
             let replacement = "b".repeat(64);
@@ -3244,6 +3246,8 @@ mod tests {
 
             // Neither the old target nor the old inventory with the new
             // digest is a valid conversion. Force must not bypass the guard.
+            let same_format = service.convert_sbom(source.id, from).await;
+            assert!(matches!(same_format, Err(AppError::Conflict(_))));
             let converted = service.convert_sbom(source.id, to).await;
             assert!(matches!(converted, Err(AppError::Conflict(_))));
             let raced = service
