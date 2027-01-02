@@ -10,6 +10,50 @@ use crate::error::{AppError, Result};
 use crate::formats::FormatHandler;
 use crate::models::repository::RepositoryFormat;
 
+/// Final registry error attached to a response. Keep label values bounded
+/// even when a caller supplies a new or upstream-specific code.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OciErrorCode(&'static str);
+
+impl OciErrorCode {
+    pub(crate) fn new(code: &str) -> Self {
+        const KNOWN: &[&str] = &[
+            "BLOB_UNKNOWN",
+            "BLOB_UPLOAD_INVALID",
+            "BLOB_UPLOAD_UNKNOWN",
+            "DENIED",
+            "DIGEST_INVALID",
+            "INSUFFICIENT_STORAGE",
+            "INTERNAL_ERROR",
+            "MANIFEST_INVALID",
+            "MANIFEST_UNKNOWN",
+            "NAME_INVALID",
+            "NAME_UNKNOWN",
+            "PAGINATION_NUMBER_INVALID",
+            "SIZE_INVALID",
+            "TAG_INVALID",
+            "TOOMANYREQUESTS",
+            "UNAUTHORIZED",
+            "UNAVAILABLE",
+            "UNKNOWN",
+            "UNSUPPORTED",
+            crate::services::upstream_limits::OBJECT_TOO_LARGE_CODE,
+            crate::storage::verify::STORED_OBJECT_INTEGRITY_CODE,
+        ];
+        Self(
+            KNOWN
+                .iter()
+                .copied()
+                .find(|&known| known == code)
+                .unwrap_or("OTHER"),
+        )
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        self.0
+    }
+}
+
 /// OCI/Docker format handler
 pub struct OciHandler;
 

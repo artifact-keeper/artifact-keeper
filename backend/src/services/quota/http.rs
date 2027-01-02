@@ -516,7 +516,7 @@ pub(crate) fn envelope_for(path: &str) -> Envelope {
 fn render(refusal: &QuotaRefusal, envelope: Envelope) -> Response {
     match envelope {
         Envelope::Standard => refusal.response_with_body(refusal.body()),
-        Envelope::Oci => refusal.response_with_body(refusal.oci_body()),
+        Envelope::Oci => refusal.oci_response(),
         Envelope::Npm => refusal.response_with_body(refusal.npm_body()),
     }
 }
