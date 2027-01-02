@@ -222,6 +222,54 @@ pub async fn pause_jobs_on_shutdown(db: PgPool, owner: &str) {
     }
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct DestinationState {
+    pub source_key: String,
+    pub id: Uuid,
+    pub kind: String,
+    pub format: String,
+    pub visibility: String,
+    pub fingerprint: String,
+}
+
+pub(crate) async fn destination_states(
+    db: &PgPool,
+    sources: &[String],
+    targets: &[String],
+) -> Result<Vec<DestinationState>, sqlx::Error> {
+    sqlx::query_as(include_str!("migration_destinations.sql"))
+        .bind(sources)
+        .bind(targets)
+        .fetch_all(db)
+        .await
+}
+
+pub(crate) async fn check_destination(
+    db: &PgPool,
+    source: &str,
+    target: &str,
+    approved: Option<&String>,
+    allow_create: bool,
+) -> Result<(), MigrationError> {
+    let current = destination_states(db, &[source.to_owned()], &[target.to_owned()]).await?;
+    verify_destination(source, current.first(), approved, allow_create)
+}
+
+pub(crate) fn verify_destination(
+    source: &str,
+    current: Option<&DestinationState>,
+    approved: Option<&String>,
+    allow_create: bool,
+) -> Result<(), MigrationError> {
+    match (current, approved) {
+        (None, None) if allow_create => Ok(()),
+        (Some(state), Some(expected)) if state.fingerprint == *expected => Ok(()),
+        _ => Err(MigrationError::ConfigError(format!(
+            "Destination for '{source}' requires a new assessment and explicit reuse approval"
+        ))),
+    }
+}
+
 /// Migration service for orchestrating the migration process
 pub struct MigrationService {
     db: PgPool,
@@ -646,6 +694,19 @@ impl MigrationService {
         storage_base: &str,
         storage_backend: &str,
     ) -> Result<Uuid, MigrationError> {
+        self.provision_destination(config, storage_base, storage_backend, None)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    /// Keep a private repository and the job's resume fingerprint atomic.
+    pub(crate) async fn provision_destination(
+        &self,
+        config: &RepositoryMigrationConfig,
+        storage_base: &str,
+        storage_backend: &str,
+        job: Option<Uuid>,
+    ) -> Result<(Uuid, String), MigrationError> {
         // Check compatibility
         if config.format_compatibility == FormatCompatibility::Unsupported {
             return Err(MigrationError::ConfigError(format!(
@@ -700,10 +761,11 @@ impl MigrationService {
         // otherwise it falls back to the column default `filesystem` (#2336).
         let storage_path =
             Self::build_storage_path(storage_backend, storage_base, &config.target_key);
+        let mut tx = self.db.begin().await?;
         let repo_id: (Uuid,) = sqlx::query_as(
             r#"
-            INSERT INTO repositories (key, name, description, format, repo_type, storage_path, storage_backend, upstream_url)
-            VALUES ($1, $2, $3, $4::repository_format, $5::repository_type, $6, $7, $8)
+            INSERT INTO repositories (key, name, description, format, repo_type, storage_path, storage_backend, upstream_url, visibility)
+            VALUES ($1, $2, $3, $4::repository_format, $5::repository_type, $6, $7, $8, 'private')
             RETURNING id
             "#,
         )
@@ -715,10 +777,37 @@ impl MigrationService {
         .bind(&storage_path)
         .bind(storage_backend)
         .bind(&config.upstream_url)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
 
-        Ok(repo_id.0)
+        let row: DestinationState = sqlx::query_as(include_str!("migration_destinations.sql"))
+            .bind(std::slice::from_ref(&config.source_key))
+            .bind(std::slice::from_ref(&config.target_key))
+            .fetch_one(&mut *tx)
+            .await?;
+        if row.id != repo_id.0 || row.visibility != "private" {
+            return Err(MigrationError::ConfigError("Unexpected destination".into()));
+        }
+        if let Some(job) = job {
+            let saved = sqlx::query(
+                "UPDATE migration_jobs SET config = jsonb_set(config, '{approved_destinations}', \
+                 COALESCE(config->'approved_destinations', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)) \
+                 WHERE id = $1 AND status = 'running' AND ($4::uuid IS NULL OR claim_token = $4)",
+            )
+            .bind(job)
+            .bind(&config.source_key)
+            .bind(&row.fingerprint)
+            .bind(self.claim_token)
+            .execute(&mut *tx)
+            .await?;
+            if saved.rows_affected() != 1 {
+                return Err(MigrationError::ConfigError(
+                    "Migration no longer owns this job".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok((repo_id.0, row.fingerprint))
     }
 
     /// Resolve virtual repository references (ensure members exist)
@@ -4086,6 +4175,79 @@ mod tests {
         .expect("seed migration job");
 
         (conn_id, job_id)
+    }
+
+    #[tokio::test]
+    async fn resume_checks_the_grants_of_the_provisioned_destination_7615() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (connection, job) =
+            seed_job_with_figures(&pool, "resume-7615", (0, 0, 0, 0, 0, 0)).await;
+        let cfg = RepositoryMigrationConfig {
+            source_key: "source".into(),
+            target_key: format!("target-{}", Uuid::new_v4()),
+            repo_type: RepositoryType::Local,
+            package_type: "generic".into(),
+            description: None,
+            format_compatibility: FormatCompatibility::Full,
+            upstream_url: None,
+            members: vec![],
+        };
+        // A stale worker cannot leave a new repository behind.
+        let stale = MigrationService::new(pool.clone()).with_claim_token(Some(Uuid::new_v4()));
+        assert!(stale
+            .provision_destination(&cfg, "/staging", "filesystem", Some(job))
+            .await
+            .is_err());
+        let (id, fingerprint) = MigrationService::new(pool.clone())
+            .provision_destination(&cfg, "/staging", "filesystem", Some(job))
+            .await
+            .unwrap();
+        let saved: serde_json::Value =
+            sqlx::query_scalar("SELECT config FROM migration_jobs WHERE id = $1")
+                .bind(job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let config: crate::models::migration::MigrationConfig =
+            serde_json::from_value(saved).unwrap();
+        let approval = config.approved_destinations.get("source");
+        assert_eq!(approval, Some(&fingerprint));
+        check_destination(&pool, "source", &cfg.target_key, approval, false)
+            .await
+            .unwrap();
+
+        let (user, _) = tdh::create_user(&pool).await;
+        let grant: Uuid = sqlx::query_scalar(
+            "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
+             VALUES ('user', $1, 'repository', $2, ARRAY['read']) RETURNING id",
+        )
+        .bind(user)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            check_destination(&pool, "source", &cfg.target_key, approval, false)
+                .await
+                .is_err()
+        );
+        let preserved = sqlx::query("DELETE FROM permissions WHERE id = $1")
+            .bind(grant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(preserved.rows_affected(), 1);
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::cleanup_user(&pool, user).await;
+        drop_job(&pool, job, connection).await;
     }
 
     async fn read_figures(pool: &sqlx::PgPool, job_id: Uuid) -> Figures {
