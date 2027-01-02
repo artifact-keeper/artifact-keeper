@@ -128,6 +128,7 @@ pub struct ReviewRequest {
 pub struct ApprovalHistoryQuery {
     pub page: Option<u32>,
     pub per_page: Option<u32>,
+    /// `pending`, `approved` or `rejected`. Omitted: every decided request.
     pub status: Option<String>,
     pub source_repository: Option<String>,
 }
@@ -1810,7 +1811,8 @@ pub async fn reject_promotion(
     Ok(Json(response))
 }
 
-/// List approval history with optional filtering by status or source repository.
+/// List decided approval requests, optionally filtered by status or source
+/// repository. Pending requests are listed only with `status=pending`.
 #[utoipa::path(
     get,
     path = "/history",
@@ -1819,7 +1821,7 @@ pub async fn reject_promotion(
     params(
         ("page" = Option<u32>, Query, description = "Page number (1-indexed)"),
         ("per_page" = Option<u32>, Query, description = "Items per page (max 100)"),
-        ("status" = Option<String>, Query, description = "Filter by status (pending, approved, rejected)"),
+        ("status" = Option<String>, Query, description = "Filter by status (pending, approved, rejected). Without it, approved and rejected requests are listed and pending ones are left out."),
         ("source_repository" = Option<String>, Query, description = "Filter by source repository key"),
     ),
     responses(
@@ -2030,7 +2032,8 @@ fn build_promotion_history_metadata(approval_id: &str) -> serde_json::Value {
     })
 }
 
-/// Build dynamic WHERE clauses for the approval history query.
+/// Build dynamic WHERE clauses for the approval history query. Without a
+/// status, pending requests are left out: they have their own listing.
 /// Returns (conditions, bind_index_after).
 fn build_history_where_clauses(
     status: &Option<String>,
@@ -2043,6 +2046,8 @@ fn build_history_where_clauses(
     if status.is_some() {
         conditions.push(format!("pa.status = ${}", bind_idx));
         bind_idx += 1;
+    } else {
+        conditions.push("pa.status <> 'pending'".to_string());
     }
 
     if has_source_repo {
@@ -2970,7 +2975,7 @@ mod tests {
     #[test]
     fn test_build_history_where_clauses_none() {
         let (conditions, bind_idx) = build_history_where_clauses(&None, false, 1);
-        assert!(conditions.is_empty());
+        assert_eq!(conditions, ["pa.status <> 'pending'"]);
         assert_eq!(bind_idx, 1);
     }
 
@@ -2986,8 +2991,10 @@ mod tests {
     #[test]
     fn test_build_history_where_clauses_repo_only() {
         let (conditions, bind_idx) = build_history_where_clauses(&None, true, 1);
-        assert_eq!(conditions.len(), 1);
-        assert_eq!(conditions[0], "pa.source_repo_id = $1");
+        assert_eq!(
+            conditions,
+            ["pa.status <> 'pending'", "pa.source_repo_id = $1"]
+        );
         assert_eq!(bind_idx, 2);
     }
 
@@ -3751,7 +3758,7 @@ mod tests {
                     Query(ApprovalHistoryQuery {
                         page: None,
                         per_page: None,
-                        status: None,
+                        status: Some("pending".to_string()),
                         source_repository: Some(src_key.clone()),
                     }),
                 )
@@ -3779,6 +3786,66 @@ mod tests {
                     "{caller}, {route}: policy result"
                 );
             }
+        }
+
+        /// The history without a status lists decided requests only, in the
+        /// items and in the total; `status=pending` still lists pending ones.
+        #[tokio::test]
+        async fn test_history_without_status_leaves_out_pending_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("aphist-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("aphist-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s-aphist", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t-aphist", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let requester = make_requester(&pool, "aphist").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
+            let storage = storage_for(&state, &pool, src).await;
+            let mut ids = Vec::new();
+            for status in ["pending", "approved", "rejected"] {
+                let name = format!("aphist-{status}");
+                let artifact = make_artifact(&pool, src, &storage, &name).await;
+                let id = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+                sqlx::query("UPDATE promotion_approvals SET status = $1 WHERE id = $2")
+                    .bind(status)
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("set approval status");
+                ids.push(id);
+            }
+
+            let mut seen = Vec::new();
+            for status in [None, Some("pending")] {
+                let history = list_approval_history(
+                    State(state.clone()),
+                    Extension(tdh::admin_auth(requester, "aphist")),
+                    Query(ApprovalHistoryQuery {
+                        page: None,
+                        per_page: None,
+                        status: status.map(String::from),
+                        source_repository: Some(src_key.clone()),
+                    }),
+                )
+                .await
+                .map(|r| {
+                    let mut found: Vec<Uuid> = r.0.items.iter().map(|i| i.id).collect();
+                    found.sort();
+                    (found, r.0.pagination.total)
+                });
+                seen.push(history);
+            }
+            cleanup(&pool, &[src, tgt], requester).await;
+
+            let mut decided = vec![ids[1], ids[2]];
+            decided.sort();
+            let pending = seen.pop().unwrap().expect("status=pending");
+            let all = seen.pop().unwrap().expect("no status");
+            assert_eq!(all, (decided, 2));
+            assert_eq!(pending, (vec![ids[0]], 1));
         }
 
         /// #2443: the unfiltered pending-approvals aggregate is admin-only; a
