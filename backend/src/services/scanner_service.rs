@@ -6097,6 +6097,20 @@ pub(crate) fn sanitize_trivy_licenses(raw: &[String]) -> Option<String> {
     }
 }
 
+/// Preserve deny evidence in opaque Trivy references at the inventory
+/// boundary. Known IDs and validated conjunctions keep their SPDX form.
+fn trivy_inventory_licenses(raw: &[String]) -> Option<String> {
+    use crate::services::spdx_licenses::retain_trivy_evidence;
+    let terms: Vec<_> = raw
+        .iter()
+        .filter_map(|term| {
+            let safe = sanitize_trivy_licenses(std::slice::from_ref(term))?;
+            Some(retain_trivy_evidence(term, safe))
+        })
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
 /// Convert a Trivy report's `Packages` blocks into [`RawPackage`] values.
 /// Produces one row per (target, package, version) triple. Trivy emits both
 /// a standalone `Packages` block and inline `PkgName`/`InstalledVersion` on
@@ -6157,7 +6171,7 @@ pub(crate) fn convert_trivy_packages(
                     // expressions) are wrapped as LicenseRef-... so a
                     // permissive-license policy check cannot green-light
                     // them.
-                    license: pkg.licenses.as_deref().and_then(sanitize_trivy_licenses),
+                    license: pkg.licenses.as_deref().and_then(trivy_inventory_licenses),
                     source_target: if result.target.is_empty() {
                         None
                     } else {
@@ -7259,38 +7273,29 @@ struct FindingDedupKey {
 /// distribution twice. An SBOM listing the same component twice is visibly
 /// wrong to any consumer.
 ///
-/// Keyed on `(name, version)` exactly — NOT normalized the way finding dedup
-/// normalizes, because a purl is ecosystem-qualified already and two entries
-/// that differ only in normalization are genuinely different rows worth
-/// keeping. The richer record wins: an entry carrying a `purl`/`license` is
-/// preferred over a bare one for the same coordinate, so merging never discards
-/// metadata the SBOM would otherwise carry.
-/// Deduplicate by `(name, version)`, filling gaps from later records.
-///
-/// Indexed rather than a linear scan per package. This used to be O(n²) over a
-/// list that was implicitly small — the CVE-MATCHED packages — but the CVE
-/// scanner now reports its full component catalogue, and this runs INLINE on
-/// the proxy download path inside a 30s budget. At the
-/// `grype_scanner::SCAN_INVENTORY_CAP` ceiling the quadratic form is 50M
-/// string comparisons; indexed it is linear. Output order and merge semantics
-/// are identical: first occurrence keeps its position, later ones only fill
-/// fields the first left empty.
-fn dedupe_packages(packages: Vec<RawPackage>) -> Vec<RawPackage> {
+/// Keyed on exact `(name, version)`. The first occurrence keeps its position,
+/// PURL, and source target, with missing metadata filled from later records.
+/// License policy checks every distinct declaration from the merged records.
+pub(crate) fn dedupe_packages(packages: Vec<RawPackage>) -> Vec<RawPackage> {
     let mut out: Vec<RawPackage> = Vec::with_capacity(packages.len());
-    let mut index: std::collections::HashMap<(String, Option<String>), usize> =
-        std::collections::HashMap::with_capacity(packages.len());
-    for pkg in packages {
+    let mut index: HashMap<(String, Option<String>), usize> =
+        HashMap::with_capacity(packages.len());
+    let mut licenses: HashMap<usize, Vec<String>> = HashMap::new();
+    for mut pkg in packages {
+        pkg.license = pkg.license.filter(|license| !license.trim().is_empty());
         let key = (pkg.name.clone(), pkg.version.clone());
-        let existing = index.get(&key).map(|i| &mut out[*i]);
-        match existing {
-            Some(prev) => {
-                // Fill gaps rather than replace wholesale, so a pair of
-                // partial records merges into the most complete one.
+        match index.get(&key).copied() {
+            Some(i) => {
+                let prev = &mut out[i];
                 if prev.purl.is_none() {
                     prev.purl = pkg.purl;
                 }
                 if prev.license.is_none() {
                     prev.license = pkg.license;
+                } else if let Some(license) = pkg.license {
+                    if prev.license.as_deref() != Some(license.as_str()) {
+                        licenses.entry(i).or_default().push(license);
+                    }
                 }
                 if prev.source_target.is_none() {
                     prev.source_target = pkg.source_target;
@@ -7301,6 +7306,17 @@ fn dedupe_packages(packages: Vec<RawPackage>) -> Vec<RawPackage> {
                 out.push(pkg);
             }
         }
+    }
+    for (i, additional) in licenses {
+        use crate::services::spdx_licenses::{join_license_declarations, license_declarations};
+
+        let package = &mut out[i];
+        let declarations = package
+            .license
+            .iter()
+            .chain(&additional)
+            .flat_map(|license| license_declarations(license));
+        package.license = join_license_declarations(declarations);
     }
     out
 }
@@ -28427,12 +28443,8 @@ tonic-build = "0.12"
         assert!(retained[0].package_version.is_none());
     }
 
-    /// `dedupe_packages` was reimplemented from a per-package linear scan to
-    /// an index when the CVE scanner started reporting its full component
-    /// catalogue (the quadratic form ran inline on the proxy download path).
-    /// The observable contract must be identical: `(name, version)` identity,
-    /// FIRST occurrence keeps its position, later duplicates only fill fields
-    /// the first left empty — they never overwrite.
+    /// Keep the first position for an exact package identity, fill missing
+    /// metadata, and retain every license declaration.
     #[test]
     fn test_dedupe_packages_merges_partial_records_without_reordering() {
         let p = |name: &str,
@@ -28450,13 +28462,12 @@ tonic-build = "0.12"
         let deduped = dedupe_packages(vec![
             p("zlib", Some("1.3"), None, Some("Zlib"), None),
             p("acme", Some("1.0"), Some("pkg:pypi/acme@1.0"), None, None),
-            // Duplicate of `zlib`: fills purl and source_target, and must NOT
-            // overwrite the license the first record already carried.
+            // Duplicate of `zlib`: fills metadata and adds license evidence.
             p(
                 "zlib",
                 Some("1.3"),
                 Some("pkg:apk/zlib@1.3"),
-                Some("OVERWRITE-ME"),
+                Some("MIT"),
                 Some("apk"),
             ),
             // Same name, different version: a distinct component.
@@ -28483,11 +28494,61 @@ tonic-build = "0.12"
         assert_eq!(deduped[0].purl.as_deref(), Some("pkg:apk/zlib@1.3"));
         assert_eq!(deduped[0].source_target.as_deref(), Some("apk"));
         assert_eq!(
-            deduped[0].license.as_deref(),
-            Some("Zlib"),
-            "a later duplicate fills gaps, it never overwrites"
+            crate::services::spdx_licenses::license_declarations(
+                deduped[0].license.as_deref().unwrap()
+            ),
+            ["Zlib", "MIT"]
         );
         assert!(dedupe_packages(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn test_dedupe_packages_retains_denied_license_in_both_orders() {
+        use crate::services::spdx_licenses::{
+            is_compound_spdx_expression, license_declarations, license_standing, LicenseStanding,
+        };
+
+        let package = |license: &str| RawPackage {
+            name: "example".into(),
+            version: Some("1.0".into()),
+            purl: None,
+            license: Some(license.into()),
+            source_target: None,
+        };
+        let allowed = ["MIT".to_owned()];
+        let denied = ["GPL-3.0-only".to_owned()];
+        for accepted in ["MIT", "MIT OR Apache-2.0"] {
+            for [first, second] in [[accepted, "GPL-3.0-only"], ["GPL-3.0-only", accepted]] {
+                let deduped = dedupe_packages(vec![
+                    package(first),
+                    package(second),
+                    package(second),
+                    package(first),
+                ]);
+                assert_eq!(deduped.len(), 1);
+                let license = deduped[0].license.as_deref().unwrap();
+                assert_eq!(license_declarations(license), [first, second]);
+                assert!(is_compound_spdx_expression(license));
+                assert_eq!(
+                    license_standing(license, &denied, &allowed),
+                    LicenseStanding::Denied
+                );
+            }
+        }
+
+        let declared_expression = "(MIT) AND (ISC)";
+        let first = dedupe_packages(vec![package(declared_expression), package("Zlib")]);
+        let deduped =
+            dedupe_packages([first, vec![package("Zlib"), package("BSD-3-Clause")]].concat());
+        let license = deduped[0].license.as_deref().unwrap();
+        assert_eq!(
+            license_declarations(license),
+            [declared_expression, "Zlib", "BSD-3-Clause"]
+        );
+        assert_eq!(
+            license_standing(license, &[declared_expression.into()], &[]),
+            LicenseStanding::Denied
+        );
     }
 
     #[test]
@@ -34095,6 +34156,73 @@ tonic-build = "0.12"
             Some("Apache-2.0"),
             "canonical-case promotion must happen at conversion time"
         );
+    }
+
+    /// #6783: exercise the scanner conversion and the cross-scanner
+    /// de-duplication, rather than passing unwrapped SPDX directly to policy.
+    #[test]
+    fn trivy_inventory_denies_original_operands_without_allowing_choices_6783() {
+        use crate::services::spdx_licenses::{
+            has_unknown_license, license_standing, LicenseStanding,
+        };
+        use serde_json::json;
+
+        let package = |raw: &str| {
+            let report = serde_json::from_value(json!({"Results":[{
+                "Target":"package-lock.json",
+                "Packages":[{"Name":"lib","Version":"1","Licenses":[raw]}]
+            }]}))
+            .unwrap();
+            convert_trivy_packages(&report).pop().unwrap()
+        };
+        let denied = ["GPL-3.0-only".to_owned()];
+        let allowed = ["MIT".to_owned()];
+        for original in [
+            "MIT OR GPL-3.0-only",
+            "(MIT AND ISC) OR GPL-3.0-only",
+            "MIT/GPL-3.0-only",
+            "GPL-3.0-only or MIT",
+            "MIT OR GPL-3.0-only+",
+        ] {
+            let pkg = package(original);
+            let value = pkg.license.as_deref().unwrap();
+            assert!(value.starts_with("LicenseRef-") && !value.contains(' '));
+            assert_eq!(
+                license_standing(value, &denied, &[]),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(value, &[original.to_owned()], &[]),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(value, &[], &allowed),
+                LicenseStanding::Unlisted
+            );
+            let merged = dedupe_packages(vec![package("MIT"), pkg]);
+            let value = merged[0].license.as_deref().unwrap();
+            assert_eq!(
+                license_standing(value, &denied, &allowed),
+                LicenseStanding::Denied
+            );
+            assert!(!has_unknown_license(value));
+        }
+        // A genuine license reference and an identifier that only shares
+        // a prefix with a denied operand are not that operand.
+        for term in ["LicenseRef-GPL-3.0-only", "MIT OR GPL-3.0-onlyish"] {
+            let pkg = package(term);
+            assert_eq!(
+                license_standing(pkg.license.as_deref().unwrap(), &denied, &[]),
+                LicenseStanding::Accepted
+            );
+        }
+        for term in ["NOASSERTION", "unknown", "NONE"] {
+            let merged = dedupe_packages(vec![package(term), package("MIT")]);
+            assert!(has_unknown_license(merged[0].license.as_deref().unwrap()));
+        }
+        let huge = package(&"a".repeat(10_000));
+        let capped = huge.license.as_deref().unwrap();
+        assert!(capped.len() < 100 && has_unknown_license(capped));
     }
 
     /// #6379: a Trivy license list that joins a conjunctive compound

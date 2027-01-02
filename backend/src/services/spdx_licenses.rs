@@ -355,6 +355,78 @@ pub fn sanitize_license_term(term: &str) -> Option<String> {
     Some(format!("LicenseRef-{}", truncated))
 }
 
+/// A Trivy expression containing a choice, or free text, must stay a
+/// single opaque LicenseRef for allowlists (#1152). The readable part of
+/// that reference replaces punctuation with hyphens and loses operand
+/// boundaries. Retain the original bytes for deny rules without exposing
+/// an OR expression to consumers of the exported SPDX string. Hex uses
+/// only SPDX idstring characters. Never encode an unbounded input.
+const TRIVY_EVIDENCE: &str = ".ak1.";
+const TRIVY_TRUNCATED: &str = ".ak1.incomplete";
+
+pub(crate) fn retain_trivy_evidence(raw: &str, mut sanitized: String) -> String {
+    if !sanitized.starts_with("LicenseRef-") || sanitized.contains(' ') {
+        return sanitized;
+    }
+    let raw = raw.trim();
+    if raw.len() > LICENSE_TERM_INPUT_CAP {
+        sanitized.push_str(TRIVY_TRUNCATED);
+    } else if EMBEDDED_OPERATOR.is_match(raw)
+        || license_words(raw).any(|word| is_valid_spdx_identifier(word.trim_end_matches('+')))
+    {
+        // Keep ordinary opaque names and original LicenseRefs byte-for-byte.
+        // Only tag text that masks an expression or a recognizable license.
+        sanitized.push_str(TRIVY_EVIDENCE);
+        sanitized.push_str(&hex::encode(raw));
+    }
+    sanitized
+}
+
+/// Check the projection too, so a look-alike literal LicenseRef cannot
+/// masquerade as an unrelated observation. Never evaluate nested markers.
+fn trivy_evidence(term: &str) -> Option<(&str, String)> {
+    let (wrapped, encoded) = term.rsplit_once(TRIVY_EVIDENCE)?;
+    if !wrapped.starts_with("LicenseRef-") || encoded.len() > 2 * LICENSE_TERM_INPUT_CAP {
+        return None;
+    }
+    let raw = String::from_utf8(hex::decode(encoded).ok()?).ok()?;
+    (sanitize_license_term(&raw).as_deref() == Some(wrapped)).then_some((wrapped, raw))
+}
+
+/// Missing or incomplete license evidence, including a scanner placeholder
+/// beside a real license in a list or merged observation. This is separate
+/// from allowlist membership: a policy can deny unknowns with no allowlist.
+pub fn has_unknown_license(license: &str) -> bool {
+    fn unknown(term: &str) -> bool {
+        [
+            "",
+            "unknown",
+            "none",
+            "noassertion",
+            "LicenseRef-unknown",
+            "LicenseRef-none",
+            "LicenseRef-noassertion",
+        ]
+        .iter()
+        .any(|marker| term.eq_ignore_ascii_case(marker))
+    }
+    license_declarations(license).iter().any(|value| {
+        let term = value.trim();
+        unknown(term)
+            || term
+                .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                .filter(|s| !s.is_empty())
+                .any(|token| {
+                    unknown(token)
+                        || (token.starts_with("LicenseRef-")
+                            && (token.ends_with(TRIVY_TRUNCATED)
+                                || trivy_evidence(token).is_some_and(|(wrapped, raw)| {
+                                    unknown(wrapped) || license_words(&raw).any(unknown)
+                                })))
+                })
+    })
+}
+
 /// Deepest parenthesis nesting [`is_compound_spdx_expression`] accepts.
 /// Real expressions nest two or three levels; the bound keeps a hostile
 /// `((((...` license field from driving the recursive-descent parser into
@@ -688,6 +760,103 @@ fn canonical_operand(term: &str) -> String {
     sanitize_license_term(term).unwrap_or_else(|| "LicenseRef-NOASSERTION".to_string())
 }
 
+// The line breaks mark a conjunction assembled from separate observations.
+// The expression still uses ordinary SPDX syntax when its operands do.
+const JOINED_LICENSE_START: &str = "(\n";
+const JOINED_LICENSE_END: &str = "\n)";
+const NON_SPDX_LICENSE_LIST: &str = "License declarations: ";
+
+/// Recover the individual declarations in merged inventory, or the original
+/// license field when it carries one declaration.
+pub(crate) fn license_declarations(license: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    let license = license.trim();
+    if let Some(terms) = license
+        .strip_prefix(JOINED_LICENSE_START)
+        .and_then(|body| body.strip_suffix(JOINED_LICENSE_END))
+        .and_then(parenthesized_declarations)
+    {
+        return terms.into_iter().map(std::borrow::Cow::Borrowed).collect();
+    }
+    if let Some(terms) = license
+        .strip_prefix(NON_SPDX_LICENSE_LIST)
+        .and_then(|list| serde_json::from_str::<Vec<String>>(list).ok())
+        .filter(|terms| !terms.is_empty())
+    {
+        return terms.into_iter().map(std::borrow::Cow::Owned).collect();
+    }
+    vec![std::borrow::Cow::Borrowed(license)]
+}
+
+/// Join independent observations as a conjunction, keeping the boundaries
+/// of each observation for exact policy rules and SPDX choices. Unbalanced
+/// source text uses a lossless array so it cannot change the grouping of a
+/// neighboring declaration.
+pub(crate) fn join_license_declarations<'a>(
+    terms: impl IntoIterator<Item = std::borrow::Cow<'a, str>>,
+) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let terms: Vec<_> = terms
+        .into_iter()
+        .filter(|term| !term.is_empty() && seen.insert(term.clone()))
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+    if terms.len() == 1
+        && !terms[0].starts_with(JOINED_LICENSE_START)
+        && !terms[0].starts_with(NON_SPDX_LICENSE_LIST)
+    {
+        return terms.into_iter().next().map(std::borrow::Cow::into_owned);
+    }
+    if terms.iter().any(|term| !balanced_license_parentheses(term)) {
+        let list = serde_json::to_string(&terms).expect("serializing license text");
+        return Some(format!("{NON_SPDX_LICENSE_LIST}{list}"));
+    }
+    Some(format!(
+        "{JOINED_LICENSE_START}({}){JOINED_LICENSE_END}",
+        terms.join(") AND (")
+    ))
+}
+
+fn balanced_license_parentheses(license: &str) -> bool {
+    let mut depth = 0usize;
+    for byte in license.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return false,
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn parenthesized_declarations(mut license: &str) -> Option<Vec<&str>> {
+    let mut terms = Vec::new();
+    loop {
+        let body = license.strip_prefix('(')?;
+        let mut depth = 0usize;
+        let end = body.bytes().position(|byte| match byte {
+            b'(' => {
+                depth += 1;
+                false
+            }
+            b')' if depth == 0 => true,
+            b')' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        })?;
+        terms.push(&body[..end]);
+        let rest = &body[end + 1..];
+        if rest.is_empty() {
+            return Some(terms);
+        }
+        license = rest.strip_prefix(" AND ")?;
+    }
+}
+
 /// Where a package's declared license stands against a policy's lists.
 /// Ordered worst first, so `AND` is a minimum and `OR`, short of a denial, a
 /// maximum.
@@ -716,6 +885,12 @@ fn term_standing(term: &str, denied: &[String], allowed: &[String]) -> LicenseSt
     // and embedded LicenseRefs as well as the fully qualified reference.
     if denied_term(denied, term)
         || (is_spdx_license_reference(term) && names_a_denied_license(term, denied))
+        || (!denied.is_empty()
+            && trivy_evidence(term).is_some_and(|(wrapped, raw)| {
+                denied_term(denied, wrapped)
+                    || denied_term(denied, &raw)
+                    || names_a_denied_license(&raw, denied)
+            }))
     {
         LicenseStanding::Denied
     } else if !allowed.is_empty() && !listed(allowed, term) {
@@ -752,6 +927,25 @@ pub fn license_standing(license: &str, denied: &[String], allowed: &[String]) ->
     if listed(allowed, license) {
         return LicenseStanding::Accepted;
     }
+    license_declarations(license)
+        .iter()
+        .map(|term| single_license_standing(term, denied, allowed))
+        .min()
+        .unwrap_or(LicenseStanding::Unlisted)
+}
+
+fn single_license_standing(
+    license: &str,
+    denied: &[String],
+    allowed: &[String],
+) -> LicenseStanding {
+    let license = license.trim();
+    if listed(denied, license) {
+        return LicenseStanding::Denied;
+    }
+    if listed(allowed, license) {
+        return LicenseStanding::Accepted;
+    }
     let tokens = if is_compound_spdx_expression(license) {
         tokenize_spdx_expression(license)
     } else {
@@ -781,6 +975,10 @@ fn names_a_denied_license(license: &str, denied: &[String]) -> bool {
     if denied.is_empty() {
         return false;
     }
+    license_words(license).any(|piece| denied_term(denied, piece))
+}
+
+fn license_words(license: &str) -> impl Iterator<Item = &str> {
     license
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+')))
         .map(|piece| {
@@ -793,7 +991,6 @@ fn names_a_denied_license(license: &str, denied: &[String]) -> bool {
             }
         })
         .filter(|piece| !piece.is_empty())
-        .any(|piece| denied_term(denied, piece))
 }
 
 /// Evaluates a token stream [`is_compound_spdx_expression`] already accepted,
@@ -868,6 +1065,65 @@ impl<'t> StandingEvaluator<'_, 't> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trivy_inventory_distinguishes_lossy_collisions_and_unknowns_6783() {
+        let term = |text| retain_trivy_evidence(text, sanitize_license_term(text).unwrap());
+        let choice = term("MIT OR GPL-3.0-only");
+        let opaque = term("MIT-OR-GPL-3.0-only");
+        assert_ne!(choice, opaque);
+        assert_eq!(opaque, "LicenseRef-MIT-OR-GPL-3.0-only");
+        assert_eq!(term("Custom Commercial"), "LicenseRef-Custom-Commercial");
+        assert_eq!(term("NOASSERTION"), "LicenseRef-NOASSERTION");
+        assert!(has_unknown_license(&term("MIT OR NOASSERTION")));
+        let deny = ["GPL-3.0-only".to_owned()];
+        assert_eq!(
+            license_standing(&format!("ISC AND {choice}"), &deny, &[]),
+            LicenseStanding::Denied
+        );
+        assert_eq!(
+            license_standing(&opaque, &deny, &[]),
+            LicenseStanding::Accepted
+        );
+        assert_eq!(
+            license_standing(&choice, &["LicenseRef-MIT-OR-GPL-3.0-only".into()], &[]),
+            LicenseStanding::Denied
+        );
+        for unknown in [
+            "",
+            "UNKNOWN",
+            "none",
+            "NOASSERTION",
+            "LicenseRef-noassertion",
+            "MIT AND LicenseRef-NONE",
+        ] {
+            assert!(has_unknown_license(unknown), "{unknown}");
+        }
+        assert!(!has_unknown_license("LicenseRef-UnknownVendor"));
+        assert!(trivy_evidence("LicenseRef-Test.ak1.00").is_none());
+        assert!(trivy_evidence("LicenseRef-Test.ak1.bad").is_none());
+    }
+
+    #[test]
+    fn merged_license_declarations_preserve_opaque_text_and_exact_rules() {
+        use std::borrow::Cow;
+
+        let opaque = "Commercial License (unbalanced";
+        let joined = join_license_declarations([Cow::Borrowed("MIT"), Cow::Borrowed(opaque)])
+            .expect("two license declarations");
+        assert_eq!(license_declarations(&joined), ["MIT", opaque]);
+        assert_eq!(
+            license_standing(&joined, &[opaque.into()], &[]),
+            LicenseStanding::Denied
+        );
+
+        let source = join_license_declarations([Cow::Borrowed(joined.as_str())]).unwrap();
+        assert_eq!(license_declarations(&source), [joined.as_str()]);
+        assert_eq!(
+            license_standing(&source, &[joined], &[]),
+            LicenseStanding::Denied
+        );
+    }
 
     /// #6379: only a compound expression without `OR`, within the input
     /// cap, is kept; whitespace is normalised.

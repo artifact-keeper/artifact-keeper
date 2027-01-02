@@ -34,7 +34,7 @@ use crate::models::security::{RawFinding, RawPackage, Severity, VulnDbProvenance
 use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
-    cached_cli_version, capture_cli_version, fail_scan, format_grype_version,
+    cached_cli_version, capture_cli_version, dedupe_packages, fail_scan, format_grype_version,
     is_oci_image_artifact, is_oci_manifest, join_oci_image_ref, own_scan_digest,
     parse_grype_db_status, parse_oci_manifest_path, resolve_scan_reference, target_is_oci_manifest,
     validate_trivy_purl, CatalogedComponent, ScanOutput, ScanReferenceResolution, ScanTarget,
@@ -413,52 +413,24 @@ struct GrypeRun {
 const CYCLONEDX_PACKAGE_TYPES: &[&str] =
     &["library", "application", "operating-system", "framework"];
 
-/// Syft can put a compound declaration in a license name alongside an id
-/// (#6458). Keep the previously visible first value verbatim: canonicalizing
-/// it could hide a denied operand such as PSF-2.0 behind a LicenseRef.
+/// Syft can put an SPDX declaration in an expression, an id, or a license
+/// name. Keep each distinct observation verbatim for exact policy rules.
 fn cyclonedx_license(component: &serde_json::Value) -> Option<String> {
-    use crate::services::spdx_licenses::{
-        conjunctive_spdx_expression, is_spdx_license_reference, is_valid_spdx_identifier,
-        sanitize_license_term,
-    };
+    use crate::services::spdx_licenses::join_license_declarations;
 
     let entries = component.get("licenses")?.as_array()?;
-    let mut values = entries.iter().filter_map(|entry| {
-        let text = entry
-            .get("license")
-            .and_then(|l| l.get("id").or_else(|| l.get("name")))
-            .or_else(|| entry.get("expression"))
-            .and_then(|v| v.as_str())?;
-        (!text.trim().is_empty()).then_some(text)
-    });
-    let first = values.next()?;
-    let mut joined = first.to_owned();
-    // Only extend a single operand. A leading expression can have an
-    // exact policy rule that would stop matching if we appended to it.
-    if entries.len() == 1
-        || !(is_valid_spdx_identifier(first) || is_spdx_license_reference(first.trim()))
-    {
-        return Some(joined);
-    }
-
-    let mut seen = std::collections::HashSet::from([first.trim()]);
-    for value in values.map(str::trim) {
-        if !seen.insert(value) {
-            continue;
-        }
-        let term = if is_spdx_license_reference(value) {
-            Some(value.to_owned())
-        } else if is_valid_spdx_identifier(value) {
-            sanitize_license_term(value)
-        } else {
-            conjunctive_spdx_expression(value)
-        };
-        if let Some(term) = term {
-            joined.push_str(" AND ");
-            joined.push_str(&term);
-        }
-    }
-    Some(joined)
+    let terms = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("license")
+                .and_then(|license| license.get("id").or_else(|| license.get("name")))
+                .or_else(|| entry.get("expression"))
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+        })
+        .map(std::borrow::Cow::Borrowed);
+    join_license_declarations(terms)
 }
 
 /// Syft records the ecosystem it catalogued a component from as a property;
@@ -502,8 +474,6 @@ fn cyclonedx_package_type(component: &serde_json::Value) -> Option<String> {
 pub(crate) fn parse_cyclonedx_packages(bom: &[u8]) -> Option<Vec<RawPackage>> {
     let v: serde_json::Value = serde_json::from_slice(bom).ok()?;
     let components = v.get("components")?.as_array()?;
-    let mut seen: std::collections::HashSet<(String, Option<String>)> =
-        std::collections::HashSet::new();
     let mut packages = Vec::new();
     for c in components {
         let component_type = c.get("type").and_then(|t| t.as_str()).unwrap_or_default();
@@ -522,9 +492,6 @@ pub(crate) fn parse_cyclonedx_packages(bom: &[u8]) -> Option<Vec<RawPackage>> {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if !seen.insert((name.to_string(), version.clone())) {
-            continue;
-        }
         packages.push(RawPackage {
             name: name.to_string(),
             version,
@@ -537,22 +504,9 @@ pub(crate) fn parse_cyclonedx_packages(bom: &[u8]) -> Option<Vec<RawPackage>> {
             source_target: cyclonedx_package_type(c),
         });
     }
-    Some(packages)
+    Some(dedupe_packages(packages))
 }
 
-/// Fold the catalogued inventory together with the match-derived rows.
-///
-/// The match-derived row WINS on a `(name, version)` collision. Every row
-/// today's code produces therefore survives byte-for-byte, and the catalogue
-/// only ever adds components — so this cannot regress an existing SBOM, only
-/// complete it. (Empirically the matched set is a subset of the catalogue, but
-/// relying on that would make an SBOM lose a vulnerable component the day it
-/// stops being true.)
-///
-/// `catalog: None` means the BOM was missing or unparseable; the inventory
-/// then degrades to exactly today's match-derived list rather than failing the
-/// scan. A scan that blocks correctly with a thin inventory is fine; a scan
-/// that fails because SBOM generation broke is not.
 /// Upper bound on the inventory rows one scan may emit.
 ///
 /// Before this change `packages` was the CVE-matched set, implicitly bounded
@@ -580,14 +534,10 @@ const _: () = {
 
 /// Fold the catalogued inventory together with the match-derived rows.
 ///
-/// The match-derived row WINS on a `(name, version)` collision. Every row
-/// today's code produces therefore survives byte-for-byte, and the catalogue
-/// only ever adds components — so this cannot regress an existing SBOM, only
-/// complete it. (Empirically the matched set is a subset of the catalogue, but
-/// relying on that would make an SBOM lose a vulnerable component the day it
-/// stops being true.) For the same reason the cap is applied to the CATALOGUE
-/// contribution only: a matched row is a component with a known CVE and must
-/// never be dropped from the inventory to make room.
+/// Match-derived rows come first. Catalog rows contribute missing metadata,
+/// additional license declarations, and components absent from the matches.
+/// The inventory cap applies to new catalog identities. Matched identities
+/// and license evidence for retained components survive the cap.
 ///
 /// `catalog: None` means the BOM was missing or unparseable; the inventory
 /// then degrades to exactly today's match-derived list rather than failing the
@@ -611,11 +561,13 @@ fn merge_inventory(
     let mut packages = matched;
     let mut truncated = false;
     for p in catalog {
-        if packages.len() >= SCAN_INVENTORY_CAP {
+        let key = (p.name.clone(), p.version.clone());
+        if seen.contains(&key) {
+            packages.push(p);
+        } else if seen.len() >= SCAN_INVENTORY_CAP {
             truncated = true;
-            break;
-        }
-        if seen.insert((p.name.clone(), p.version.clone())) {
+        } else {
+            seen.insert(key);
             packages.push(p);
         }
     }
@@ -626,7 +578,7 @@ fn merge_inventory(
             SCAN_INVENTORY_CAP
         );
     }
-    (packages, truncated)
+    (dedupe_packages(packages), truncated)
 }
 
 /// `Partial` when the inventory was capped, so the SBOM says so instead of
@@ -2027,8 +1979,6 @@ impl GrypeScanner {
     /// expected output for clean artifacts and preserves the pre-#1273
     /// behaviour of [`ScanOutput::findings_only`] for that case.
     fn convert_packages(report: &GrypeReport) -> Vec<RawPackage> {
-        let mut seen: std::collections::HashSet<(String, Option<String>)> =
-            std::collections::HashSet::new();
         let mut packages = Vec::new();
         for m in &report.matches {
             if m.artifact.name.is_empty() {
@@ -2039,10 +1989,6 @@ impl GrypeScanner {
             } else {
                 Some(m.artifact.version.clone())
             };
-            let key = (m.artifact.name.clone(), version_opt.clone());
-            if !seen.insert(key) {
-                continue;
-            }
             let purl = grype_artifact_purl(&m.artifact);
             let license = grype_artifact_license(&m.artifact);
             packages.push(RawPackage {
@@ -2057,7 +2003,7 @@ impl GrypeScanner {
                 source_target: m.artifact.artifact_type.clone(),
             });
         }
-        packages
+        dedupe_packages(packages)
     }
 }
 
@@ -2128,22 +2074,19 @@ fn grype_artifact_purl(artifact: &GrypeArtifact) -> Option<String> {
     validate_trivy_purl(&synthesized)
 }
 
-/// Reduce a Grype `licenses` array to a SPDX-safe joined expression.
-/// Mirrors the Trivy-side [`crate::services::scanner_service::sanitize_trivy_licenses`]
-/// pipeline: each input term passes through the SPDX whitelist so a hostile
-/// metadata field cannot smuggle a non-standard identifier into the SBOM.
+/// Preserve the license declarations from the match report for policy checks.
 fn grype_artifact_license(artifact: &GrypeArtifact) -> Option<String> {
     let licenses = artifact.licenses.as_ref()?;
-    let terms: Vec<String> = licenses
+    let terms = licenses
         .iter()
         .filter_map(|l| {
             l.spdx_expression
                 .as_deref()
                 .or(l.value.as_deref())
-                .map(str::to_string)
+                .map(str::trim)
         })
-        .collect();
-    crate::services::scanner_service::sanitize_trivy_licenses(&terms)
+        .map(std::borrow::Cow::Borrowed);
+    crate::services::spdx_licenses::join_license_declarations(terms)
 }
 
 /// Map a Grype `artifact.type` token to its PURL `type` segment.
@@ -2728,11 +2671,35 @@ mod tests {
         assert_eq!(packages[5].version, None);
     }
 
+    #[test]
+    fn test_parse_cyclonedx_packages_retains_conflicting_duplicate_licenses() {
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
+
+        let packages = parse_cyclonedx_packages(
+            br#"{"components":[
+                {"type":"library","name":"example","version":"1","licenses":[{"license":{"id":"MIT"}}]},
+                {"type":"library","name":"example","version":"1","licenses":[{"license":{"id":"GPL-3.0-only"}}]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(packages.len(), 1);
+        let license = packages[0].license.as_deref().unwrap();
+        assert_eq!(license_declarations(license), ["MIT", "GPL-3.0-only"]);
+        assert_eq!(
+            license_standing(license, &["GPL-3.0-only".into()], &[]),
+            LicenseStanding::Denied
+        );
+    }
+
     // #6458: Grype 0.121.3 emits the simple id first and the compound
     // declaration as a name. A clean package has no matches[].artifact.
     #[test]
     fn grype_inventory_keeps_conjunctive_licenses_6458() {
-        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
 
         let catalog = parse_cyclonedx_packages(
             br#"{"components":[{
@@ -2745,15 +2712,49 @@ mod tests {
         assert!(!truncated);
         assert_eq!(packages.len(), 1);
         let license = packages[0].license.as_deref().unwrap();
-        assert_eq!(license, "ISC AND MIT AND LicenseRef-PSF-2.0");
+        assert_eq!(license_declarations(license), ["ISC", "MIT AND PSF-2.0"]);
         assert_eq!(
-            license_standing(license, &["MIT".into()], &[]),
+            license_standing(license, &["PSF-2.0".into()], &[]),
             LicenseStanding::Denied
         );
     }
 
     #[test]
+    fn grype_inventory_fuller_list_survives_cross_scanner_merge_6458() {
+        use crate::services::declared_dependencies::merge_dependencies;
+        use crate::services::sbom_service::DependencyInfo;
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let full = cyclonedx_license(&json!({"licenses":[
+            {"license":{"id":"ISC"}},{"license":{"name":"MIT AND PSF-2.0"}}
+        ]}))
+        .unwrap();
+        let package = |license: &str| DependencyInfo {
+            name: "dtf/joined".into(),
+            version: Some("1.0.0".into()),
+            purl: Some("pkg:composer/dtf/joined@1.0.0".into()),
+            cpe: None,
+            license: Some(license.into()),
+            sha256: None,
+        };
+        for (first, second) in [("ISC", full.as_str()), (full.as_str(), "ISC")] {
+            let merged = merge_dependencies(vec![package(first), package(second)], vec![]);
+            assert_eq!(merged.len(), 1);
+            let license = merged[0].license.as_deref().unwrap();
+            assert_eq!(license, full);
+            for denied in ["ISC", "MIT", "PSF-2.0"] {
+                assert_eq!(
+                    license_standing(license, &[denied.into()], &[]),
+                    LicenseStanding::Denied
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cyclonedx_license_lists_6458() {
+        use crate::services::spdx_licenses::license_declarations;
         use serde_json::json;
 
         let isc = json!({"license":{"id":"ISC"}});
@@ -2763,35 +2764,32 @@ mod tests {
         let choice = json!({"expression":"MIT OR Apache-2.0"});
         let free = json!({"license":{"name":"Public Domain"}});
         for (licenses, expected) in [
-            (json!([compound, isc]), "MIT AND PSF-2.0"),
-            (json!([mit, isc]), "MIT AND ISC"),
+            (json!([compound, isc]), vec!["MIT AND PSF-2.0", "ISC"]),
+            (json!([mit, isc]), vec!["MIT", "ISC"]),
             (
                 json!([mit, exception]),
-                "MIT AND Apache-2.0 WITH LLVM-exception",
+                vec!["MIT", "Apache-2.0 WITH LLVM-exception"],
             ),
-            (json!([mit, mit]), "MIT"),
-            (json!([mit, isc, mit]), "MIT AND ISC"),
-            (json!([isc, choice]), "ISC"),
+            (json!([mit, mit]), vec!["MIT"]),
+            (json!([mit, isc, mit]), vec!["MIT", "ISC"]),
+            (json!([isc, choice]), vec!["ISC", "MIT OR Apache-2.0"]),
             (
                 json!([isc, {"license":{"name":"LicenseRef-Custom"}}]),
-                "ISC AND LicenseRef-Custom",
+                vec!["ISC", "LicenseRef-Custom"],
             ),
             (
                 json!([null, compound, {"license":{"id":""}}]),
-                "MIT AND PSF-2.0",
+                vec!["MIT AND PSF-2.0"],
             ),
             (
                 json!([isc, {"license":{"name":"DocumentRef-a:LicenseRef-X"}}]),
-                "ISC AND DocumentRef-a:LicenseRef-X",
+                vec!["ISC", "DocumentRef-a:LicenseRef-X"],
             ),
-            (json!([choice, isc]), "MIT OR Apache-2.0"),
-            (json!([free, isc]), "Public Domain"),
+            (json!([choice, isc]), vec!["MIT OR Apache-2.0", "ISC"]),
+            (json!([free, isc]), vec!["Public Domain", "ISC"]),
         ] {
-            assert_eq!(
-                cyclonedx_license(&json!({"licenses": licenses})).as_deref(),
-                Some(expected),
-                "{licenses}"
-            );
+            let joined = cyclonedx_license(&json!({"licenses": licenses})).unwrap();
+            assert_eq!(license_declarations(&joined), expected, "{licenses}");
         }
         assert_eq!(cyclonedx_license(&json!({})), None);
         assert_eq!(cyclonedx_license(&json!({"licenses":[null, {}]})), None);
@@ -2799,12 +2797,14 @@ mod tests {
 
     #[test]
     fn cyclonedx_preserves_visible_operands_and_policy_precedence_6458() {
-        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
         use serde_json::json;
 
-        // Grype can emit two names when the first expression contains
-        // an unknown identifier. Extending it would bypass an exact deny.
+        // A later observation preserves the earlier expression's exact rule.
         for first in [
+            "(MIT) AND (ISC)",
             "MIT AND CustomLicense",
             "Apache-2.0 WITH Custom-exception",
             "MIT AND PSF-2.0",
@@ -2820,10 +2820,10 @@ mod tests {
                 LicenseStanding::Denied
             );
             assert_eq!(
-                license_standing(&visible, &[], &exact),
+                license_standing(&visible, &[], &[first.into(), "Zlib".into(), "ISC".into()]),
                 LicenseStanding::Accepted
             );
-            assert_eq!(visible, first);
+            assert_eq!(license_declarations(&visible), [first, "Zlib AND ISC"]);
         }
 
         for first in ["MIT", "LicenseRef-Custom"] {
@@ -2831,7 +2831,7 @@ mod tests {
                 {"license":{"name":first}}, {"license":{"id":"ISC"}}
             ]});
             let joined = cyclonedx_license(&component).unwrap();
-            assert_eq!(joined, format!("{first} AND ISC"));
+            assert_eq!(license_declarations(&joined), [first, "ISC"]);
             let deny = [first.to_owned()];
             for value in [first, joined.as_str()] {
                 assert_eq!(license_standing(value, &deny, &[]), LicenseStanding::Denied);
@@ -2856,7 +2856,9 @@ mod tests {
 
     #[test]
     fn cyclonedx_join_preserves_normalized_reference_denials() {
-        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
         use serde_json::json;
 
         let denied = ["LicenseRef-Custom".to_owned()];
@@ -2869,7 +2871,7 @@ mod tests {
                 {"license":{"name":first}}, {"license":{"id":"MIT"}}
             ]});
             let joined = cyclonedx_license(&component).unwrap();
-            assert_eq!(joined, format!("{first} AND MIT"));
+            assert_eq!(license_declarations(&joined), [first, "MIT"]);
             for value in [first, joined.as_str()] {
                 assert_eq!(
                     license_standing(value, &denied, &[]),
@@ -2886,7 +2888,9 @@ mod tests {
 
     #[test]
     fn cyclonedx_join_preserves_document_reference_denials() {
-        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
         use serde_json::json;
 
         let reference = "DocumentRef-a:LicenseRef-X";
@@ -2894,7 +2898,7 @@ mod tests {
             {"license":{"name":reference}}, {"license":{"id":"MIT"}}
         ]});
         let joined = cyclonedx_license(&component).unwrap();
-        assert_eq!(joined, "DocumentRef-a:LicenseRef-X AND MIT");
+        assert_eq!(license_declarations(&joined), [reference, "MIT"]);
         for denied in [reference, "LicenseRef-X"] {
             let rule = [denied.to_owned()];
             for value in [reference, joined.as_str()] {
@@ -2908,8 +2912,10 @@ mod tests {
     }
 
     #[test]
-    fn cyclonedx_unsupported_entries_do_not_discard_known_terms_6458() {
-        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+    fn cyclonedx_free_form_entries_do_not_discard_known_terms_6458() {
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
         use serde_json::json;
 
         let isc = json!({"license":{"id":"ISC"}});
@@ -2921,7 +2927,10 @@ mod tests {
         ] {
             for licenses in [json!([isc, mit, other]), json!([isc, other, mit])] {
                 let joined = cyclonedx_license(&json!({"licenses": licenses})).unwrap();
-                assert_eq!(joined, "ISC AND MIT", "{licenses}");
+                let declarations = license_declarations(&joined);
+                assert_eq!(declarations.len(), 3, "{licenses}");
+                assert!(declarations.iter().any(|term| term == "ISC"), "{licenses}");
+                assert!(declarations.iter().any(|term| term == "MIT"), "{licenses}");
                 assert_eq!(
                     license_standing(&joined, &["MIT".into()], &[]),
                     LicenseStanding::Denied
@@ -2991,16 +3000,19 @@ mod tests {
         assert!(inventory.iter().any(|p| p.name == "python-dateutil"));
     }
 
-    /// The match-derived row wins a collision, so every row today's code
-    /// produces survives unchanged and the catalogue can only add to it.
+    /// A collision retains license evidence from both sources.
     #[test]
-    fn test_merge_inventory_prefers_the_matched_row_and_adds_the_rest() {
+    fn test_merge_inventory_keeps_matched_and_catalog_licenses() {
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
+
         let matched = vec![
-            pkg("busybox", Some("1.37.0-r31"), Some("from-grype-match")),
+            pkg("busybox", Some("1.37.0-r31"), Some("MIT")),
             pkg("only-matched", Some("1.0"), None),
         ];
         let catalog = vec![
-            pkg("busybox", Some("1.37.0-r31"), Some("from-catalog")),
+            pkg("busybox", Some("1.37.0-r31"), Some("GPL-3.0-only")),
             pkg("only-cataloged", Some("2.0"), None),
             // Same name, DIFFERENT version: a distinct component, not a dup.
             pkg("busybox", Some("1.38.0"), None),
@@ -3011,10 +3023,11 @@ mod tests {
             names,
             vec!["busybox", "only-matched", "only-cataloged", "busybox"]
         );
+        let license = merged[0].license.as_deref().unwrap();
+        assert_eq!(license_declarations(license), ["MIT", "GPL-3.0-only"]);
         assert_eq!(
-            merged[0].license.as_deref(),
-            Some("from-grype-match"),
-            "the matched row must win, so no existing SBOM row changes"
+            license_standing(license, &["GPL-3.0-only".into()], &[]),
+            LicenseStanding::Denied
         );
         assert_eq!(merged[3].version.as_deref(), Some("1.38.0"));
     }
@@ -3027,9 +3040,10 @@ mod tests {
     #[test]
     fn test_merge_inventory_caps_a_hostile_catalog_and_reports_partial() {
         let matched = vec![pkg("log4j-core", Some("2.14.1"), None)];
-        let catalog: Vec<RawPackage> = (0..SCAN_INVENTORY_CAP + 500)
+        let mut catalog: Vec<RawPackage> = (0..SCAN_INVENTORY_CAP + 500)
             .map(|i| pkg(&format!("manufactured-{i}"), Some("1.0"), None))
             .collect();
+        catalog.push(pkg("log4j-core", Some("2.14.1"), Some("Apache-2.0")));
 
         let (merged, truncated) = merge_inventory(Some(catalog), matched);
         assert!(truncated, "an over-cap catalog must report truncation");
@@ -3038,6 +3052,7 @@ mod tests {
             merged[0].name, "log4j-core",
             "a CVE-matched component must never be evicted by the cap"
         );
+        assert_eq!(merged[0].license.as_deref(), Some("Apache-2.0"));
         assert_eq!(
             completeness_for(truncated),
             crate::services::scanner_service::ScanCompleteness::Partial,
@@ -5620,7 +5635,11 @@ mod tests {
     /// (counting as inventory failures in the metrics layer).
     #[test]
     fn test_convert_packages_dedupes_by_name_and_version() {
-        let mk_match = |cve: &str| GrypeMatch {
+        use crate::services::spdx_licenses::{
+            license_declarations, license_standing, LicenseStanding,
+        };
+
+        let mk_match = |cve: &str, license: &str| GrypeMatch {
             vulnerability: GrypeVulnerability {
                 id: cve.to_string(),
                 severity: "High".to_string(),
@@ -5633,15 +5652,18 @@ mod tests {
                 version: "4.17.20".to_string(),
                 artifact_type: Some("npm".to_string()),
                 purl: None,
-                licenses: None,
+                licenses: Some(vec![GrypeLicense {
+                    spdx_expression: Some(license.into()),
+                    value: None,
+                }]),
             },
             related_vulnerabilities: vec![],
         };
         let report = GrypeReport {
             matches: vec![
-                mk_match("CVE-2021-23337"),
-                mk_match("CVE-2020-28500"),
-                mk_match("CVE-2021-23337"), // exact duplicate, also dedup'd
+                mk_match("CVE-2021-23337", "MIT"),
+                mk_match("CVE-2020-28500", "ISC OR GPL-3.0-only"),
+                mk_match("CVE-2021-23337", "MIT"),
             ],
         };
 
@@ -5652,6 +5674,15 @@ mod tests {
             "three matches on (lodash, 4.17.20) must collapse to one inventory row"
         );
         assert_eq!(packages[0].purl.as_deref(), Some("pkg:npm/lodash@4.17.20"));
+        let license = packages[0].license.as_deref().unwrap();
+        assert_eq!(
+            license_declarations(license),
+            ["MIT", "ISC OR GPL-3.0-only"]
+        );
+        assert_eq!(
+            license_standing(license, &["GPL-3.0-only".into()], &[]),
+            LicenseStanding::Denied
+        );
     }
 
     /// Grype v0.50+ emits `artifact.purl` directly. Prefer it over the

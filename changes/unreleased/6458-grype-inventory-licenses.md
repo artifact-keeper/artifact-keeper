@@ -6,4 +6,4 @@ migration: none
 affects: [scanning, composer]
 action_required: false
 ---
-- **Grype inventories retain additional license IDs, references and conjunctive expressions for packages without vulnerability matches** (#6458). The first license keeps its original spelling. When it is a recognized ID or a license reference, later free text and alternatives are skipped without losing other recognized terms. A leading expression or free-text declaration still stands alone. Rescan existing artifacts and regenerate their SBOMs to see the change. Policies can flag newly visible terms.
+- **Scanner inventories retain distinct license declarations for policy checks** (#6458). Grype keeps license lists from both inventory and vulnerability matches, including free text and alternatives. Repeated package records preserve additional declarations. Trivy retains bounded evidence for denied operands in wrapped expressions while keeping those expressions opaque to allowlists. Rescan existing artifacts and regenerate their SBOMs to see the change. Policies can flag newly visible terms.

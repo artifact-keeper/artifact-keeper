@@ -516,7 +516,10 @@ async fn run_correlation_id(
     };
     with_correlation_scope(
         correlation_id_for_scope,
-        crate::api::middleware::request_span::with_request_span(request_span, downstream),
+        crate::api::middleware::request_span::with_request_span(
+            request_span,
+            crate::services::proxy_license::request_scope(downstream),
+        ),
     )
     .await
 }

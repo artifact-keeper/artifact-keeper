@@ -14871,6 +14871,19 @@ async fn gate_oci_proxy_manifest_scan(
     {
         proxy_helpers::ProxyScanServeOutcome::Serve(served) => Ok(served),
         proxy_helpers::ProxyScanServeOutcome::Deny(resp) => {
+            if let Some(violation) = resp
+                .extensions()
+                .get::<crate::services::proxy_license::Violation>()
+            {
+                return Err(oci_error(
+                    StatusCode::FORBIDDEN,
+                    "DENIED",
+                    &format!("license_blocked: {}", violation.reason()),
+                ));
+            }
+            if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+                return Err(oci_scan_config_unreadable());
+            }
             Err(oci_scan_deny_response(resp.status(), &image_ref))
         }
     }

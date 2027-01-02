@@ -130,6 +130,7 @@ pub mod proxy_cache_rekey;
 pub mod proxy_cache_scope;
 pub mod proxy_catalog;
 pub mod proxy_hydration;
+pub(crate) mod proxy_license;
 pub mod proxy_scan_service;
 pub mod proxy_service;
 pub mod pypi_analysis;
