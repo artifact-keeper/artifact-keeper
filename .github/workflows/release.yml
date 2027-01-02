@@ -1410,7 +1410,7 @@ jobs:
           fi
 
       - name: Create Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           # Pin the release to the commit this run tested. The tag already
@@ -1440,7 +1440,7 @@ jobs:
         run: bash scripts/ci/pin-release-branch.sh unpin "$TAG" "$SHA" || true
 
       - name: Notify Windows MSI build
-        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
+        uses: peter-evans/repository-dispatch@3f40440ec41d4ddbb8d5547227de8c83cd0ca85d # v4.0.2
         with:
           token: ${{ secrets.WINDOWS_REPO_PAT }}
           repository: artifact-keeper/artifact-keeper-windows
