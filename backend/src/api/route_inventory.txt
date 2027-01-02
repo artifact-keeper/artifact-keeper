@@ -658,6 +658,8 @@ route GET /api/v1/sbom/:id/components metadata-only
 route POST /api/v1/sbom/:id/convert write
 route GET /api/v1/sbom/by-artifact/:artifact_id metadata-only
 route POST /api/v1/sbom/check-compliance write
+route GET /api/v1/sbom/component-paths metadata-leading-to-bytes
+route POST /api/v1/sbom/component-paths write
 route GET /api/v1/sbom/cve/history/:id metadata-only
 route GET /api/v1/sbom/cve/history/by-artifact/:artifact_id metadata-only
 route GET /api/v1/sbom/cve/history/by-cve/:cve_id metadata-only
