@@ -573,8 +573,9 @@ pub struct UpdateOidcConfigRequest {
     pub map_groups_to_groups: Option<bool>,
     /// IdP group whose members are granted the admin role on login. `Some`
     /// sets `attribute_mapping.admin_group` after the mapping merge/replace
-    /// above is applied; `None` leaves the mapping-derived value alone — so
-    /// `None` together with `attribute_mapping_replace` clears it, which is
+    /// above is applied, and an empty string removes the mapping's value.
+    /// `None` leaves the mapping-derived value alone, so `None` together with
+    /// `attribute_mapping_replace` clears it, which is
     /// how the env bootstrap revokes group-based admin when
     /// `OIDC_ADMIN_GROUP` is unset (#3420).
     pub admin_group: Option<String>,
@@ -614,16 +615,23 @@ pub struct CreateLdapConfigRequest {
 pub struct UpdateLdapConfigRequest {
     pub name: Option<String>,
     pub server_url: Option<String>,
+    /// Omit to leave unchanged; send an empty string to clear. Clearing it
+    /// also removes the stored bind password, unless a new one is sent.
     pub bind_dn: Option<String>,
     pub bind_password: Option<String>,
     pub user_base_dn: Option<String>,
     pub user_filter: Option<String>,
+    /// Omit to leave unchanged; send an empty string to clear.
     pub group_base_dn: Option<String>,
+    /// Omit to leave unchanged; send an empty string to clear.
     pub group_filter: Option<String>,
     pub email_attribute: Option<String>,
     pub display_name_attribute: Option<String>,
     pub username_attribute: Option<String>,
     pub groups_attribute: Option<String>,
+    /// Omit to leave unchanged; send an empty string to clear. Without an
+    /// admin group a login changes nobody's administrator flag, so users who
+    /// were granted it keep it until it is removed from them.
     pub admin_group_dn: Option<String>,
     pub use_starttls: Option<bool>,
     /// See `CreateLdapConfigRequest::insecure_skip_verify` (migration 174,
@@ -670,13 +678,13 @@ pub struct CreateSamlConfigRequest {
 pub struct UpdateSamlConfigRequest {
     pub name: Option<String>,
     /// Set or change the URL-safe alias (#2583). Omitting it preserves the
-    /// current value, matching how `slo_url` and `admin_group` behave; a
-    /// slug therefore cannot be cleared through this endpoint, only
-    /// replaced, so an ACS URL an IdP is already configured with cannot be
-    /// removed by an update that simply forgot to mention it.
+    /// current value. Unlike `slo_url` and `admin_group`, a slug cannot be
+    /// cleared through this endpoint, only replaced (an empty string is a
+    /// 400), because an IdP may be configured with its ACS URL.
     pub slug: Option<String>,
     pub entity_id: Option<String>,
     pub sso_url: Option<String>,
+    /// Omit to leave unchanged; send an empty string to clear.
     pub slo_url: Option<String>,
     pub certificate: Option<String>,
     pub name_id_format: Option<String>,
@@ -685,6 +693,9 @@ pub struct UpdateSamlConfigRequest {
     pub sp_entity_id: Option<String>,
     pub sign_requests: Option<bool>,
     pub require_signed_assertions: Option<bool>,
+    /// Omit to leave unchanged; send an empty string to clear. Without an
+    /// admin group a login changes nobody's administrator flag, so users who
+    /// were granted it keep it until it is removed from them.
     pub admin_group: Option<String>,
     pub is_enabled: Option<bool>,
     pub use_absolute_acs_url: Option<bool>,
@@ -780,6 +791,13 @@ pub fn pkce_challenge_s256(verifier: &str) -> String {
 
     let digest = Sha256::digest(verifier.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// The stored value of a nullable text setting: blank text means "not set" and
+/// is stored as `NULL`. An update passes `requested.or(stored)`, so an omitted
+/// field keeps its value and an empty string clears it.
+pub(crate) fn optional_text(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -944,7 +962,7 @@ impl AuthConfigService {
             ]
         });
         let mut attribute_mapping = req.attribute_mapping.unwrap_or(serde_json::json!({}));
-        if let Some(group) = req.admin_group {
+        if let Some(group) = optional_text(req.admin_group) {
             if let Some(map) = attribute_mapping.as_object_mut() {
                 map.insert("admin_group".to_string(), serde_json::Value::String(group));
             }
@@ -1029,9 +1047,16 @@ impl AuthConfigService {
         if let (Some(map), Some(marker)) = (attribute_mapping.as_object_mut(), stored_marker) {
             map.entry(ENV_OWNED_KEYS_MARKER).or_insert(marker);
         }
-        if let Some(group) = req.admin_group {
+        if req.admin_group.is_some() {
             if let Some(map) = attribute_mapping.as_object_mut() {
-                map.insert("admin_group".to_string(), serde_json::Value::String(group));
+                match optional_text(req.admin_group) {
+                    Some(group) => {
+                        map.insert("admin_group".to_string(), serde_json::Value::String(group));
+                    }
+                    None => {
+                        map.remove("admin_group");
+                    }
+                }
             }
         }
         validate_oidc_logout_settings(&attribute_mapping)?;
@@ -1348,7 +1373,11 @@ impl AuthConfigService {
         let is_enabled = req.is_enabled.unwrap_or(true);
         let priority = req.priority.unwrap_or(0);
         let insecure_skip_verify = req.insecure_skip_verify.unwrap_or(false);
-        let ca_certificate = req.ca_certificate.filter(|c| !c.is_empty());
+        let bind_dn = optional_text(req.bind_dn);
+        let group_base_dn = optional_text(req.group_base_dn);
+        let group_filter = optional_text(req.group_filter);
+        let admin_group_dn = optional_text(req.admin_group_dn);
+        let ca_certificate = optional_text(req.ca_certificate);
 
         let row = sqlx::query_as::<_, LdapConfigRow>(
             r#"
@@ -1369,17 +1398,17 @@ impl AuthConfigService {
         .bind(id)
         .bind(&req.name)
         .bind(&req.server_url)
-        .bind(&req.bind_dn)
+        .bind(&bind_dn)
         .bind(&bind_password_hex)
         .bind(&req.user_base_dn)
         .bind(&user_filter)
-        .bind(&req.group_base_dn)
-        .bind(&req.group_filter)
+        .bind(&group_base_dn)
+        .bind(&group_filter)
         .bind(&email_attribute)
         .bind(&display_name_attribute)
         .bind(&username_attribute)
         .bind(&groups_attribute)
-        .bind(&req.admin_group_dn)
+        .bind(&admin_group_dn)
         .bind(use_starttls)
         .bind(is_enabled)
         .bind(priority)
@@ -1422,11 +1451,12 @@ impl AuthConfigService {
 
         let name = req.name.unwrap_or(existing.name);
         let server_url = req.server_url.unwrap_or(existing.server_url);
-        let bind_dn = req.bind_dn.or(existing.bind_dn);
+        let names_bind_dn = req.bind_dn.is_some();
+        let bind_dn = optional_text(req.bind_dn.or(existing.bind_dn));
         let user_base_dn = req.user_base_dn.unwrap_or(existing.user_base_dn);
         let user_filter = req.user_filter.unwrap_or(existing.user_filter);
-        let group_base_dn = req.group_base_dn.or(existing.group_base_dn);
-        let group_filter = req.group_filter.or(existing.group_filter);
+        let group_base_dn = optional_text(req.group_base_dn.or(existing.group_base_dn));
+        let group_filter = optional_text(req.group_filter.or(existing.group_filter));
         let email_attribute = req.email_attribute.unwrap_or(existing.email_attribute);
         let display_name_attribute = req
             .display_name_attribute
@@ -1435,24 +1465,23 @@ impl AuthConfigService {
             .username_attribute
             .unwrap_or(existing.username_attribute);
         let groups_attribute = req.groups_attribute.unwrap_or(existing.groups_attribute);
-        let admin_group_dn = req.admin_group_dn.or(existing.admin_group_dn);
+        let admin_group_dn = optional_text(req.admin_group_dn.or(existing.admin_group_dn));
         let use_starttls = req.use_starttls.unwrap_or(existing.use_starttls);
         let is_enabled = req.is_enabled.unwrap_or(existing.is_enabled);
         let priority = req.priority.unwrap_or(existing.priority);
         let insecure_skip_verify = req
             .insecure_skip_verify
             .unwrap_or(existing.insecure_skip_verify);
-        // Omitted => keep existing; empty string => clear; non-empty => replace.
-        let ca_certificate = match req.ca_certificate {
-            Some(c) if c.is_empty() => None,
-            Some(c) => Some(c),
-            None => existing.ca_certificate,
-        };
+        let ca_certificate = optional_text(req.ca_certificate.or(existing.ca_certificate));
 
-        // Preserve existing encrypted password if not provided
+        // Preserve existing encrypted password if not provided. A cleared bind
+        // DN takes its password with it, so a DN set later is never paired
+        // with the password of another account.
         let bind_password_hex: Option<String> = if let Some(new_pw) = &req.bind_password {
             let encrypted = encrypt_credentials(new_pw, &encryption_key());
             Some(hex::encode(&encrypted))
+        } else if names_bind_dn && bind_dn.is_none() {
+            None
         } else {
             existing.bind_password_encrypted
         };
@@ -1901,6 +1930,8 @@ impl AuthConfigService {
         let is_enabled = req.is_enabled.unwrap_or(true);
         let use_absolute_acs_url = req.use_absolute_acs_url.unwrap_or(false);
         let map_groups_to_groups = req.map_groups_to_groups.unwrap_or(false);
+        let slo_url = optional_text(req.slo_url);
+        let admin_group = optional_text(req.admin_group);
         if let Some(slug) = req.slug.as_deref() {
             validate_saml_slug(slug)?;
         }
@@ -1923,14 +1954,14 @@ impl AuthConfigService {
         .bind(&req.slug)
         .bind(&req.entity_id)
         .bind(&req.sso_url)
-        .bind(&req.slo_url)
+        .bind(&slo_url)
         .bind(&req.certificate)
         .bind(&name_id_format)
         .bind(&attribute_mapping)
         .bind(&sp_entity_id)
         .bind(sign_requests)
         .bind(require_signed_assertions)
-        .bind(&req.admin_group)
+        .bind(&admin_group)
         .bind(is_enabled)
         .bind(use_absolute_acs_url)
         .bind(map_groups_to_groups)
@@ -1966,7 +1997,7 @@ impl AuthConfigService {
         let slug = req.slug.or(existing.slug);
         let entity_id = req.entity_id.unwrap_or(existing.entity_id);
         let sso_url = req.sso_url.unwrap_or(existing.sso_url);
-        let slo_url = req.slo_url.or(existing.slo_url);
+        let slo_url = optional_text(req.slo_url.or(existing.slo_url));
         let certificate = req.certificate.unwrap_or(existing.certificate);
         let name_id_format = req.name_id_format.unwrap_or(existing.name_id_format);
         let attribute_mapping = req.attribute_mapping.unwrap_or(existing.attribute_mapping);
@@ -1975,7 +2006,7 @@ impl AuthConfigService {
         let require_signed_assertions = req
             .require_signed_assertions
             .unwrap_or(existing.require_signed_assertions);
-        let admin_group = req.admin_group.or(existing.admin_group);
+        let admin_group = optional_text(req.admin_group.or(existing.admin_group));
         let is_enabled = req.is_enabled.unwrap_or(existing.is_enabled);
         let use_absolute_acs_url = req
             .use_absolute_acs_url
@@ -2899,6 +2930,18 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn test_optional_text_treats_blank_as_not_set() {
+        for blank in ["", " ", "\t\n"] {
+            assert_eq!(optional_text(Some(blank.to_string())), None, "{blank:?}");
+        }
+        assert_eq!(optional_text(None), None);
+        assert_eq!(
+            optional_text(Some("cn=a".to_string())),
+            Some("cn=a".to_string())
+        );
     }
 
     #[test]
@@ -4941,6 +4984,145 @@ mod tests {
             assert!(!cleared.has_ca_certificate);
 
             cleanup_ldap(&pool, created.id).await;
+        }
+
+        /// An omitted nullable field keeps its value, blank text clears it, and
+        /// the bind password goes with its bind DN.
+        #[tokio::test]
+        async fn test_update_ldap_clears_optional_fields_with_empty_text() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            if !encryption_key_available() {
+                return;
+            }
+            let mut req = make_create_ldap_req(&format!("clear-{}", Uuid::new_v4()));
+            req.group_base_dn = Some("ou=groups,dc=test,dc=local".to_string());
+            req.group_filter = Some("(member={0})".to_string());
+            req.admin_group_dn = Some("cn=admins,dc=test,dc=local".to_string());
+            let id = AuthConfigService::create_ldap(&pool, req)
+                .await
+                .expect("create_ldap")
+                .id;
+
+            let kept = AuthConfigService::update_ldap(
+                &pool,
+                id,
+                serde_json::from_value(json!({ "priority": 3 })).unwrap(),
+            )
+            .await
+            .expect("update_ldap keep");
+            let cleared = AuthConfigService::update_ldap(
+                &pool,
+                id,
+                serde_json::from_value(json!({
+                    "bind_dn": "",
+                    "group_base_dn": " ",
+                    "group_filter": "",
+                    "admin_group_dn": "",
+                }))
+                .unwrap(),
+            )
+            .await
+            .expect("update_ldap clear");
+            cleanup_ldap(&pool, id).await;
+
+            assert!(kept.bind_dn.is_some() && kept.has_bind_password);
+            assert!(kept.group_base_dn.is_some() && kept.group_filter.is_some());
+            assert!(kept.admin_group_dn.is_some());
+            assert_eq!(cleared.bind_dn, None);
+            assert!(!cleared.has_bind_password);
+            assert_eq!(cleared.group_base_dn, None);
+            assert_eq!(cleared.group_filter, None);
+            assert_eq!(cleared.admin_group_dn, None);
+        }
+
+        #[tokio::test]
+        async fn test_create_ldap_stores_empty_optional_fields_as_null() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            if !encryption_key_available() {
+                return;
+            }
+            let mut req = make_create_ldap_req(&format!("blank-{}", Uuid::new_v4()));
+            req.bind_dn = Some(String::new());
+            req.group_base_dn = Some(String::new());
+            req.group_filter = Some(String::new());
+            req.admin_group_dn = Some(String::new());
+            let created = AuthConfigService::create_ldap(&pool, req)
+                .await
+                .expect("create_ldap");
+            cleanup_ldap(&pool, created.id).await;
+
+            assert_eq!(created.bind_dn, None);
+            assert_eq!(created.group_base_dn, None);
+            assert_eq!(created.group_filter, None);
+            assert_eq!(created.admin_group_dn, None);
+        }
+
+        #[tokio::test]
+        async fn test_update_saml_clears_optional_fields_with_empty_text() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let mut req = make_saml_create_req(&format!("clear-{}", Uuid::new_v4()));
+            req.slo_url = Some("https://idp.example.com/slo".to_string());
+            req.admin_group = Some("admins".to_string());
+            let id = AuthConfigService::create_saml(&pool, req)
+                .await
+                .expect("create_saml")
+                .id;
+
+            let kept = AuthConfigService::update_saml(&pool, id, make_saml_update_req())
+                .await
+                .expect("update_saml keep");
+            let cleared = AuthConfigService::update_saml(
+                &pool,
+                id,
+                UpdateSamlConfigRequest {
+                    slo_url: Some(String::new()),
+                    admin_group: Some(String::new()),
+                    ..make_saml_update_req()
+                },
+            )
+            .await
+            .expect("update_saml clear");
+            cleanup_saml(&pool, id).await;
+
+            assert!(kept.slo_url.is_some() && kept.admin_group.is_some());
+            assert_eq!(cleared.slo_url, None);
+            assert_eq!(cleared.admin_group, None);
+        }
+
+        #[tokio::test]
+        async fn test_update_oidc_removes_admin_group_with_empty_text() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            if !encryption_key_available() {
+                return;
+            }
+            let mut req = make_create_req("clear-admin-group");
+            req.admin_group = Some("admins".to_string());
+            let created = AuthConfigService::create_oidc(&pool, req)
+                .await
+                .expect("create_oidc");
+            let cleared = AuthConfigService::update_oidc(
+                &pool,
+                created.id,
+                serde_json::from_value(json!({ "admin_group": "" })).unwrap(),
+            )
+            .await
+            .expect("update_oidc");
+            cleanup_oidc(&pool, created.id).await;
+
+            assert_eq!(created.attribute_mapping["admin_group"], "admins");
+            assert!(cleared.attribute_mapping.get("admin_group").is_none());
+            assert_eq!(
+                cleared.attribute_mapping["username_claim"],
+                "preferred_username"
+            );
         }
 
         // -------------------------------------------------------------------

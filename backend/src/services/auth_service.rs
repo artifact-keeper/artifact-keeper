@@ -5379,8 +5379,9 @@ impl AuthService {
         // equality. There is deliberately no implicit pattern-based fallback:
         // when no admin group is configured, `mapping.is_admin` stays `None`,
         // which the COALESCE-based apply preserves any operator-set is_admin
-        // and never grants admin from a self-asserted group claim.
-        if let Some(ag) = required_admin_group {
+        // and never grants admin from a self-asserted group claim. Blank text,
+        // which older releases stored for a cleared field, is no admin group.
+        if let Some(ag) = required_admin_group.filter(|g| !g.trim().is_empty()) {
             if groups.iter().any(|g| g.eq_ignore_ascii_case(ag)) {
                 mapping.is_admin = Some(true);
                 mapping.roles.push("admin".to_string());
@@ -8619,6 +8620,15 @@ mod tests {
             Some("platform-admins"),
         );
         assert_eq!(mapping.is_admin, Some(false));
+    }
+
+    #[test]
+    fn test_blank_required_admin_group_is_not_configured() {
+        for blank in ["", "  "] {
+            let mapping =
+                test_map_groups_to_roles_with_admin(&["developers".to_string()], Some(blank));
+            assert_eq!(mapping.is_admin, None, "{blank:?}");
+        }
     }
 
     // -----------------------------------------------------------------------
